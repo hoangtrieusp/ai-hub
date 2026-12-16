@@ -189,15 +189,19 @@ class UnslothQLoRATrainer:
         if self.is_smoke or not self.initialized:
             local_path.write_bytes(f"smoke-step-{step}".encode("utf-8"))
             return
+        import torch
         from safetensors.torch import save_file
 
         lora_state = {k: v.detach().cpu().contiguous() for k, v in self.model.state_dict().items() if "lora_" in k}
         meta = {"step": str(step), "dataset_len": str(len(self.dataset))}
         save_file(lora_state, str(local_path), metadata=meta)
+        if self.optimizer is not None:
+            torch.save(self.optimizer.state_dict(), str(local_path.with_suffix(".opt.pt")))
 
     def load_ckpt(self, uri: str, expected_sha: str, dst: Path) -> None:
         if self.is_smoke:
             return
+        import torch
         from safetensors.torch import load_file
 
         repo_id = os.environ["HF_CKPT_REPO"]
@@ -205,13 +209,60 @@ class UnslothQLoRATrainer:
         downloaded = Path(hf_hub_download(repo_id=repo_id, filename=rel, repo_type="model", token=os.environ["HF_TOKEN"]))
         if sha256_file(downloaded) != expected_sha:
             raise RuntimeError(f"SHA-256 mismatch on {uri}")
+        opt_downloaded: Path | None = None
+        try:
+            opt_downloaded = Path(hf_hub_download(repo_id=repo_id, filename=f"{rel}.opt.pt", repo_type="model", token=os.environ["HF_TOKEN"]))
+        except Exception:
+            opt_downloaded = None
         if self.initialized:
             state = load_file(str(downloaded))
             self.model.load_state_dict(state, strict=False)
+            if opt_downloaded is not None and opt_downloaded.exists() and self.optimizer is not None:
+                self.optimizer.load_state_dict(torch.load(str(opt_downloaded), map_location=self.device))
         else:
             resume_copy = dst.with_suffix(".pending.safetensors")
             shutil.copyfile(downloaded, resume_copy)
+            if opt_downloaded is not None and opt_downloaded.exists():
+                shutil.copyfile(opt_downloaded, resume_copy.with_suffix(".opt.pt"))
             self._pending_ckpt = resume_copy
+
+    def eval_val(self, config: dict[str, Any]) -> float | None:
+        if self.is_smoke or not self.initialized:
+            return None
+        val_path = config.get("val_dataset_path")
+        if not val_path or not Path(val_path).exists():
+            return None
+        import math
+        import torch
+
+        rows = [json.loads(ln) for ln in Path(val_path).read_text(encoding="utf-8").splitlines() if ln.strip()]
+        if not rows:
+            return None
+        max_seq_len = int(config.get("seq_len", 1024))
+        self.model.eval()
+        losses: list[float] = []
+        try:
+            with torch.inference_mode():
+                for r in rows[:64]:
+                    enc = self.tokenizer(
+                        [r["text"]],
+                        return_tensors="pt",
+                        padding=True,
+                        truncation=True,
+                        max_length=max_seq_len,
+                    ).to(self.device)
+                    labels = enc["input_ids"].clone()
+                    if "attention_mask" in enc:
+                        labels[enc["attention_mask"] == 0] = -100
+                    enc["labels"] = labels
+                    out = self.model(**enc)
+                    losses.append(float(out.loss.detach().cpu()))
+        finally:
+            self.model.train()
+        if not losses:
+            return None
+        mean_loss = sum(losses) / len(losses)
+        return round(math.exp(-min(mean_loss, 20.0)), 4)
 
 
 def run_qlora_worker(backend: str = "local_4060", max_wall_seconds: int = 34200) -> None:
@@ -221,6 +272,9 @@ def run_qlora_worker(backend: str = "local_4060", max_wall_seconds: int = 34200)
 
     def upload_ckpt(local_path: Path, remote_key: str) -> str:
         api.upload_file(path_or_fileobj=str(local_path), path_in_repo=f"ckpts/{remote_key}", repo_id=repo_id, repo_type="model")
+        opt_path = local_path.with_suffix(".opt.pt")
+        if opt_path.exists():
+            api.upload_file(path_or_fileobj=str(opt_path), path_in_repo=f"ckpts/{remote_key}.opt.pt", repo_id=repo_id, repo_type="model")
         return f"hf://{repo_id}/ckpts/{remote_key}"
 
     run_resilient_job(
@@ -231,6 +285,7 @@ def run_qlora_worker(backend: str = "local_4060", max_wall_seconds: int = 34200)
         upload_ckpt_fn=upload_ckpt,
         load_ckpt_fn=trainer.load_ckpt,
         init_fn=trainer.prepare,
+        eval_fn=trainer.eval_val,
         max_wall_seconds=max_wall_seconds,
     )
 

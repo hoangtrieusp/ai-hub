@@ -7,8 +7,10 @@ hf_cache = modal.Volume.from_name("ai-hub-hf-cache", create_if_missing=True)
 image = (
     modal.Image.debian_slim(python_version="3.11")
     .apt_install("git", "build-essential")
-    .pip_install("torch", "transformers", "safetensors", "huggingface_hub", "hf_transfer", "python-dotenv")
-    .pip_install("unsloth", "trl", "datasets", "peft", "accelerate", "bitsandbytes", "liger-kernel")
+    .pip_install(
+        "torch", "transformers", "safetensors", "huggingface_hub", "hf_transfer", "python-dotenv",
+        "unsloth", "trl", "datasets", "peft", "accelerate", "bitsandbytes", "liger-kernel",
+    )
     .env({"HF_HUB_ENABLE_HF_TRANSFER": "1", "HF_HOME": "/root/.cache/huggingface"})
     .add_local_file("worker_wrapper.py", "/root/worker_wrapper.py")
     .add_local_dir("engines", "/root/engines")

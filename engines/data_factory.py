@@ -3,11 +3,14 @@ from __future__ import annotations
 import concurrent.futures
 import hashlib
 import json
+import math
 import os
+import random
 import re
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -20,26 +23,44 @@ except ImportError:
     pass
 
 
-def _openai_chat(base_url: str, api_key: str, model: str, prompt: str, max_tokens: int = 1024) -> str:
+def _openai_chat(base_url: str, api_key: str, model: str, prompt: str, max_tokens: int = 1024, max_retries: int = 3) -> str:
     body = json.dumps({
         "model": model,
         "messages": [{"role": "user", "content": prompt}],
         "temperature": 0.6,
         "max_tokens": max_tokens,
     }).encode("utf-8")
-    req = urllib.request.Request(
-        f"{base_url.rstrip('/')}/chat/completions",
-        data=body,
-        headers={
-            "Authorization": f"Bearer {api_key}",
-            "Content-Type": "application/json",
-            "User-Agent": "AI-Hub-DataFactory/2.0",
-        },
-        method="POST",
-    )
-    with urllib.request.urlopen(req, timeout=45) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
-        return data["choices"][0]["message"]["content"]
+    last_exc: Exception | None = None
+    for attempt in range(max_retries):
+        req = urllib.request.Request(
+            f"{base_url.rstrip('/')}/chat/completions",
+            data=body,
+            headers={
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": "application/json",
+                "User-Agent": "AI-Hub-DataFactory/2.0",
+            },
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=45) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+                return data["choices"][0]["message"]["content"]
+        except urllib.error.HTTPError as he:
+            last_exc = he
+            if he.code in (429, 502, 503, 504) and attempt + 1 < max_retries:
+                ra = he.headers.get("Retry-After") if he.headers else None
+                delay = float(ra) if ra and ra.isdigit() else (2 ** attempt) + random.uniform(0.1, 0.8)
+                time.sleep(min(delay, 30.0))
+                continue
+            raise
+        except (urllib.error.URLError, TimeoutError) as ue:
+            last_exc = ue
+            if attempt + 1 < max_retries:
+                time.sleep((2 ** attempt) + random.uniform(0.1, 0.5))
+                continue
+            raise
+    raise RuntimeError(f"OpenAI chat failed: {last_exc}")
 
 
 def generate_with_free_cascade(prompt: str) -> tuple[str, str]:
@@ -189,10 +210,12 @@ def curate_s1k_batch(
             if res is not None:
                 curated.append(res)
     else:
-        pool = concurrent.futures.ThreadPoolExecutor(max_workers=min(max_workers, len(unique_items)))
+        workers = min(max_workers, len(unique_items))
+        batch_timeout = min(18000, max(180, math.ceil(len(unique_items) / max(1, workers)) * 180))
+        pool = concurrent.futures.ThreadPoolExecutor(max_workers=workers)
         try:
             futs = [pool.submit(_curate_one, item, rollouts_per_item) for item in unique_items]
-            for fut in concurrent.futures.as_completed(futs, timeout=180 * len(futs)):
+            for fut in concurrent.futures.as_completed(futs, timeout=batch_timeout):
                 try:
                     res = fut.result()
                     if res is not None:

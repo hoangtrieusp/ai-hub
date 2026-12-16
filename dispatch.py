@@ -172,13 +172,22 @@ def trigger_local_4060() -> bool:
         except Exception:
             pass
         lock_file.unlink(missing_ok=True)
-    print("[DISPATCH] Starting local RTX 4060 worker subprocess...")
-    proc = subprocess.Popen([sys.executable, "train_local.py"], env=clean_subprocess_env())
+    log_dir = Path("logs")
+    log_dir.mkdir(parents=True, exist_ok=True)
+    log_path = log_dir / f"local_4060_{time.strftime('%Y%m%d_%H%M%S')}.log"
+    print(f"[DISPATCH] Starting local RTX 4060 worker subprocess (log: {log_path})...")
+    popen_kwargs: dict[str, Any] = {"env": clean_subprocess_env()}
+    if os.name == "nt":
+        popen_kwargs["creationflags"] = 0x00000200
+    else:
+        popen_kwargs["start_new_session"] = True
+    with log_path.open("a", encoding="utf-8") as lf:
+        proc = subprocess.Popen([sys.executable, "train_local.py"], stdout=lf, stderr=subprocess.STDOUT, **popen_kwargs)
     lock_file.write_text(str(proc.pid), encoding="utf-8")
     return True
 
 
-def dispatch_once(hub_url: str, admin_token: str, cloud_only: bool = False) -> None:
+def dispatch_once(hub_url: str, admin_token: str, cloud_only: bool = False, min_eval_score: float | None = None) -> None:
     state = get_hub_status(hub_url, admin_token)
     quotas = {q["backend"]: dict(q) for q in state.get("quotas", [])}
     runnable = [j for j in state.get("runnable", []) if j["status"] in ("queued", "preempted")]
@@ -186,10 +195,21 @@ def dispatch_once(hub_url: str, admin_token: str, cloud_only: bool = False) -> N
         print("[DISPATCH] Queue empty.")
         return
 
+    pushed_kaggle: set[str] = set()
     for job in runnable:
+        if min_eval_score is not None and job.get("stage") == "train":
+            ev = job.get("eval_score")
+            if ev is not None and float(ev) < min_eval_score:
+                print(f"[DISPATCH] Skip {job['job_id']}: eval_score {ev} < {min_eval_score}.")
+                continue
+
         backend = job["target_backend"]
         if job["status"] == "preempted" and job.get("fallback_backend"):
             backend = job["fallback_backend"]
+
+        if backend in pushed_kaggle:
+            print(f"[DISPATCH] Skip {job['job_id']}: {backend} already pushed in this tick.")
+            continue
 
         q = quotas.get(backend, {})
         if q.get("active_sessions", 0) >= q.get("max_concurrent", 1):
@@ -203,6 +223,8 @@ def dispatch_once(hub_url: str, admin_token: str, cloud_only: bool = False) -> N
         try:
             if backend in ("kaggle_t4", "kaggle_tpu"):
                 dispatched = trigger_kaggle(backend)
+                if dispatched:
+                    pushed_kaggle.add(backend)
             elif backend in ("modal_l4", "modal_a100"):
                 dispatched = trigger_modal(backend)
             elif backend == "gh_actions":
@@ -227,33 +249,38 @@ def filter_jobs_by_mode(jobs: list[dict[str, Any]], mode: str) -> list[dict[str,
     for j in jobs:
         proj = str(j.get("project") or "").lower()
         st = str(j.get("stage") or "").lower()
-        if mode == "research":
-            if proj.startswith(("nckh", "research")) or st == "proxy_search":
+        if mode == "eval":
+            if st == "eval" or proj.startswith("eval"):
                 out.append(j)
-        elif mode == "eval":
-            if proj.startswith("eval") or st == "eval":
+        elif mode == "research":
+            if st == "proxy_search" or (proj.startswith(("nckh", "research")) and st != "eval"):
                 out.append(j)
         elif mode == "train":
-            if proj.startswith("prod") or (st in ("train", "merge") and not proj.startswith(("nckh", "research", "eval"))):
+            if st in ("train", "merge") and not proj.startswith(("nckh", "research", "eval")):
+                out.append(j)
+            elif proj.startswith("prod") and st not in ("eval", "proxy_search"):
                 out.append(j)
     return out
 
 
 def watch_loop(hub_url: str, admin_token: str, interval: int = 10, mode: str = "all") -> None:
     while True:
-        state = get_hub_status(hub_url, admin_token)
-        os.system("cls" if os.name == "nt" else "clear")
-        print(f"=== AI-HUB LIVE STATUS [MODE: {mode.upper()}] ({time.strftime('%H:%M:%S')}) ===")
-        print("\n[QUOTAS]")
-        for q in state.get("quotas", []):
-            print(f"  {q['backend']:11s} | active={q['active_sessions']}/{q['max_concurrent']} | sec={q['used_sec']} | cents={q['used_cents']}")
-        jobs = filter_jobs_by_mode(state.get("recent_jobs", []), mode)
-        print(f"\n[JOBS - {mode.upper()} ({len(jobs)})]")
-        for j in jobs[:12]:
-            print(
-                f"  {j['job_id']:20s} | {j.get('project',''):14s} | {j['stage']:12s} | {j['status']:9s} | "
-                f"{j['target_backend']:10s} | step={j['current_step']}/{j['max_steps']} | loss={j['best_val_loss']} | eval={j.get('eval_score')}"
-            )
+        try:
+            state = get_hub_status(hub_url, admin_token)
+            os.system("cls" if os.name == "nt" else "clear")
+            print(f"=== AI-HUB LIVE STATUS [MODE: {mode.upper()}] ({time.strftime('%H:%M:%S')}) ===")
+            print("\n[QUOTAS]")
+            for q in state.get("quotas", []):
+                print(f"  {q['backend']:11s} | active={q['active_sessions']}/{q['max_concurrent']} | sec={q['used_sec']} | cents={q['used_cents']}")
+            jobs = filter_jobs_by_mode(state.get("recent_jobs", []), mode)
+            print(f"\n[JOBS - {mode.upper()} ({len(jobs)})]")
+            for j in jobs[:12]:
+                print(
+                    f"  {j['job_id']:20s} | {j.get('project',''):14s} | {j['stage']:12s} | {j['status']:9s} | "
+                    f"{j['target_backend']:10s} | step={j['current_step']}/{j['max_steps']} | loss={j['best_val_loss']} | eval={j.get('eval_score')}"
+                )
+        except Exception as exc:
+            print(f"[WATCH] Transient error: {exc}")
         time.sleep(interval)
 
 
@@ -263,8 +290,9 @@ def main() -> None:
     parser.add_argument("--watch", action="store_true", help="Live dashboard view")
     parser.add_argument("--cloud-only", action="store_true", help="Skip local_4060 (for GitHub Actions cloud cron)")
     parser.add_argument("--mode", choices=["all", "research", "eval", "train"], default="all", help="Filter watch view by research / eval / train")
+    parser.add_argument("--min-eval-score", type=float, default=None, help="Gate train jobs below this eval_score")
     parser.add_argument("--export", nargs="?", const="", default=None, help="Export non-smoke jobs for a project (optional project name)")
-    parser.add_argument("--format", choices=["md", "csv", "json"], default="md", help="Export format")
+    parser.add_argument("--format", choices=["md", "csv", "json", "tex"], default="md", help="Export format")
     args = parser.parse_args()
 
     hub_url = os.environ["AI_HUB_URL"]
@@ -283,14 +311,14 @@ def main() -> None:
         try:
             while True:
                 try:
-                    dispatch_once(hub_url, admin_token, cloud_only=args.cloud_only)
+                    dispatch_once(hub_url, admin_token, cloud_only=args.cloud_only, min_eval_score=args.min_eval_score)
                 except Exception as exc:
                     print(f"[DISPATCH] Error: {exc}")
                 time.sleep(args.loop)
         finally:
             set_windows_keep_awake(False)
     else:
-        dispatch_once(hub_url, admin_token, cloud_only=args.cloud_only)
+        dispatch_once(hub_url, admin_token, cloud_only=args.cloud_only, min_eval_score=args.min_eval_score)
 
 
 if __name__ == "__main__":

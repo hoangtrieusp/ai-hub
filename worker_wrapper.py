@@ -165,36 +165,14 @@ def run_resilient_job(
     job_id = job["job_id"]
     config = json.loads(job["config_json"])
     latest_ckpt = claim.get("latest_checkpoint")
-
-    if init_fn is not None:
-        resolved_len = int(init_fn(config))
-        if resolved_len > 0:
-            dataset_len = resolved_len
-
     start_step = int(latest_ckpt["step"]) if latest_ckpt else 0
-    cursor_seed = int(latest_ckpt["data_cursor_seed"]) if latest_ckpt else int(config.get("seed", 42))
-
-    if latest_ckpt and latest_ckpt.get("dataset_len") == dataset_len:
-        cursor_idx = int(latest_ckpt["data_cursor_idx"])
-    else:
-        cursor_idx = 0
-
-    ckpt_dir = Path(os.environ.get("CKPT_TMP_DIR", "/tmp/ai_hub_ckpts")) / job_id
-    ckpt_dir.mkdir(parents=True, exist_ok=True)
-
-    if latest_ckpt and load_ckpt_fn is not None:
-        resume_path = ckpt_dir / f"resume_{start_step}.safetensors"
-        load_ckpt_fn(latest_ckpt["storage_uri"], latest_ckpt["sha256"], resume_path)
-        resume_path.unlink(missing_ok=True)
-
-    cursor = FeistelDataCursor(dataset_len=dataset_len, seed=cursor_seed, start_idx=cursor_idx)
-    zclip = ZClipGuard()
 
     state_lock = threading.Lock()
     state: dict[str, Any] = {
         "step": start_step,
         "loss": None,
         "gnorm": None,
+        "tokens": 0,
         "remote_action": "continue",
         "preempt": False,
         "reaped": False,
@@ -202,6 +180,7 @@ def run_resilient_job(
     }
     stop_hb = threading.Event()
     last_hb_ts = [time.time()]
+    last_hb_tokens = [0]
 
     prev_sigterm = None
     prev_sigint = None
@@ -218,15 +197,28 @@ def run_resilient_job(
         signal.signal(signal.SIGTERM, _handle_signal)
         signal.signal(signal.SIGINT, _handle_signal)
 
+    def _sample_vram_mb() -> int | None:
+        try:
+            import torch
+            if torch.cuda.is_available():
+                return int(torch.cuda.max_memory_allocated() // (1024 * 1024))
+        except Exception:
+            pass
+        return None
+
     def _hb_loop() -> None:
         while not stop_hb.wait(60):
             now = time.time()
-            elapsed = int(now - last_hb_ts[0])
+            elapsed = max(1, int(now - last_hb_ts[0]))
             last_hb_ts[0] = now
             with state_lock:
                 cur_step = state["step"]
                 cur_loss = state["loss"]
                 cur_gnorm = state["gnorm"]
+                cur_tokens = state["tokens"]
+            delta_tok = max(0, cur_tokens - last_hb_tokens[0])
+            last_hb_tokens[0] = cur_tokens
+            tps = round(delta_tok / elapsed, 2) if delta_tok > 0 else None
             try:
                 resp = hub.post(
                     "/jobs/heartbeat",
@@ -240,6 +232,8 @@ def run_resilient_job(
                         "loss": cur_loss,
                         "grad_norm": cur_gnorm,
                         "lr": config.get("lr"),
+                        "vram_mb": _sample_vram_mb(),
+                        "tokens_per_sec": tps,
                     },
                 )
                 action = resp.get("action", "continue")
@@ -261,8 +255,56 @@ def run_resilient_job(
     hb_thread = threading.Thread(target=_hb_loop, daemon=True)
     hb_thread.start()
 
+    ckpt_dir = Path(os.environ.get("CKPT_TMP_DIR", "/tmp/ai_hub_ckpts")) / job_id
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
+
+    try:
+        if init_fn is not None:
+            resolved_len = int(init_fn(config))
+            if resolved_len > 0:
+                dataset_len = resolved_len
+
+        cursor_seed = int(latest_ckpt["data_cursor_seed"]) if latest_ckpt else int(config.get("seed", 42))
+        if latest_ckpt and latest_ckpt.get("dataset_len") == dataset_len:
+            cursor_idx = int(latest_ckpt["data_cursor_idx"])
+        else:
+            cursor_idx = 0
+
+        if latest_ckpt and load_ckpt_fn is not None:
+            resume_path = ckpt_dir / f"resume_{start_step}.safetensors"
+            load_ckpt_fn(latest_ckpt["storage_uri"], latest_ckpt["sha256"], resume_path)
+            resume_path.unlink(missing_ok=True)
+    except Exception as init_exc:
+        stop_hb.set()
+        if is_main:
+            if prev_sigterm is not None:
+                signal.signal(signal.SIGTERM, prev_sigterm)
+            if prev_sigint is not None:
+                signal.signal(signal.SIGINT, prev_sigint)
+        if not state["reaped"]:
+            try:
+                hub.post(
+                    "/jobs/finish",
+                    {
+                        "job_id": job_id,
+                        "backend": backend,
+                        "worker_instance_id": worker_instance_id,
+                        "outcome": "failed",
+                        "elapsed_sec": int(time.time() - last_hb_ts[0]),
+                        "cost_cents": 0,
+                        "error": str(init_exc),
+                    },
+                )
+            except Exception:
+                pass
+        raise
+
+    cursor = FeistelDataCursor(dataset_len=dataset_len, seed=cursor_seed, start_idx=cursor_idx)
+    zclip = ZClipGuard()
+
     uploader = concurrent.futures.ThreadPoolExecutor(max_workers=1)
     pending_future: concurrent.futures.Future[Any] | None = None
+    in_flight_step: int | None = None
     last_committed_step = start_step
 
     def _upload_and_commit(local_path: Path, cur_step: int, val_loss: float | None, gnorm: float | None, c_idx: int) -> None:
@@ -290,10 +332,12 @@ def run_resilient_job(
             )
         finally:
             local_path.unlink(missing_ok=True)
+            local_path.with_suffix(".opt.pt").unlink(missing_ok=True)
 
     start_time = time.time()
     max_steps = int(job["max_steps"])
     batch_size = int(config.get("global_batch_size", 16))
+    seq_len = int(config.get("seq_len", 1024))
     clean_exit = False
 
     try:
@@ -306,6 +350,10 @@ def run_resilient_job(
                 reason = state["preempt_reason"] or "wall_clock_cap"
                 if pending_future:
                     pending_future.result(timeout=upload_timeout_s)
+                    if in_flight_step is not None:
+                        last_committed_step = in_flight_step
+                    pending_future = None
+                    in_flight_step = None
                 if state["step"] > last_committed_step and not state["reaped"]:
                     p = ckpt_dir / f"step_{state['step']}.safetensors"
                     save_ckpt_fn(p, state["step"])
@@ -334,26 +382,41 @@ def run_resilient_job(
             if not ok or not math.isfinite(loss):
                 raise RuntimeError(f"Guardrail trip at step {state['step']}: loss={loss}, gnorm={gnorm}, z={z_score:.2f}")
 
-            state["loss"] = loss
-            state["gnorm"] = gnorm
-            state["step"] += 1
+            with state_lock:
+                state["loss"] = loss
+                state["gnorm"] = gnorm
+                state["step"] += 1
+                state["tokens"] += batch_size * seq_len
+                cur_step = state["step"]
 
-            if state["step"] % ckpt_every_steps == 0 and state["step"] > last_committed_step:
+            if cur_step % ckpt_every_steps == 0 and cur_step > last_committed_step:
                 if pending_future:
                     pending_future.result(timeout=upload_timeout_s)
-                p = ckpt_dir / f"step_{state['step']}.safetensors"
-                save_ckpt_fn(p, state["step"])
-                pending_future = uploader.submit(_upload_and_commit, p, state["step"], loss, gnorm, cursor.idx)
-                last_committed_step = state["step"]
+                    if in_flight_step is not None:
+                        last_committed_step = in_flight_step
+                p = ckpt_dir / f"step_{cur_step}.safetensors"
+                save_ckpt_fn(p, cur_step)
+                pending_future = uploader.submit(_upload_and_commit, p, cur_step, loss, gnorm, cursor.idx)
+                in_flight_step = cur_step
 
         if pending_future:
             pending_future.result(timeout=upload_timeout_s)
+            if in_flight_step is not None:
+                last_committed_step = in_flight_step
         if state["step"] > last_committed_step and not state["reaped"]:
             p = ckpt_dir / f"step_{state['step']}.safetensors"
             save_ckpt_fn(p, state["step"])
             _upload_and_commit(p, state["step"], state["loss"], state["gnorm"], cursor.idx)
 
+        if state["reaped"]:
+            print(f"[AI-HUB] Worker reaped (409) before eval for {job_id}, aborting.")
+            return
+
         eval_score = eval_fn(config) if eval_fn is not None else None
+        if state["reaped"]:
+            print(f"[AI-HUB] Worker reaped (409) during eval for {job_id}, aborting.")
+            return
+
         final_elapsed = int(time.time() - last_hb_ts[0])
         finish_payload: dict[str, Any] = {
             "job_id": job_id,

@@ -200,6 +200,13 @@ export default {
             `INSERT OR IGNORE INTO studies (study_id, project, base_config_json) VALUES (?, ?, '{}')`
           ).bind(body.study_id, project)
         );
+        if (stage === "proxy_search") {
+          stmts.push(
+            env.DB.prepare(
+              `UPDATE studies SET trials_spawned = trials_spawned + 1 WHERE study_id = ?`
+            ).bind(body.study_id)
+          );
+        }
       }
       stmts.push(
         env.DB.prepare(
@@ -588,7 +595,7 @@ export default {
           return json({ error: "Cannot retry running job" }, 409);
         }
         const cfg = { ...JSON.parse(job.config_json), ...(body.patch ?? {}) };
-        await env.DB.prepare(
+        const upd = await env.DB.prepare(
           `UPDATE jobs
            SET status = 'queued',
                retry_count = 0,
@@ -597,10 +604,13 @@ export default {
                config_json = ?,
                target_backend = COALESCE(?, target_backend),
                updated_at = unixepoch()
-           WHERE job_id = ?`
+           WHERE job_id = ? AND status != 'running'`
         )
           .bind(JSON.stringify(cfg), targetBackend, jobId)
           .run();
+        if (upd.meta.changes === 0) {
+          return json({ error: "Cannot retry running job" }, 409);
+        }
         return json({ ok: true, job_id: jobId, status: "queued" });
       }
       return json({ error: "Unknown command action" }, 400);
@@ -625,10 +635,11 @@ export default {
       const project = url.searchParams.get("project");
       const studyId = url.searchParams.get("study_id");
       const fmt = url.searchParams.get("format") ?? "json";
+      const aggregate = url.searchParams.get("aggregate") === "true";
 
       const where: string[] = [
         `j.job_id NOT LIKE 'smoke%'`,
-        `json_extract(j.config_json, '$.model_id') IS NOT 'smoke-test'`,
+        `(j.config_json IS NULL OR (json_valid(j.config_json) AND json_extract(j.config_json, '$.model_id') IS NOT 'smoke-test'))`,
       ];
       const binds: unknown[] = [];
       if (project) {
@@ -643,10 +654,10 @@ export default {
       const sql = `
         SELECT j.job_id, j.study_id, j.project, j.stage, j.status, j.target_backend,
                j.current_step, j.max_steps, j.best_val_loss, j.eval_score,
-               json_extract(j.config_json, '$.model_id') AS model_id,
-               json_extract(j.config_json, '$.seed') AS seed,
-               json_extract(j.config_json, '$.lr') AS lr,
-               json_extract(j.config_json, '$.lora_r') AS lora_r,
+               CASE WHEN json_valid(j.config_json) THEN json_extract(j.config_json, '$.model_id') END AS model_id,
+               CASE WHEN json_valid(j.config_json) THEN json_extract(j.config_json, '$.seed') END AS seed,
+               CASE WHEN json_valid(j.config_json) THEN json_extract(j.config_json, '$.lr') END AS lr,
+               CASE WHEN json_valid(j.config_json) THEN json_extract(j.config_json, '$.lora_r') END AS lora_r,
                MAX(t.vram_mb) AS peak_vram_mb,
                ROUND(AVG(t.tokens_per_sec), 2) AS avg_tps,
                j.updated_at
@@ -654,11 +665,78 @@ export default {
         LEFT JOIN telemetry t ON t.job_id = j.job_id
         WHERE ${where.join(" AND ")}
         GROUP BY j.job_id
-        ORDER BY j.created_at DESC
+        ORDER BY j.updated_at DESC, j.job_id ASC
         LIMIT 200`;
 
       const res = await env.DB.prepare(sql).bind(...binds).all<Record<string, unknown>>();
       const rows = res.results ?? [];
+
+      if (aggregate) {
+        const groups = new Map<string, Record<string, unknown>[]>();
+        for (const r of rows) {
+          const key = String(r.job_id ?? "").replace(/-s\d+$/, "");
+          const arr = groups.get(key) ?? [];
+          arr.push(r);
+          groups.set(key, arr);
+        }
+        const meanStd = (vals: number[]) => {
+          if (!vals.length) return { mean: null, std: null };
+          const m = vals.reduce((a, b) => a + b, 0) / vals.length;
+          const v = vals.reduce((a, b) => a + (b - m) ** 2, 0) / vals.length;
+          return { mean: Number(m.toFixed(4)), std: Number(Math.sqrt(v).toFixed(4)) };
+        };
+        const aggRows = Array.from(groups.entries()).map(([trial_id, grp]) => {
+          const losses = grp.map((x) => x.best_val_loss).filter((v): v is number => typeof v === "number");
+          const evals = grp.map((x) => x.eval_score).filter((v): v is number => typeof v === "number");
+          const ls = meanStd(losses);
+          const es = meanStd(evals);
+          return {
+            trial_id,
+            study_id: grp[0].study_id,
+            project: grp[0].project,
+            stage: grp[0].stage,
+            n_seeds: grp.length,
+            lr: grp[0].lr,
+            lora_r: grp[0].lora_r,
+            mean_val_loss: ls.mean,
+            std_val_loss: ls.std,
+            mean_eval_score: es.mean,
+            std_eval_score: es.std,
+          };
+        });
+        if (fmt === "tex") {
+          const texEsc = (v: unknown) => String(v ?? "-").replace(/([_%&#$])/g, "\\$1");
+          const lines = [
+            "\\begin{tabular}{lcccc}",
+            "\\toprule",
+            "Trial & Seeds & LR & Val Loss & Eval Score \\\\",
+            "\\midrule",
+          ];
+          for (const a of aggRows) {
+            const vl = a.mean_val_loss !== null ? `${a.mean_val_loss} $\\pm$ ${a.std_val_loss}` : "-";
+            const ev = a.mean_eval_score !== null ? `${a.mean_eval_score} $\\pm$ ${a.std_eval_score}` : "-";
+            lines.push(`${texEsc(a.trial_id)} & ${a.n_seeds} & ${texEsc(a.lr)} & ${vl} & ${ev} \\\\`);
+          }
+          lines.push("\\bottomrule", "\\end{tabular}");
+          return new Response(lines.join("\n"), { status: 200, headers: { "Content-Type": "text/plain; charset=utf-8" } });
+        }
+        return json({ count: aggRows.length, rows: aggRows });
+      }
+
+      if (fmt === "tex") {
+        const texEsc = (v: unknown) => String(v ?? "-").replace(/([_%&#$])/g, "\\$1");
+        const lines = [
+          "\\begin{tabular}{lccccc}",
+          "\\toprule",
+          "Job & Stage & Status & Seed & Val Loss & Eval Score \\\\",
+          "\\midrule",
+        ];
+        for (const r of rows) {
+          lines.push(`${texEsc(r.job_id)} & ${texEsc(r.stage)} & ${texEsc(r.status)} & ${texEsc(r.seed)} & ${texEsc(r.best_val_loss)} & ${texEsc(r.eval_score)} \\\\`);
+        }
+        lines.push("\\bottomrule", "\\end{tabular}");
+        return new Response(lines.join("\n"), { status: 200, headers: { "Content-Type": "text/plain; charset=utf-8" } });
+      }
 
       if (fmt === "csv") {
         const cols = [

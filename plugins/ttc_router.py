@@ -54,18 +54,21 @@ def first_finish_search(
         pool.shutdown(wait=False, cancel_futures=True)
 
 
-def symbolic_moa_solve(prompt: str, timeout_s: float = 50.0) -> dict[str, str]:
+def symbolic_moa_solve(prompt: str, timeout_s: float = 50.0, k_samples: int = 1) -> dict[str, str]:
+    groq_model = os.environ.get("GROQ_MODEL", "openai/gpt-oss-20b")
+    or_model = os.environ.get("OPENROUTER_MODEL", "qwen/qwen3-32b:free")
     proposers: list[tuple[str, str, str, str]] = []
     if os.environ.get("GROQ_API_KEY"):
-        proposers.append(("groq", "https://api.groq.com/openai/v1", os.environ["GROQ_API_KEY"], "openai/gpt-oss-20b"))
+        proposers.append(("groq", "https://api.groq.com/openai/v1", os.environ["GROQ_API_KEY"], groq_model))
     if os.environ.get("OPENROUTER_API_KEY"):
-        proposers.append(("openrouter", "https://openrouter.ai/api/v1", os.environ["OPENROUTER_API_KEY"], "qwen/qwen3-32b:free"))
+        proposers.append(("openrouter", "https://openrouter.ai/api/v1", os.environ["OPENROUTER_API_KEY"], or_model))
 
     drafts: list[str] = []
     if proposers:
-        pool = concurrent.futures.ThreadPoolExecutor(max_workers=len(proposers))
+        tasks = proposers * max(1, k_samples)
+        pool = concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(tasks)))
         try:
-            futs = [pool.submit(_openai_chat, u, k, m, prompt) for _, u, k, m in proposers]
+            futs = [pool.submit(_openai_chat, u, k, m, prompt) for _, u, k, m in tasks]
             for fut in concurrent.futures.as_completed(futs, timeout=timeout_s):
                 try:
                     drafts.append(fut.result())
@@ -90,7 +93,7 @@ def symbolic_moa_solve(prompt: str, timeout_s: float = 50.0) -> dict[str, str]:
     return {"answer": final_ans, "num_proposers": str(len(drafts)), "aggregator": agg_src}
 
 
-def eval_benchmark(input_jsonl: Path, mode: str = "moa") -> dict[str, Any]:
+def eval_benchmark(input_jsonl: Path, mode: str = "moa", k_samples: int = 1) -> dict[str, Any]:
     rows = [json.loads(ln) for ln in input_jsonl.read_text(encoding="utf-8").splitlines() if ln.strip()]
     passed = 0
     errors = 0
@@ -98,11 +101,14 @@ def eval_benchmark(input_jsonl: Path, mode: str = "moa") -> dict[str, Any]:
     for row in rows:
         t0 = time.time()
         try:
+            task_type = str(row.get("task", "math")).strip().lower()
+            if task_type not in ("math", "code"):
+                raise ValueError(f"Unsupported eval task: {task_type}")
             if mode == "s1":
                 ans = s1_budget_forcing(row["prompt"], lambda p: generate_with_free_cascade(p)[0])
             else:
-                ans = symbolic_moa_solve(row["prompt"])["answer"]
-            if row.get("task", "math") == "code":
+                ans = symbolic_moa_solve(row["prompt"], k_samples=k_samples)["answer"]
+            if task_type == "code":
                 ok = verify_code(ans, str(row.get("test_code", "")))
             else:
                 ok = verify_math(ans, str(row.get("gold", "")))
@@ -125,14 +131,15 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Test-Time Compute & Symbolic MoA CLI")
     parser.add_argument("--mode", choices=["moa", "s1", "eval"], default="moa")
     parser.add_argument("--eval-mode", choices=["moa", "s1"], default="moa")
+    parser.add_argument("--k", type=int, default=1)
     parser.add_argument("--prompt", default="")
     parser.add_argument("--input-jsonl", type=Path, default=None)
     args = parser.parse_args()
     if args.mode == "eval":
         if not args.input_jsonl:
             raise SystemExit("--input-jsonl required for --mode eval")
-        print(json.dumps(eval_benchmark(args.input_jsonl, mode=args.eval_mode), indent=2, ensure_ascii=False))
+        print(json.dumps(eval_benchmark(args.input_jsonl, mode=args.eval_mode, k_samples=args.k), indent=2, ensure_ascii=False))
     elif args.mode == "s1":
         print(s1_budget_forcing(args.prompt, lambda p: generate_with_free_cascade(p)[0]))
     else:
-        print(json.dumps(symbolic_moa_solve(args.prompt), indent=2, ensure_ascii=False))
+        print(json.dumps(symbolic_moa_solve(args.prompt, k_samples=args.k), indent=2, ensure_ascii=False))

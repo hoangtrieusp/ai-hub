@@ -1,0 +1,29 @@
+name: AI-Hub CI Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Compile Python sources
+        run: |
+          python -m py_compile dispatch.py worker_wrapper.py train_local.py modal_worker.py healthcheck.py \
+            kaggle_t4/run.py kaggle_tpu/run.py \
+            engines/train_unsloth.py engines/data_factory.py engines/auto_research.py \
+            plugins/merge_soar.py plugins/ttc_router.py
+      - name: Run pytest if tests exist
+        run: |
+          pip install -q pytest
+          if [ -d tests ]; then pytest -q; fi

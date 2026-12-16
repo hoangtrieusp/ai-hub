@@ -5,6 +5,7 @@ import json
 import math
 import os
 import random
+import re
 import urllib.request
 from typing import Any
 
@@ -195,8 +196,11 @@ def auto_promote_from_status(
     by_trial: dict[str, list[dict[str, Any]]] = {}
     for j in completed:
         jid = str(j["job_id"])
-        trial_key = jid.rsplit("-s", 1)[0] if "-s" in jid else jid
+        trial_key = re.sub(r"-s\d+$", "", jid)
         by_trial.setdefault(trial_key, []).append(j)
+
+    max_group = max(len(g) for g in by_trial.values())
+    eligible_groups = [g for g in by_trial.values() if len(g) >= max_group] or list(by_trial.values())
 
     def _trial_score(group: list[dict[str, Any]]) -> tuple[float, float]:
         evals = [float(x["eval_score"]) for x in group if x.get("eval_score") is not None]
@@ -205,7 +209,7 @@ def auto_promote_from_status(
         mean_loss = (sum(losses) / len(losses)) if losses else 0.0
         return (mean_eval, mean_loss)
 
-    best_group = min(by_trial.values(), key=_trial_score)
+    best_group = min(eligible_groups, key=_trial_score)
     best = min(
         best_group,
         key=lambda x: (-float(x["eval_score"]) if x.get("eval_score") is not None else 0.0, float(x.get("best_val_loss") or 0.0)),

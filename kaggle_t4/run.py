@@ -1,6 +1,14 @@
+import importlib.util
 import os
+import subprocess
 import sys
 from pathlib import Path
+
+if importlib.util.find_spec("bitsandbytes") is None:
+    subprocess.check_call([
+        sys.executable, "-m", "pip", "install", "-q", "--no-cache-dir",
+        "bitsandbytes>=0.43.0", "peft", "trl", "accelerate",
+    ])
 
 from kaggle_secrets import UserSecretsClient
 
@@ -9,6 +17,7 @@ for key in ("AI_HUB_URL", "AI_HUB_WORKER_TOKEN", "HF_TOKEN", "HF_CKPT_REPO"):
     os.environ.setdefault(key, secrets.get_secret(key))
 
 os.environ.setdefault("CUDA_VISIBLE_DEVICES", "0")
+os.environ.setdefault("HF_HOME", "/tmp/hf_cache")
 os.environ.setdefault("CKPT_TMP_DIR", "/kaggle/working/ai_hub_ckpts")
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
