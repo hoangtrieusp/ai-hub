@@ -1,7 +1,3 @@
-"""
-Lightning AI Studio Worker (T4 16 GB, ~15 credits/mo, 4h auto-restart safe cap)
-Store secrets in Studio environment variables (AI_HUB_URL, AI_HUB_WORKER_TOKEN, HF_TOKEN, HF_CKPT_REPO).
-"""
 import os
 import socket
 from pathlib import Path

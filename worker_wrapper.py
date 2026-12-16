@@ -1,8 +1,3 @@
-"""
-Universal Resilient Worker Wrapper v2 (P0-Hardened)
-Runs identically on: Local RTX 4060, Kaggle (2x T4 / TPU v5e-8), Modal (L4 / A100), and GitHub Actions.
-"""
-
 from __future__ import annotations
 
 import concurrent.futures
@@ -24,7 +19,6 @@ os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
 
 class FeistelDataCursor:
-    """Stateless O(1) bijective permutation over [0, n) with dataset_len guardrail."""
 
     def __init__(self, dataset_len: int, seed: int = 42, start_idx: int = 0) -> None:
         if dataset_len <= 0:

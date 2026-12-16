@@ -1,4 +1,3 @@
-"""Kaggle TPU v5e-8 Batch Worker Entrypoint (8.5h safe cap before hard 9h SIGKILL)."""
 import os
 import socket
 from pathlib import Path

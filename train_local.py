@@ -1,4 +1,3 @@
-"""Local RTX 4060 8GB Worker Entrypoint (invoked by dispatch.py)."""
 import os
 import socket
 from pathlib import Path

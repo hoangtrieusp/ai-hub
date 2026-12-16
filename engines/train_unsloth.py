@@ -1,8 +1,3 @@
-"""
-Top-1 Low-VRAM QLoRA Training Engine (Unsloth 4-bit + Liger-Kernel + Verified Safetensors Resume)
-Works identically across: Local RTX 4060 (8 GB), Kaggle 2x T4 (32 GB), Modal L4/A100, Lightning T4.
-"""
-
 from __future__ import annotations
 
 import os
@@ -24,7 +19,6 @@ from worker_wrapper import run_resilient_job, sha256_file
 
 
 class UnslothQLoRATrainer:
-    """Lazy-initialized 4-bit QLoRA trainer using Unsloth + Liger-Kernel (falls back cleanly to PEFT)."""
 
     def __init__(self) -> None:
         self.initialized = False

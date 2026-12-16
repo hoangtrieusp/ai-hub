@@ -1,4 +1,3 @@
-"""End-to-End Stability & Health Check for AI-Hub on DESKTOP-BE940PA."""
 import json
 import os
 import subprocess

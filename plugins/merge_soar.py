@@ -1,8 +1,3 @@
-"""
-CPU-Only Orthogonal LoRA Merging Plugin (DOP / SOAR-style Zero-Forgetting Merge)
-Merges multiple .safetensors LoRA adapters on CPU without needing GPU VRAM.
-"""
-
 from __future__ import annotations
 
 from pathlib import Path
@@ -14,10 +9,6 @@ def orthogonal_merge_safetensors(
     weights: list[float] | None = None,
     trim_density: float = 0.8,
 ) -> Path:
-    """
-    Combines multiple LoRA safetensors via TIES-trimming + orthogonal Gram-Schmidt projection
-    so new task vectors do not overwrite previously learned subspaces.
-    """
     import torch
     from safetensors.torch import load_file, save_file
 

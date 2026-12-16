@@ -1,8 +1,3 @@
-"""
-Test-Time Compute (s1 Budget Forcing + First Finish Search) & Zero-Cost MoA Router Plugin
-Lets 1.5B-8B local models + Groq Free + OpenRouter :free beat single giant models at $0.
-"""
-
 from __future__ import annotations
 
 import concurrent.futures
@@ -20,10 +15,6 @@ def s1_budget_forcing(
     generate_fn: Callable[[str], str],
     wait_rounds: int = 2,
 ) -> str:
-    """
-    Implements s1-style budget forcing (arXiv:2501.19393):
-    Appends 'Wait, let me double-check every step.' to extend test-time reasoning depth.
-    """
     trace = generate_fn(prompt)
     for _ in range(wait_rounds):
         follow_up = (
@@ -40,11 +31,6 @@ def first_finish_search(
     verifier_fn: Callable[[str], bool] | None = None,
     n_parallel: int = 4,
 ) -> str:
-    """
-    First Finish Search (arXiv:2505.18149):
-    Launches n_parallel reasoning rollouts and returns the first verified/completed trace
-    (cuts test-time tokens by up to 45% vs Majority Voting).
-    """
     with concurrent.futures.ThreadPoolExecutor(max_workers=n_parallel) as pool:
         futures = [pool.submit(generate_fn, prompt) for _ in range(n_parallel)]
         fallback = ""
@@ -62,11 +48,6 @@ def first_finish_search(
 
 
 def symbolic_moa_solve(prompt: str) -> dict[str, str]:
-    """
-    Zero-Cost Symbolic-MoE / MoA Cascade:
-    1. Runs parallel cheap proposers (Groq Free + OpenRouter :free / Local 4060).
-    2. Aggregates into one synthesized answer.
-    """
     proposers: list[tuple[str, str, str, str]] = []
     if os.environ.get("GROQ_API_KEY"):
         proposers.append(("groq", "https://api.groq.com/openai/v1", os.environ["GROQ_API_KEY"], "openai/gpt-oss-20b"))

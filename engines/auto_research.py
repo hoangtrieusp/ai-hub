@@ -1,8 +1,3 @@
-"""
-Autonomous HPO & μP Transfer Controller (Overnight RTX 4060 Proxy -> Kaggle TPU / Modal L4)
-Uses Cloudflare D1 as state store and ACE memory to avoid repeating OOM/NaN configs.
-"""
-
 from __future__ import annotations
 
 import json
@@ -33,7 +28,6 @@ def _hub_req(path: str, method: str = "GET", payload: dict[str, Any] | None = No
 
 
 def mup_transfer_config(proxy_config: dict[str, Any], base_width: int, target_width: int, target_model_id: str) -> dict[str, Any]:
-    """Applies Maximal Update Parametrization (μP) LR width scaling from proxy model to target model."""
     width_mult = target_width / max(1, base_width)
     promoted = dict(proxy_config)
     promoted["model_id"] = target_model_id
@@ -45,7 +39,6 @@ def mup_transfer_config(proxy_config: dict[str, Any], base_width: int, target_wi
 
 
 def mutate_hyperparams(base_config: dict[str, Any], ace_lessons: list[dict[str, Any]], seed: int | None = None) -> dict[str, Any]:
-    """Generates a log-perturbed HPO candidate while filtering known OOM/NaN signatures."""
     rng = random.Random(seed)
     bad_sigs = {l.get("config_signature", "") for l in ace_lessons if l.get("outcome") in ("oom", "nan_spike")}
 
@@ -68,7 +61,6 @@ def spawn_proxy_sweep(
     num_trials: int = 4,
     proxy_steps: int = 200,
 ) -> list[str]:
-    """Enqueues N overnight proxy_search trials on local_4060."""
     status = _hub_req("/status")
     ace = status.get("ace_memory", [])
     created_ids: list[str] = []
@@ -106,7 +98,6 @@ def promote_best_trial_to_cloud(
     fallback_backend: str = "modal_l4",
     max_steps: int = 2000,
 ) -> dict[str, Any]:
-    """Promotes winning proxy trial to Kaggle TPU / Modal L4 via μP scaling."""
     scaled = mup_transfer_config(best_proxy_config, base_width, target_width, target_model_id)
     jid = f"{study_id}-promoted"
     return _hub_req(

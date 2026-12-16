@@ -1,4 +1,3 @@
-"""Kaggle 2x T4 Batch Worker Entrypoint (11.5h safe cap before hard 12h SIGKILL)."""
 import os
 import socket
 from pathlib import Path

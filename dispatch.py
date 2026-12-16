@@ -1,11 +1,3 @@
-"""
-Local Dispatcher v2 for DESKTOP-BE940PA (Windows 11 / WSL2)
-Usage:
-  python dispatch.py             # Single poll & dispatch pass
-  python dispatch.py --loop 60   # Daemon loop every 60s (prevents Windows sleep while active)
-  python dispatch.py --watch     # Live terminal status dashboard
-"""
-
 from __future__ import annotations
 
 import argparse

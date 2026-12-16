@@ -1,9 +1,3 @@
-"""
-Zero-Cost Data Factory & RLVR Verifier (s1K / LIMO Curation Pipeline)
-Routes synthesis across: Groq Free (100 RPD) -> OpenRouter :free (50 RPD) -> Local RTX 4060 OpenAI server.
-Grades math via math-verify (symbolic) and code via sandboxed pytest, then filters 0 < pass_rate < 1.
-"""
-
 from __future__ import annotations
 
 import hashlib
@@ -47,7 +41,6 @@ def _openai_chat(base_url: str, api_key: str, model: str, prompt: str, max_token
 
 
 def generate_with_free_cascade(prompt: str) -> tuple[str, str]:
-    """Tries Groq Free -> OpenRouter :free -> Local 4060 OpenAI-compatible server."""
     providers = []
     if os.environ.get("GROQ_API_KEY"):
         providers.append(("groq", "https://api.groq.com/openai/v1", os.environ["GROQ_API_KEY"], "openai/gpt-oss-20b"))
@@ -119,7 +112,6 @@ def deduplicate_prompts(items: list[dict[str, Any]], jaccard_thresh: float = 0.8
 
 
 def curate_s1k_batch(raw_items: list[dict[str, Any]], rollouts_per_item: int = 3, output_jsonl: Path = Path("curated_s1k.jsonl")) -> dict[str, Any]:
-    """s1K / LIMO filter: keep only verifiable items with 0 < pass_rate < 1 (goldilocks difficulty)."""
     unique_items = deduplicate_prompts(raw_items)
     curated: list[dict[str, Any]] = []
 

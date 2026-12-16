@@ -1,8 +1,3 @@
-"""
-marimo molab Worker (RTX Pro 6000 Blackwell — 96 GB VRAM, 12h cap)
-SECURITY NOTE: molab notebooks are public-unlisted by default (like GitHub Gists).
-NEVER hardcode tokens in this file — enter them at runtime via getpass or env vars!
-"""
 import getpass
 import os
 import socket

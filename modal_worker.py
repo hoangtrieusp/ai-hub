@@ -1,9 +1,3 @@
-"""
-Modal Detached Worker (L4 / A100) with persistent HF cache Volume.
-Deploy secret first:
-  modal secret create ai-hub-secrets AI_HUB_URL=... AI_HUB_WORKER_TOKEN=... HF_TOKEN=... HF_CKPT_REPO=...
-"""
-
 import modal
 
 app = modal.App("ai-hub-worker")
