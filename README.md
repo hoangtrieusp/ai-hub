@@ -1,45 +1,45 @@
 # AI-Hub
 
-H? th?ng ?i?u ph?i hu?n luy?n AI, t?o d? li?u v? nghi?n c?u t? ??ng ?a n?n t?ng v?i chi ph? **$0/th?ng** (100% Free-Tier). H? th?ng k?t h?p GPU c?c b? (RTX 4060) v?i h? t?ng cloud mi?n ph? (Cloudflare Worker/D1, Hugging Face Hub Xet, Kaggle T4/TPU, Modal L4/A100, GitHub Actions v? Gmail `[AI-HUB]`), t? ??ng l?u checkpoint v? chuy?n m?y khi b? ng?t ? **ho?t ??ng 24/7 ngay c? khi t?t m?y t?nh c? nh?n**.
+Hệ thống điều phối huấn luyện AI, tạo dữ liệu và nghiên cứu tự động đa nền tảng với chi phí **$0/tháng** (100% Free-Tier). Hệ thống kết hợp GPU cục bộ (RTX 4060) với hạ tầng cloud miễn phí (Cloudflare Worker/D1, Hugging Face Hub Xet, Kaggle T4/TPU, Modal L4/A100, GitHub Actions và Gmail `[AI-HUB]`), tự động lưu checkpoint và chuyển máy khi bị ngắt — **hoạt động 24/7 ngay cả khi tắt máy tính cá nhân**.
 
 ---
 
-## 1. Ki?n tr?c h? th?ng
+## 1. Kiến trúc hệ thống
 
-1. **Control Plane (Cloudflare Worker + D1):** Ch?y 24/7 l?m b? n?o gi? h?ng ??i job, c?p/thu h?i lease nguy?n t? (tr?nh 2 m?y ch?y tr?ng 1 job) v? ki?m so?t tr?n quota/ti?n.
-2. **Kho Checkpoint (Hugging Face Hub Xet):** Repo private mi?n ph? (l?n t?i 100 GB) l?u checkpoint `.safetensors` k?m ki?m tra m? b?m SHA-256 ?? resume li?n t?c khi chuy?n backend.
-3. **Compute Workers (Th?c thi):**
-   - `local_4060`: GPU NVIDIA t?i nh? (debug, proxy nh?, kh?ng gi?i h?n gi?).
-   - `kaggle_t4` / `kaggle_tpu`: 30h GPU T4 + 20h TPU/tu?n mi?n ph?.
-   - `modal_l4` / `modal_a100`: Qu? $30 free/th?ng (kh?a tr?n an to?n ? $29) cho c?c job ch?t b?n l?n.
-   - `gh_actions`: T?o/l?c d? li?u CPU qua API mi?n ph? (Groq / OpenRouter `:free`).
-4. **Cloud Auto-Dispatcher (GitHub Actions):** Ch?y `dispatch.py --cloud-only` m?i 30 ph?t (~1.440 ph?t/th?ng, d??i tr?n 2.000 ph?t/th?ng cho private repo) ?? t? k?ch v? chuy?n m?y tr?n cloud khi t?t PC.
-5. **Gmail Bridge (Google Apps Script):** Cho ph?p g?i email ti?u ?? `[AI-HUB]` ?? ra l?nh t? xa v? nh?n email b?o c?o khi job xong ho?c l?i.
+1. **Control Plane (Cloudflare Worker + D1):** Chạy 24/7 làm bộ não giữ hàng đợi job, cấp/thu hồi lease nguyên tử (tránh 2 máy chạy trùng 1 job) và kiểm soát trần quota/tiền.
+2. **Kho Checkpoint (Hugging Face Hub Xet):** Repo private miễn phí (lên tới 100 GB) lưu checkpoint `.safetensors` kèm kiểm tra mã băm SHA-256 để resume liên tục khi chuyển backend.
+3. **Compute Workers (Thực thi):**
+   - `local_4060`: GPU NVIDIA tại nhà (debug, proxy nhỏ, không giới hạn giờ).
+   - `kaggle_t4` / `kaggle_tpu`: 30h GPU T4 + 20h TPU/tuần miễn phí.
+   - `modal_l4` / `modal_a100`: Quỹ $30 free/tháng (khóa trần an toàn ở $29) cho các job chốt bản lớn.
+   - `gh_actions`: Tạo/lọc dữ liệu CPU qua API miễn phí (Groq / OpenRouter `:free`).
+4. **Cloud Auto-Dispatcher (GitHub Actions):** Chạy `dispatch.py --cloud-only` mỗi 30 phút (~1.440 phút/tháng, dưới trần 2.000 phút/tháng cho private repo) để tự kích và chuyển máy trên cloud khi tắt PC.
+5. **Gmail Bridge (Google Apps Script):** Cho phép gửi email tiêu đề `[AI-HUB]` để ra lệnh từ xa và nhận email báo cáo khi job xong hoặc lỗi.
 
 ---
 
-## 2. Y?u c?u chu?n b? tr??c khi c?i ??t
+## 2. Yêu cầu chuẩn bị trước khi cài đặt
 
-### Ph?n m?m tr?n m?y t?nh (Windows 11 / Linux)
+### Phần mềm trên máy tính (Windows 11 / Linux)
 - **Python 3.11+** (`python --version`)
-- **Node.js 20+** & **npm** (`node -v`) ? d?ng cho Cloudflare Wrangler
+- **Node.js 20+** & **npm** (`node -v`) — dùng cho Cloudflare Wrangler
 - **Git** & **GitHub CLI (`gh`)** (`gh auth login`)
-- (Khuy?n d?ng n?u ch?y local) **GPU NVIDIA + CUDA** cho `local_4060`
+- (Khuyên dùng nếu chạy local) **GPU NVIDIA + CUDA** cho `local_4060`
 
-### T?i kho?n Free-Tier c?n t?o (1 t?i kho?n/n?n t?ng)
-1. **GitHub** (repo **Private** ?? ch?y Actions mi?n ph? 2.000 ph?t/th?ng)
-2. **Cloudflare** (g?i Free cho Workers & D1)
-3. **Hugging Face** (t?o 1 Private Model Repo)
-4. **Kaggle** (x?c th?c S?T ?? b?t GPU/TPU mi?n ph?)
-5. **Modal** (g?i Starter mi?n ph? $30/th?ng)
-6. **Groq** & **OpenRouter** (t?o API Key; tr?n OpenRouter n?n ??t h?n m?c chi ti?u `$0` ?? ch?ng ph?t sinh ph?)
-7. **Google Account** (d?ng Gmail & Google Apps Script)
+### Tài khoản Free-Tier cần tạo (1 tài khoản/nền tảng)
+1. **GitHub** (repo **Private** để chạy Actions miễn phí 2.000 phút/tháng)
+2. **Cloudflare** (gói Free cho Workers & D1)
+3. **Hugging Face** (tạo 1 Private Model Repo)
+4. **Kaggle** (xác thực SĐT để bật GPU/TPU miễn phí)
+5. **Modal** (gói Starter miễn phí $30/tháng)
+6. **Groq** & **OpenRouter** (tạo API Key; trên OpenRouter nên đặt hạn mức chi tiêu `$0` để chống phát sinh phí)
+7. **Google Account** (dùng Gmail & Google Apps Script)
 
 ---
 
-## 3. H??ng d?n c?i ??t t? con s? 0
+## 3. Hướng dẫn cài đặt từ con số 0
 
-### B??c 1: T?i m? ngu?n & c?i th? vi?n
+### Bước 1: Tải mã nguồn & cài thư viện
 
 ```bash
 git clone https://github.com/<your-gh-user>/ai-hub.git
@@ -48,14 +48,14 @@ pip install -r requirements.txt
 pip install kaggle modal huggingface_hub python-dotenv
 ```
 
-### B??c 2: T?o kho l?u Checkpoint tr?n Hugging Face
+### Bước 2: Tạo kho lưu Checkpoint trên Hugging Face
 
-1. ??ng nh?p Hugging Face ? t?o **New Model** ? ??t t?n v? d? `<your-hf-user>/ai-hub-ckpts` ? ch?n **Private**.
-2. V?o **Settings ? Access Tokens ? Create new token ? Fine-grained**:
-   - Ch? c?p quy?n **Write** cho ??ng repo `<your-hf-user>/ai-hub-ckpts` (v? Read own repos).
-   - L?u token l?i d?ng cho bi?n `HF_TOKEN`.
+1. Đăng nhập Hugging Face → tạo **New Model** → đặt tên ví dụ `<your-hf-user>/ai-hub-ckpts` → chọn **Private**.
+2. Vào **Settings → Access Tokens → Create new token → Fine-grained**:
+   - Chỉ cấp quyền **Write** cho đúng repo `<your-hf-user>/ai-hub-ckpts` (và Read own repos).
+   - Lưu token lại dùng cho biến `HF_TOKEN`.
 
-### B??c 3: Tri?n khai Control Plane l?n Cloudflare (Worker + D1)
+### Bước 3: Triển khai Control Plane lên Cloudflare (Worker + D1)
 
 ```bash
 cd cloudflare
@@ -63,16 +63,16 @@ npm install
 npx wrangler login
 ```
 
-1. T?o D1 database:
+1. Tạo D1 database:
    ```bash
    npx wrangler d1 create ai-hub-db
    ```
-   Copy `database_id` v?a hi?n ra v? d?n thay v?o file `cloudflare/wrangler.toml`.
-2. N?p c?u tr?c b?ng v?o D1:
+   Copy `database_id` vừa hiện ra và dán thay vào file `cloudflare/wrangler.toml`.
+2. Nạp cấu trúc bảng vào D1:
    ```bash
    npx wrangler d1 execute ai-hub-db --remote --file=schema.sql
    ```
-3. T?o 3 chu?i m?t kh?u ng?u nhi?n (32+ k? t?) cho `HUB_ADMIN_TOKEN`, `HUB_WORKER_TOKEN`, `ALERT_WEBHOOK_SECRET`, r?i n?p v?o Worker:
+3. Tạo 3 chuỗi mật khẩu ngẫu nhiên (32+ ký tự) cho `HUB_ADMIN_TOKEN`, `HUB_WORKER_TOKEN`, `ALERT_WEBHOOK_SECRET`, rồi nạp vào Worker:
    ```bash
    npx wrangler secret put HUB_ADMIN_TOKEN
    npx wrangler secret put HUB_WORKER_TOKEN
@@ -82,49 +82,49 @@ npx wrangler login
    ```bash
    npx wrangler deploy
    ```
-   Ghi l?i URL Worker d?ng `https://ai-hub-control-plane.<your-subdomain>.workers.dev` (??y l? `AI_HUB_URL`).
+   Ghi lại URL Worker dạng `https://ai-hub-control-plane.<your-subdomain>.workers.dev` (đây là `AI_HUB_URL`).
 
-### B??c 4: Thi?t l?p c?u n?i Gmail `[AI-HUB]` (Google Apps Script)
+### Bước 4: Thiết lập cầu nối Gmail `[AI-HUB]` (Google Apps Script)
 
-1. M? [script.google.com](https://script.google.com) ? **New project**.
-2. X?a code m?c ??nh, d?n to?n b? n?i dung file `apps_script_bridge.gs` v?o.
-3. V?o **Project Settings (b?nh r?ng) ? Script Properties ? Add script property**, th?m 3 bi?n:
-   - `WEBHOOK_SECRET`: tr?ng v?i `ALERT_WEBHOOK_SECRET` ? B??c 3.
-   - `AI_HUB_URL`: URL Cloudflare Worker ? B??c 3.
-   - `AI_HUB_ADMIN_TOKEN`: tr?ng v?i `HUB_ADMIN_TOKEN` ? B??c 3.
-4. Nh?n **Deploy ? New deployment ? Web app**:
+1. Mở [script.google.com](https://script.google.com) → **New project**.
+2. Xóa code mặc định, dán toàn bộ nội dung file `apps_script_bridge.gs` vào.
+3. Vào **Project Settings (bánh răng) → Script Properties → Add script property**, thêm 3 biến:
+   - `WEBHOOK_SECRET`: trùng với `ALERT_WEBHOOK_SECRET` ở Bước 3.
+   - `AI_HUB_URL`: URL Cloudflare Worker ở Bước 3.
+   - `AI_HUB_ADMIN_TOKEN`: trùng với `HUB_ADMIN_TOKEN` ở Bước 3.
+4. Nhấn **Deploy → New deployment → Web app**:
    - **Execute as:** `Me`
    - **Who has access:** `Anyone`
-   - Copy **Web app URL** v?a t?o (??y l? `ALERT_WEBHOOK_URL`) v? n?p v?o Cloudflare Worker:
+   - Copy **Web app URL** vừa tạo (đây là `ALERT_WEBHOOK_URL`) và nạp vào Cloudflare Worker:
      ```bash
      npx wrangler secret put ALERT_WEBHOOK_URL
      ```
-5. Trong Apps Script, v?o m?c **Triggers (??ng h?) ? Add Trigger**:
+5. Trong Apps Script, vào mục **Triggers (đồng hồ) → Add Trigger**:
    - Function: `pollCommands` | Event source: `Time-driven` | Type: `Minutes timer` | Interval: `Every minute`.
 
-### B??c 5: C?u h?nh Kaggle (`kaggle_t4` & `kaggle_tpu`)
+### Bước 5: Cấu hình Kaggle (`kaggle_t4` & `kaggle_tpu`)
 
-1. V?o **Kaggle ? Settings ? API** ? t?o Access Token (ho?c t?i `kaggle.json`).
-   - ??t token v?o `~/.kaggle/access_token` (Linux/Mac) ho?c `C:\Users\<USER>\.kaggle\access_token` (Windows).
-2. Ki?m tra tr?n m?y:
+1. Vào **Kaggle → Settings → API** → tạo Access Token (hoặc tải `kaggle.json`).
+   - Đặt token vào `~/.kaggle/access_token` (Linux/Mac) hoặc `C:\Users\<USER>\.kaggle\access_token` (Windows).
+2. Kiểm tra trên máy:
    ```bash
    kaggle kernels list --mine
    ```
-3. V?o **Kaggle ? Settings ? Secrets (Add-ons / User Secrets)**, th?m ?? **4 Secrets** sau ?? worker tr?n Kaggle c? th? g?i v? Hub v? ??y checkpoint:
+3. Vào **Kaggle → Settings → Secrets (Add-ons / User Secrets)**, thêm đủ **4 Secrets** sau để worker trên Kaggle có thể gọi về Hub và đẩy checkpoint:
    - `AI_HUB_URL`
    - `AI_HUB_WORKER_TOKEN`
    - `HF_TOKEN`
    - `HF_CKPT_REPO` (`<your-hf-user>/ai-hub-ckpts`)
-4. S?a `id` trong `dispatch.py` (`KAGGLE_PROFILES`) t? `tyonesp/...` sang `<your-kaggle-username>/ai-hub-worker-t4` v? `<your-kaggle-username>/ai-hub-worker-tpu`.
+4. Sửa `id` trong `dispatch.py` (`KAGGLE_PROFILES`) từ `tyonesp/...` sang `<your-kaggle-username>/ai-hub-worker-t4` và `<your-kaggle-username>/ai-hub-worker-tpu`.
 
-### B??c 6: C?u h?nh Modal (`modal_l4` & `modal_a100`)
+### Bước 6: Cấu hình Modal (`modal_l4` & `modal_a100`)
 
-1. X?c th?c Modal tr?n m?y:
+1. Xác thực Modal trên máy:
    ```bash
    modal setup
    ```
-2. V?o **Modal Dashboard ? Settings ? Usage Limits**, ??t gi?i h?n chi ti?u th?ng ? m?c **`$29`** (th?p h?n m?c $30 free h?ng th?ng ?? ??m b?o kh?ng bao gi? tr? ti?n).
-3. T?o Secret tr?n Modal:
+2. Vào **Modal Dashboard → Settings → Usage Limits**, đặt giới hạn chi tiêu tháng ở mức **`$29`** (thấp hơn mức $30 free hàng tháng để đảm bảo không bao giờ trừ tiền).
+3. Tạo Secret trên Modal:
    ```bash
    modal secret create ai-hub-secrets ^
      AI_HUB_URL="https://ai-hub-control-plane.<your-subdomain>.workers.dev" ^
@@ -133,84 +133,84 @@ npx wrangler login
      HF_CKPT_REPO="<your-hf-user>/ai-hub-ckpts"
    ```
 
-### B??c 7: T?o file `.env` c?c b?
+### Bước 7: Tạo file `.env` cục bộ
 
-Sao ch?p `.env.example` th?nh `.env` t?i th? m?c g?c v? ?i?n ??y ?? gi? tr?:
+Sao chép `.env.example` thành `.env` tại thư mục gốc và điền đầy đủ giá trị:
 
 ```env
 AI_HUB_URL=https://ai-hub-control-plane.<your-subdomain>.workers.dev
-AI_HUB_ADMIN_TOKEN=<tr?ng HUB_ADMIN_TOKEN>
-AI_HUB_WORKER_TOKEN=<tr?ng HUB_WORKER_TOKEN>
-ALERT_WEBHOOK_SECRET=<tr?ng ALERT_WEBHOOK_SECRET>
-ALERT_WEBHOOK_URL=<Web app URL c?a Apps Script>
+AI_HUB_ADMIN_TOKEN=<trùng HUB_ADMIN_TOKEN>
+AI_HUB_WORKER_TOKEN=<trùng HUB_WORKER_TOKEN>
+ALERT_WEBHOOK_SECRET=<trùng ALERT_WEBHOOK_SECRET>
+ALERT_WEBHOOK_URL=<Web app URL của Apps Script>
 HF_TOKEN=<token Hugging Face fine-grained>
 HF_CKPT_REPO=<your-hf-user>/ai-hub-ckpts
 GH_REPO=<your-gh-user>/ai-hub
-GROQ_API_KEY=<key Groq mi?n ph?>
-OPENROUTER_API_KEY=<key OpenRouter gi?i h?n $0>
+GROQ_API_KEY=<key Groq miễn phí>
+OPENROUTER_API_KEY=<key OpenRouter giới hạn $0>
 ```
 
-> **L?u ? b?o m?t:** File `.env` ?? ???c ch?n trong `.gitignore`. Tuy?t ??i kh?ng commit ho?c chia s? c?ng khai file n?y.
+> **Lưu ý bảo mật:** File `.env` đã được chặn trong `.gitignore`. Tuyệt đối không commit hoặc chia sẻ công khai file này.
 
-### B??c 8: Ch?y ki?m tra to?n h? th?ng (`healthcheck.py`)
+### Bước 8: Chạy kiểm tra toàn hệ thống (`healthcheck.py`)
 
-Quay v? th? m?c g?c `ai-hub` v? ch?y:
+Quay về thư mục gốc `ai-hub` và chạy:
 
 ```bash
 python healthcheck.py
 ```
 
-L?nh n?y s? t? ??ng ki?m tra: ?? 10 bi?n `.env`, bi?n d?ch to?n b? file Python, ki?m tra b?o m?t t? ch?i token sai (HTTP 401), ??y 1 smoke job qua `train_local.py`, upload checkpoint l?n Hugging Face ki?m tra SHA-256, c?p nh?t D1 v? g?i email test `[AI-HUB]`.
+Lệnh này sẽ tự động kiểm tra: đủ 10 biến `.env`, biên dịch toàn bộ file Python, kiểm tra bảo mật từ chối token sai (HTTP 401), đẩy 1 smoke job qua `train_local.py`, upload checkpoint lên Hugging Face kiểm tra SHA-256, cập nhật D1 và gửi email test `[AI-HUB]`.
 
-### B??c 9: B?t Cloud Auto-Dispatcher 24/7 (t?t PC v?n ch?y)
+### Bước 9: Bật Cloud Auto-Dispatcher 24/7 (tắt PC vẫn chạy)
 
-1. ??y to?n b? code l?n **Private Repo** tr?n GitHub c?a b?n (`<your-gh-user>/ai-hub`).
-2. V?o **GitHub Repo ? Settings ? Secrets and variables ? Actions ? New repository secret**, th?m **5 Secrets**:
+1. Đẩy toàn bộ code lên **Private Repo** trên GitHub của bạn (`<your-gh-user>/ai-hub`).
+2. Vào **GitHub Repo → Settings → Secrets and variables → Actions → New repository secret**, thêm **5 Secrets**:
    - `AI_HUB_URL`
    - `AI_HUB_ADMIN_TOKEN`
-   - `KAGGLE_API_TOKEN` (n?i dung file `access_token` c?a Kaggle)
-   - `MODAL_TOKEN_ID` (l?y trong `~/.modal.toml`)
-   - `MODAL_TOKEN_SECRET` (l?y trong `~/.modal.toml`)
-3. V?o tab **Actions ? AI-Hub Cloud Auto-Dispatcher ? Run workflow** ?? ch?y th?. Khi b?o xanh (`success`), h? th?ng s? t? ??ng qu?t v? ?i?u ph?i job m?i 30 ph?t 24/7.
+   - `KAGGLE_API_TOKEN` (nội dung file `access_token` của Kaggle)
+   - `MODAL_TOKEN_ID` (lấy trong `~/.modal.toml`)
+   - `MODAL_TOKEN_SECRET` (lấy trong `~/.modal.toml`)
+3. Vào tab **Actions → AI-Hub Cloud Auto-Dispatcher → Run workflow** để chạy thử. Khi báo xanh (`success`), hệ thống sẽ tự động quét và điều phối job mỗi 30 phút 24/7.
 
 ---
 
-## 4. H??ng d?n v?n h?nh h?ng ng?y
+## 4. Hướng dẫn vận hành hàng ngày
 
-### ?i?u ph?i & theo d?i
+### Điều phối & theo dõi
 
 ```bash
-# Ch?y ?i?u ph?i tr?n PC (t?n d?ng RTX 4060 + cloud, t? gi? m?y kh?ng sleep)
+# Chạy điều phối trên PC (tận dụng RTX 4060 + cloud, tự giữ máy không sleep)
 python dispatch.py --loop 60
 
-# Xem b?ng tr?ng th?i h?ng ??i v? quota th?c t?
+# Xem bảng trạng thái hàng đợi và quota thực tế
 python dispatch.py --watch
 
-# Ch?y 1 l??t ch? cho c?c backend cloud
+# Chạy 1 lượt chỉ cho các backend cloud
 python dispatch.py --cloud-only
 ```
 
-### S? d?ng c?c Engine & Plugin AI
+### Sử dụng các Engine & Plugin AI
 
-- **Sinh & l?c d? li?u (`engines/data_factory.py`):** T?ng Groq ? OpenRouter `:free` ? Local 4060, t? l?c tr?ng v? ki?m to?n to?n/code (`math-verify` / `pytest`).
-- **Hu?n luy?n QLoRA (`engines/train_unsloth.py`):** 4-bit Unsloth + Liger-Kernel + `?P` LR scaling + resume checkpoint Safetensors.
-- **T? nghi?n c?u HPO (`engines/auto_research.py`):** Th? nghi?m c?u h?nh nh? tr?n m?y r? r?i t? scale `?P` ??y l?n cloud m?nh.
-- **G?p LoRA tr?n CPU (`plugins/merge_soar.py`):** TIES + tr?c giao Gram-Schmidt kh?ng t?n VRAM.
-- **Suy lu?n t?ng c??ng (`plugins/ttc_router.py`):** `s1` budget forcing, `First Finish Search` song song, `Symbolic-MoE`.
+- **Sinh & lọc dữ liệu (`engines/data_factory.py`):** Tầng Groq → OpenRouter `:free` → Local 4060, tự lọc trùng và kiểm toán toán/code (`math-verify` / `pytest`).
+- **Huấn luyện QLoRA (`engines/train_unsloth.py`):** 4-bit Unsloth + Liger-Kernel + `μP` LR scaling + resume checkpoint Safetensors.
+- **Tự nghiên cứu HPO (`engines/auto_research.py`):** Thử nghiệm cấu hình nhỏ trên máy rẻ rồi tự scale `μP` đẩy lên cloud mạnh.
+- **Gộp LoRA trên CPU (`plugins/merge_soar.py`):** TIES + trực giao Gram-Schmidt không tốn VRAM.
+- **Suy luận tăng cường (`plugins/ttc_router.py`):** `s1` budget forcing, `First Finish Search` song song, `Symbolic-MoE`.
 
-### Quy t?c ch?n Backend ?? t?i ?u $0/th?ng
+### Quy tắc chọn Backend để tối ưu $0/tháng
 
-| Nhu c?u | `target_backend` | `fallback_backend` |
+| Nhu cầu | `target_backend` | `fallback_backend` |
 |---|---|---|
-| T?o/l?c dataset, eval API | `gh_actions` | `local_4060` |
-| Debug, HPO proxy, model 1.5B?3B | `local_4060` (ho?c `kaggle_t4`) | `kaggle_t4` |
-| Train QLoRA 7B d?i h?i | `kaggle_t4` / `kaggle_tpu` | `modal_l4` |
-| Ch?t b?n final, model 14B+ | `modal_l4` / `modal_a100` | `kaggle_t4` |
+| Tạo/lọc dataset, eval API | `gh_actions` | `local_4060` |
+| Debug, HPO proxy, model 1.5B–3B | `local_4060` (hoặc `kaggle_t4`) | `kaggle_t4` |
+| Train QLoRA 7B dài hơi | `kaggle_t4` / `kaggle_tpu` | `modal_l4` |
+| Chốt bản final, model 14B+ | `modal_l4` / `modal_a100` | `kaggle_t4` |
 
 ---
 
-## 5. X? l? l?i th??ng g?p
+## 5. Xử lý lỗi thường gặp
 
-- **HTTP 403 khi g?i `*.workers.dev`:** Cloudflare WAF ch?n `User-Agent` m?c ??nh c?a Python `urllib`. T?t c? script trong repo ?? g?n s?n header `User-Agent: AI-Hub-.../2.0`.
-- **PowerShell b?o l?i v?i `&&`:** Windows PowerShell 5.1 kh?ng h? tr? `&&`, h?y d?ng `;` ho?c ch?y t?ng l?nh ri?ng.
-- **Kaggle b?o kernel ?ang `RUNNING` ho?c k?t:** Ch? phi?n c? k?t th?c ho?c h?y th? c?ng tr?n Kaggle Kernels; `dispatch.py` t? b? qua ?? tr?nh ??y tr?ng.
+- **HTTP 403 khi gọi `*.workers.dev`:** Cloudflare WAF chặn `User-Agent` mặc định của Python `urllib`. Tất cả script trong repo đã gắn sẵn header `User-Agent: AI-Hub-.../2.0`.
+- **PowerShell báo lỗi với `&&`:** Windows PowerShell 5.1 không hỗ trợ `&&`, hãy dùng `;` hoặc chạy từng lệnh riêng.
+- **Kaggle báo kernel đang `RUNNING` hoặc kẹt:** Chờ phiên cũ kết thúc hoặc hủy thủ công trên Kaggle Kernels; `dispatch.py` tự bỏ qua để tránh đẩy trùng.
