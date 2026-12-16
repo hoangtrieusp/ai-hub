@@ -1,0 +1,116 @@
+from __future__ import annotations
+
+import math
+from pathlib import Path
+
+import pytest
+
+from dispatch import _resolve_gate_eval_score, filter_jobs_by_mode
+from engines.auto_research import _trial_rank_key, choose_optimal_backend, mup_transfer_config, mutate_hyperparams
+from engines.data_factory import deduplicate_prompts, extract_boxed, verify_code, verify_math
+from worker_wrapper import FeistelDataCursor, ZClipGuard
+
+
+def test_feistel_bijection() -> None:
+    for n in (1, 2, 7, 16, 100, 1000):
+        c = FeistelDataCursor(n, seed=123)
+        seen = [c.sample_index(i) for i in range(n)]
+        assert len(set(seen)) == n
+        assert min(seen) == 0 and max(seen) == n - 1
+
+
+def test_zclip_guard() -> None:
+    g = ZClipGuard(window=20, z_thresh=3.0)
+    for _ in range(15):
+        ok, _ = g.check(1.0)
+        assert ok
+    ok_spike, z = g.check(50.0)
+    assert not ok_spike and z > 3.0
+    ok_nan, _ = g.check(float("nan"))
+    assert not ok_nan
+
+
+def test_extract_boxed_and_verify_math() -> None:
+    assert extract_boxed(r"Step 1... \boxed{\frac{1}{2}}") == r"\frac{1}{2}"
+    assert verify_math(r"Answer: \boxed{42}", "42")
+    assert not verify_math("", "")
+    assert not verify_math("   ", "   ")
+
+
+def test_verify_code_sandbox() -> None:
+    assert verify_code("def add(a, b):\n    return a + b\n", "from solution import add\ndef test_a():\n    assert add(2, 3) == 5\n")
+    assert not verify_code("import os\ndef add(a, b): return os.getpid()", "from solution import add\ndef test_a(): assert add(1, 2)")
+    assert not verify_code("def leak(): return open('.env').read()", "from solution import leak\ndef test_l(): assert leak()")
+
+
+def test_deduplicate_prompts() -> None:
+    items = [
+        {"prompt": "Solve the linear equation two x plus four equals ten"},
+        {"prompt": "Solve the linear equation two x plus four equals ten"},
+        {"prompt": "Find the integral of sine squared x from zero to pi"},
+    ]
+    out = deduplicate_prompts(items)
+    assert len(out) == 2
+
+
+def test_auto_research_helpers() -> None:
+    cfg = mup_transfer_config({"lr": 2e-4, "lora_r": 16}, 1536, 3072, "qwen-7b")
+    assert cfg["mup_lr_prescaled"] is True
+    assert math.isclose(cfg["lr"], 1e-4, rel_tol=1e-6)
+    mut = mutate_hyperparams({"lr": 2e-4, "global_batch_size": 16, "seq_len": 1024}, [], seed=7)
+    assert "lr" in mut and mut["lora_r"] in (8, 16, 32)
+    quotas = [
+        {"backend": "local_4060", "active_sessions": 0, "max_concurrent": 1},
+        {"backend": "kaggle_t4", "active_sessions": 0, "max_concurrent": 1},
+        {"backend": "modal_a100", "active_sessions": 0, "max_concurrent": 1},
+    ]
+    assert choose_optimal_backend("proxy_search", "qwen-1.5b", quotas) == "local_4060"
+    assert choose_optimal_backend("train", "qwen-14b", quotas) == "modal_a100"
+    g_eval = [{"eval_score": 0.8, "best_val_loss": 1.2}]
+    g_no_eval = [{"eval_score": None, "best_val_loss": 0.5}]
+    assert _trial_rank_key(g_eval) < _trial_rank_key(g_no_eval)
+
+
+def test_dispatch_helpers() -> None:
+    jobs = [
+        {"job_id": "j1", "project": "nckh-1", "stage": "proxy_search"},
+        {"job_id": "j2", "project": "eval-1", "stage": "eval"},
+        {"job_id": "j3", "project": "prod-1", "stage": "train"},
+    ]
+    assert [j["job_id"] for j in filter_jobs_by_mode(jobs, "research")] == ["j1"]
+    assert [j["job_id"] for j in filter_jobs_by_mode(jobs, "eval")] == ["j2"]
+    assert [j["job_id"] for j in filter_jobs_by_mode(jobs, "train")] == ["j3"]
+    assert _resolve_gate_eval_score({"eval_score": None, "parent_eval_score": 0.72}, {}) == 0.72
+    assert _resolve_gate_eval_score({"eval_score": None}, {"winner_eval_score": 0.65}) == 0.65
+
+
+def test_merge_soar_validation_and_lora(tmp_path: Path) -> None:
+    torch = pytest.importorskip("torch")
+    safetensors_torch = pytest.importorskip("safetensors.torch")
+    from plugins.merge_soar import orthogonal_merge_safetensors
+
+    p1 = tmp_path / "a1.safetensors"
+    p2 = tmp_path / "a2.safetensors"
+    out = tmp_path / "merged.safetensors"
+    b1 = torch.tensor([[1.0, 0.0], [0.0, 1.0], [0.0, 0.0]])
+    a1 = torch.tensor([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]])
+    b2 = torch.tensor([[0.0, 0.0], [0.0, 0.0], [1.0, 0.0]])
+    a2 = torch.tensor([[0.0, 0.0, 1.0], [0.0, 0.0, 0.0]])
+    safetensors_torch.save_file({"layer.lora_A.weight": a1, "layer.lora_B.weight": b1}, str(p1))
+    safetensors_torch.save_file({"layer.lora_A.weight": a2, "layer.lora_B.weight": b2}, str(p2))
+
+    with pytest.raises(ValueError):
+        orthogonal_merge_safetensors([p1, p2], out, weights=[float("nan"), 1.0])
+
+    orthogonal_merge_safetensors([p1, p2], out, weights=[1.0, 1.0], trim_density=0.0)
+    m0 = safetensors_torch.load_file(str(out))
+    delta0 = m0["layer.lora_B.weight"] @ m0["layer.lora_A.weight"]
+    assert torch.allclose(delta0, b1 @ a1, atol=1e-4)
+
+    orthogonal_merge_safetensors([p1, p2], out, weights=[0.5, 0.5], trim_density=1.0)
+    m1 = safetensors_torch.load_file(str(out))
+    delta1 = m1["layer.lora_B.weight"] @ m1["layer.lora_A.weight"]
+    expected = 0.5 * (b1 @ a1) + 0.5 * (b2 @ a2)
+    u, s, vh = torch.linalg.svd(expected, full_matrices=False)
+    rank2_expected = (u[:, :2] * s[:2]) @ vh[:2, :]
+    assert torch.allclose(delta1, rank2_expected, atol=1e-4)

@@ -54,53 +54,73 @@ function doPost(e) {
 }
 
 function pollCommands() {
-  var props = PropertiesService.getScriptProperties();
-  var owner = Session.getEffectiveUser().getEmail().trim().toLowerCase();
-  var hubUrl = String(props.getProperty("AI_HUB_URL") || "").replace(/\/+$/, "");
-  var adminToken = String(props.getProperty("AI_HUB_ADMIN_TOKEN") || "");
-  if (hubUrl.indexOf("https://") !== 0 || !adminToken) return;
+  var lock = LockService.getScriptLock();
+  if (!lock.tryLock(10000)) return;
+  try {
+    var props = PropertiesService.getScriptProperties();
+    var owner = Session.getEffectiveUser().getEmail().trim().toLowerCase();
+    var hubUrl = String(props.getProperty("AI_HUB_URL") || "").replace(/\/+$/, "");
+    var adminToken = String(props.getProperty("AI_HUB_ADMIN_TOKEN") || "");
+    var cmdSecret = String(props.getProperty("CMD_SECRET") || props.getProperty("WEBHOOK_SECRET") || "");
+    if (hubUrl.indexOf("https://") !== 0 || !adminToken || !cmdSecret) return;
 
-  var allowed = { pause: true, cancel: true, retry: true };
-  var threads = GmailApp.search('in:inbox subject:"[AI-HUB]" is:unread', 0, 10);
+    var allowed = { pause: true, cancel: true, retry: true };
+    var threads = GmailApp.search('in:inbox subject:"[AI-HUB]" -subject:"[AI-HUB-ACK]" is:unread', 0, 10);
 
-  for (var t = 0; t < threads.length; t++) {
-    var msgs = threads[t].getMessages();
-    for (var m = 0; m < msgs.length; m++) {
-      var msg = msgs[m];
-      if (!msg.isUnread()) continue;
-      if (extractEmail_(msg.getFrom()) !== owner) continue;
-
-      var unquoted = msg.getPlainBody().split(/\r?\n/).filter(function(ln) {
-        return ln.trim().indexOf(">") !== 0;
-      }).join("\n");
-
-      var rawJson = extractCmdJson_(unquoted);
-      if (!rawJson) continue;
-
-      var cmdObj;
-      try {
-        cmdObj = JSON.parse(rawJson);
-      } catch (e1) {
-        continue;
-      }
-      if (!cmdObj || !allowed[cmdObj.action]) continue;
-
-      try {
-        var resp = UrlFetchApp.fetch(hubUrl + "/command", {
-          method: "post",
-          contentType: "application/json",
-          headers: { Authorization: "Bearer " + adminToken },
-          payload: JSON.stringify(cmdObj),
-          muteHttpExceptions: true,
-        });
-        var code = resp.getResponseCode();
-        if ((code >= 200 && code < 300) || (code >= 400 && code < 500 && code !== 429)) {
-          GmailApp.sendEmail(owner, "[AI-HUB] Command Result", "Executed [AI-HUB-CMD]: " + resp.getContentText().slice(0, 1500));
+    for (var t = 0; t < threads.length; t++) {
+      var msgs = threads[t].getMessages();
+      for (var m = 0; m < msgs.length; m++) {
+        var msg = msgs[m];
+        if (!msg.isUnread()) continue;
+        if (String(msg.getSubject() || "").indexOf("[AI-HUB-ACK]") === 0) {
           msg.markRead();
+          continue;
         }
-      } catch (e2) {
-        Logger.log("pollCommands fetch error: " + e2);
+        if (extractEmail_(msg.getFrom()) !== owner) continue;
+
+        var unquoted = msg.getPlainBody().split(/\r?\n/).filter(function(ln) {
+          return ln.trim().indexOf(">") !== 0;
+        }).join("\n");
+
+        var rawJson = extractCmdJson_(unquoted);
+        if (!rawJson) continue;
+
+        var cmdObj;
+        try {
+          cmdObj = JSON.parse(rawJson);
+        } catch (e1) {
+          continue;
+        }
+        if (!cmdObj || !allowed[cmdObj.action]) continue;
+        if (!constantTimeEqual_(String(cmdObj.secret || ""), cmdSecret)) {
+          msg.markRead();
+          continue;
+        }
+        delete cmdObj.secret;
+
+        try {
+          var resp = UrlFetchApp.fetch(hubUrl + "/command", {
+            method: "post",
+            contentType: "application/json",
+            headers: { Authorization: "Bearer " + adminToken },
+            payload: JSON.stringify(cmdObj),
+            muteHttpExceptions: true,
+          });
+          var code = resp.getResponseCode();
+          if ((code >= 200 && code < 300) || (code >= 400 && code < 500 && code !== 429)) {
+            msg.markRead();
+            GmailApp.sendEmail(
+              owner,
+              "[AI-HUB-ACK] Command Result (" + String(cmdObj.action) + ")",
+              "HTTP " + code + "\n" + resp.getContentText().slice(0, 1500)
+            );
+          }
+        } catch (e2) {
+          Logger.log("pollCommands fetch error: " + e2);
+        }
       }
     }
+  } finally {
+    lock.releaseLock();
   }
 }

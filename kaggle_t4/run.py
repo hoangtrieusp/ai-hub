@@ -4,11 +4,15 @@ import subprocess
 import sys
 from pathlib import Path
 
-if importlib.util.find_spec("bitsandbytes") is None:
-    subprocess.check_call([
-        sys.executable, "-m", "pip", "install", "-q", "--no-cache-dir",
-        "bitsandbytes>=0.43.0", "peft", "trl", "accelerate",
-    ])
+REQUIRED_PKGS = {
+    "bitsandbytes": "bitsandbytes>=0.43.0",
+    "peft": "peft",
+    "trl": "trl",
+    "accelerate": "accelerate",
+}
+missing = [spec for mod, spec in REQUIRED_PKGS.items() if importlib.util.find_spec(mod) is None]
+if missing:
+    subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", "--no-cache-dir", *missing])
 
 from kaggle_secrets import UserSecretsClient
 

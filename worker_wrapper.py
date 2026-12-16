@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import concurrent.futures
 import hashlib
+import http.client
 import json
 import math
 import os
+import random
 import shutil
 import signal
 import threading
@@ -88,20 +90,36 @@ class HubClient:
         self.base_url = base_url.rstrip("/")
         self.token = token
 
-    def post(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
+    def post(self, path: str, payload: dict[str, Any], max_retries: int = 3) -> dict[str, Any]:
         data = json.dumps(payload).encode("utf-8")
-        req = urllib.request.Request(
-            f"{self.base_url}{path}",
-            data=data,
-            headers={
-                "Authorization": f"Bearer {self.token}",
-                "Content-Type": "application/json",
-                "User-Agent": "AI-Hub-Worker/2.0",
-            },
-            method="POST",
-        )
-        with urllib.request.urlopen(req, timeout=20) as resp:
-            return json.loads(resp.read().decode("utf-8"))
+        last_exc: Exception | None = None
+        for attempt in range(max(1, max_retries)):
+            req = urllib.request.Request(
+                f"{self.base_url}{path}",
+                data=data,
+                headers={
+                    "Authorization": f"Bearer {self.token}",
+                    "Content-Type": "application/json",
+                    "User-Agent": "AI-Hub-Worker/2.0",
+                },
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=20) as resp:
+                    return json.loads(resp.read().decode("utf-8"))
+            except urllib.error.HTTPError as he:
+                last_exc = he
+                if he.code in (429, 502, 503, 504) and attempt + 1 < max_retries:
+                    time.sleep((2 ** attempt) + random.uniform(0.1, 0.6))
+                    continue
+                raise
+            except (urllib.error.URLError, TimeoutError, ConnectionError, http.client.IncompleteRead) as ne:
+                last_exc = ne
+                if attempt + 1 < max_retries:
+                    time.sleep((2 ** attempt) + random.uniform(0.1, 0.6))
+                    continue
+                raise
+        raise RuntimeError(f"Hub POST {path} failed: {last_exc}")
 
 
 def sha256_file(path: Path) -> str:
@@ -142,6 +160,8 @@ def run_resilient_job(
     load_ckpt_fn: Callable[[str, str, Path], None] | None = None,
     init_fn: Callable[[dict[str, Any]], int] | None = None,
     eval_fn: Callable[[dict[str, Any]], float | None] | None = None,
+    stage_handlers: dict[str, Callable[[dict[str, Any]], float | None]] | None = None,
+    job_id: str | None = None,
     dataset_len: int = 1000,
     dataset_sha256: str = "",
     max_wall_seconds: int = 39600,
@@ -156,13 +176,17 @@ def run_resilient_job(
     if not is_master:
         return
 
-    claim = hub.post("/jobs/claim", {"backend": backend, "worker_instance_id": worker_instance_id})
+    claim_payload: dict[str, Any] = {"backend": backend, "worker_instance_id": worker_instance_id}
+    if job_id:
+        claim_payload["job_id"] = job_id
+    claim = hub.post("/jobs/claim", claim_payload)
     job = claim.get("job")
     if not job:
         print(f"[AI-HUB] No runnable job for {backend}: {claim.get('reason')}")
         return
 
     job_id = job["job_id"]
+    stage = str(job.get("stage", "train"))
     config = json.loads(job["config_json"])
     latest_ckpt = claim.get("latest_checkpoint")
     start_step = int(latest_ckpt["step"]) if latest_ckpt else 0
@@ -177,9 +201,9 @@ def run_resilient_job(
         "preempt": False,
         "reaped": False,
         "preempt_reason": "",
+        "last_hb_ts": time.monotonic(),
     }
     stop_hb = threading.Event()
-    last_hb_ts = [time.time()]
     last_hb_tokens = [0]
 
     prev_sigterm = None
@@ -206,12 +230,19 @@ def run_resilient_job(
             pass
         return None
 
+    def _elapsed_since_hb() -> int:
+        with state_lock:
+            now = time.monotonic()
+            elapsed = max(0, int(now - state["last_hb_ts"]))
+            state["last_hb_ts"] = now
+            return elapsed
+
     def _hb_loop() -> None:
         while not stop_hb.wait(60):
-            now = time.time()
-            elapsed = max(1, int(now - last_hb_ts[0]))
-            last_hb_ts[0] = now
             with state_lock:
+                now = time.monotonic()
+                elapsed = max(1, int(now - state["last_hb_ts"]))
+                state["last_hb_ts"] = now
                 cur_step = state["step"]
                 cur_loss = state["loss"]
                 cur_gnorm = state["gnorm"]
@@ -235,6 +266,7 @@ def run_resilient_job(
                         "vram_mb": _sample_vram_mb(),
                         "tokens_per_sec": tps,
                     },
+                    max_retries=2,
                 )
                 action = resp.get("action", "continue")
                 if action != "continue":
@@ -258,6 +290,52 @@ def run_resilient_job(
     ckpt_dir = Path(os.environ.get("CKPT_TMP_DIR", "/tmp/ai_hub_ckpts")) / job_id
     ckpt_dir.mkdir(parents=True, exist_ok=True)
 
+    if stage_handlers and stage in stage_handlers:
+        try:
+            stage_score = stage_handlers[stage](config)
+            if not state["reaped"]:
+                final_elapsed = _elapsed_since_hb()
+                fp: dict[str, Any] = {
+                    "job_id": job_id,
+                    "backend": backend,
+                    "worker_instance_id": worker_instance_id,
+                    "outcome": "completed",
+                    "elapsed_sec": final_elapsed,
+                    "cost_cents": estimate_cost_cents(backend, final_elapsed),
+                }
+                if stage_score is not None and math.isfinite(stage_score):
+                    fp["eval_score"] = stage_score
+                hub.post("/jobs/finish", fp)
+        except Exception as exc:
+            if not state["reaped"]:
+                final_elapsed = _elapsed_since_hb()
+                try:
+                    hub.post(
+                        "/jobs/finish",
+                        {
+                            "job_id": job_id,
+                            "backend": backend,
+                            "worker_instance_id": worker_instance_id,
+                            "outcome": "failed",
+                            "elapsed_sec": final_elapsed,
+                            "cost_cents": estimate_cost_cents(backend, final_elapsed),
+                            "error": str(exc),
+                        },
+                    )
+                except Exception:
+                    pass
+            raise
+        finally:
+            stop_hb.set()
+            hb_thread.join(timeout=5.0)
+            if is_main:
+                if prev_sigterm is not None:
+                    signal.signal(signal.SIGTERM, prev_sigterm)
+                if prev_sigint is not None:
+                    signal.signal(signal.SIGINT, prev_sigint)
+            shutil.rmtree(ckpt_dir, ignore_errors=True)
+        return
+
     try:
         if init_fn is not None:
             resolved_len = int(init_fn(config))
@@ -276,6 +354,7 @@ def run_resilient_job(
             resume_path.unlink(missing_ok=True)
     except Exception as init_exc:
         stop_hb.set()
+        hb_thread.join(timeout=5.0)
         if is_main:
             if prev_sigterm is not None:
                 signal.signal(signal.SIGTERM, prev_sigterm)
@@ -290,13 +369,14 @@ def run_resilient_job(
                         "backend": backend,
                         "worker_instance_id": worker_instance_id,
                         "outcome": "failed",
-                        "elapsed_sec": int(time.time() - last_hb_ts[0]),
+                        "elapsed_sec": _elapsed_since_hb(),
                         "cost_cents": 0,
                         "error": str(init_exc),
                     },
                 )
             except Exception:
                 pass
+        shutil.rmtree(ckpt_dir, ignore_errors=True)
         raise
 
     cursor = FeistelDataCursor(dataset_len=dataset_len, seed=cursor_seed, start_idx=cursor_idx)
@@ -317,6 +397,7 @@ def run_resilient_job(
                 {
                     "ckpt_id": f"{job_id}-s{cur_step}",
                     "job_id": job_id,
+                    "worker_instance_id": worker_instance_id,
                     "step": cur_step,
                     "storage_uri": remote_uri,
                     "sha256": digest,
@@ -334,7 +415,7 @@ def run_resilient_job(
             local_path.unlink(missing_ok=True)
             local_path.with_suffix(".opt.pt").unlink(missing_ok=True)
 
-    start_time = time.time()
+    start_time = time.monotonic()
     max_steps = int(job["max_steps"])
     batch_size = int(config.get("global_batch_size", 16))
     seq_len = int(config.get("seq_len", 1024))
@@ -346,7 +427,7 @@ def run_resilient_job(
                 print(f"[AI-HUB] Worker reaped (409) for {job_id}, aborting without overwrite.")
                 return
 
-            if state["preempt"] or (time.time() - start_time) >= max_wall_seconds:
+            if state["preempt"] or (time.monotonic() - start_time) >= max_wall_seconds:
                 reason = state["preempt_reason"] or "wall_clock_cap"
                 if pending_future:
                     pending_future.result(timeout=upload_timeout_s)
@@ -359,8 +440,9 @@ def run_resilient_job(
                     save_ckpt_fn(p, state["step"])
                     _upload_and_commit(p, state["step"], state["loss"], state["gnorm"], cursor.idx)
                     last_committed_step = state["step"]
-                outcome = "cancelled" if state["remote_action"] == "cancelled" else "preempted"
-                final_elapsed = int(time.time() - last_hb_ts[0])
+                remote_act = state["remote_action"]
+                outcome = remote_act if remote_act in ("cancelled", "paused", "pruned") else "preempted"
+                final_elapsed = _elapsed_since_hb()
                 hub.post(
                     "/jobs/finish",
                     {
@@ -417,7 +499,7 @@ def run_resilient_job(
             print(f"[AI-HUB] Worker reaped (409) during eval for {job_id}, aborting.")
             return
 
-        final_elapsed = int(time.time() - last_hb_ts[0])
+        final_elapsed = _elapsed_since_hb()
         finish_payload: dict[str, Any] = {
             "job_id": job_id,
             "backend": backend,
@@ -432,7 +514,7 @@ def run_resilient_job(
         clean_exit = True
     except Exception as exc:
         if not state["reaped"]:
-            final_elapsed = int(time.time() - last_hb_ts[0])
+            final_elapsed = _elapsed_since_hb()
             try:
                 hub.post(
                     "/jobs/finish",
@@ -453,10 +535,11 @@ def run_resilient_job(
         raise
     finally:
         stop_hb.set()
+        hb_thread.join(timeout=5.0)
         if is_main:
             if prev_sigterm is not None:
                 signal.signal(signal.SIGTERM, prev_sigterm)
             if prev_sigint is not None:
                 signal.signal(signal.SIGINT, prev_sigint)
-        uploader.shutdown(wait=clean_exit)
+        uploader.shutdown(wait=True, cancel_futures=not clean_exit)
         shutil.rmtree(ckpt_dir, ignore_errors=True)

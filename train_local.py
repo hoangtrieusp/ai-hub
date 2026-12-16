@@ -14,8 +14,9 @@ from engines.train_unsloth import run_qlora_worker
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--max-wall-seconds", type=int, default=int(os.environ.get("MAX_WALL_SECONDS", "34200")))
+    parser.add_argument("--job-id", type=str, default=None)
     args = parser.parse_args()
     try:
-        run_qlora_worker(backend="local_4060", max_wall_seconds=max(60, args.max_wall_seconds))
+        run_qlora_worker(backend="local_4060", max_wall_seconds=max(60, args.max_wall_seconds), job_id=args.job_id)
     finally:
         Path(".local_4060.pid").unlink(missing_ok=True)

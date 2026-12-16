@@ -9,11 +9,13 @@ image = (
     .apt_install("git", "build-essential")
     .pip_install(
         "torch", "transformers", "safetensors", "huggingface_hub", "hf_transfer", "python-dotenv",
-        "unsloth", "trl", "datasets", "peft", "accelerate", "bitsandbytes", "liger-kernel",
+        "trl", "datasets", "peft", "accelerate", "bitsandbytes",
     )
+    .pip_install("unsloth", "liger-kernel", extra_options="--no-build-isolation")
     .env({"HF_HUB_ENABLE_HF_TRANSFER": "1", "HF_HOME": "/root/.cache/huggingface"})
     .add_local_file("worker_wrapper.py", "/root/worker_wrapper.py")
     .add_local_dir("engines", "/root/engines")
+    .add_local_dir("plugins", "/root/plugins")
 )
 
 

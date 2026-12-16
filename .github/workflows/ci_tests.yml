@@ -17,13 +17,21 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
       - name: Compile Python sources
         run: |
           python -m py_compile dispatch.py worker_wrapper.py train_local.py modal_worker.py healthcheck.py \
             kaggle_t4/run.py kaggle_tpu/run.py \
             engines/train_unsloth.py engines/data_factory.py engines/auto_research.py \
             plugins/merge_soar.py plugins/ttc_router.py
-      - name: Run pytest if tests exist
+      - name: Typecheck Cloudflare Worker
+        working-directory: cloudflare
+        run: |
+          if [ -f package-lock.json ]; then npm ci; else npm install; fi
+          npx tsc --noEmit
+      - name: Run unit tests
         run: |
           pip install -q pytest
-          if [ -d tests ]; then pytest -q; fi
+          pytest -q tests

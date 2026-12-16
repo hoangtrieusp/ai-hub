@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import ast
 import concurrent.futures
 import hashlib
+import http.client
 import json
 import math
 import os
@@ -21,6 +23,40 @@ try:
     load_dotenv()
 except ImportError:
     pass
+
+_FORBIDDEN_IMPORTS = frozenset({
+    "os", "sys", "subprocess", "socket", "urllib", "http", "shutil", "pathlib",
+    "ctypes", "importlib", "builtins", "multiprocessing", "signal", "pty",
+    "fcntl", "resource", "webbrowser", "ftplib", "smtplib", "ssl", "requests", "httpx",
+})
+_FORBIDDEN_CALLS = frozenset({"open", "exec", "eval", "compile", "__import__", "breakpoint", "input"})
+
+
+def _is_safe_python_source(code: str) -> bool:
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        return False
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                root = alias.name.split(".", 1)[0]
+                if root in _FORBIDDEN_IMPORTS:
+                    return False
+        elif isinstance(node, ast.ImportFrom):
+            if node.module:
+                root = node.module.split(".", 1)[0]
+                if root in _FORBIDDEN_IMPORTS:
+                    return False
+        elif isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Name) and node.func.id in _FORBIDDEN_CALLS:
+                return False
+            if isinstance(node.func, ast.Attribute) and node.func.attr in ("system", "popen", "remove", "unlink", "rmdir"):
+                return False
+        elif isinstance(node, ast.Attribute) and node.attr.startswith("__") and node.attr.endswith("__"):
+            if node.attr in ("__subclasses__", "__globals__", "__builtins__", "__import__", "__loader__", "__spec__"):
+                return False
+    return True
 
 
 def _openai_chat(base_url: str, api_key: str, model: str, prompt: str, max_tokens: int = 1024, max_retries: int = 3) -> str:
@@ -45,7 +81,13 @@ def _openai_chat(base_url: str, api_key: str, model: str, prompt: str, max_token
         try:
             with urllib.request.urlopen(req, timeout=45) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
-                return data["choices"][0]["message"]["content"]
+                choices = data.get("choices")
+                if not isinstance(choices, list) or not choices:
+                    raise ValueError("Empty choices in chat completion response")
+                content = choices[0].get("message", {}).get("content")
+                if not isinstance(content, str):
+                    raise ValueError("Missing string content in chat completion response")
+                return content
         except urllib.error.HTTPError as he:
             last_exc = he
             if he.code in (429, 502, 503, 504) and attempt + 1 < max_retries:
@@ -54,7 +96,7 @@ def _openai_chat(base_url: str, api_key: str, model: str, prompt: str, max_token
                 time.sleep(min(delay, 30.0))
                 continue
             raise
-        except (urllib.error.URLError, TimeoutError) as ue:
+        except (urllib.error.URLError, TimeoutError, ConnectionError, http.client.IncompleteRead, json.JSONDecodeError, ValueError) as ue:
             last_exc = ue
             if attempt + 1 < max_retries:
                 time.sleep((2 ** attempt) + random.uniform(0.1, 0.5))
@@ -110,16 +152,23 @@ def extract_boxed(text: str) -> str:
 
 
 def verify_math(prediction: str, gold: str) -> bool:
-    pred_ans = extract_boxed(prediction)
+    pred_ans = extract_boxed(prediction).strip()
+    gold_clean = str(gold or "").strip()
+    if not pred_ans or not gold_clean:
+        return False
     try:
         from math_verify import parse, verify
-        return bool(verify(parse(gold), parse(pred_ans)))
+        return bool(verify(parse(gold_clean), parse(pred_ans)))
     except ImportError:
-        return pred_ans.replace(" ", "").lower() == gold.replace(" ", "").lower()
+        return pred_ans.replace(" ", "").lower() == gold_clean.replace(" ", "").lower()
 
 
 def verify_code(solution_code: str, test_code: str, timeout_s: int = 5) -> bool:
-    with tempfile.TemporaryDirectory() as tmp:
+    if not solution_code.strip() or not test_code.strip():
+        return False
+    if not _is_safe_python_source(solution_code) or not _is_safe_python_source(test_code):
+        return False
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         p = Path(tmp)
         (p / "solution.py").write_text(solution_code, encoding="utf-8")
         (p / "test_solution.py").write_text(test_code, encoding="utf-8")
@@ -136,7 +185,7 @@ def verify_code(solution_code: str, test_code: str, timeout_s: int = 5) -> bool:
                 safe_env[os_key] = os.environ[os_key]
         try:
             res = subprocess.run(
-                [sys.executable, "-m", "pytest", "-q", "--noconftest", "--rootdir", tmp, str(p / "test_solution.py")],
+                [sys.executable, "-I", "-m", "pytest", "-q", "--noconftest", "--rootdir", tmp, str(p / "test_solution.py")],
                 cwd=tmp,
                 env=safe_env,
                 capture_output=True,
@@ -150,6 +199,7 @@ def verify_code(solution_code: str, test_code: str, timeout_s: int = 5) -> bool:
 def deduplicate_prompts(items: list[dict[str, Any]], jaccard_thresh: float = 0.85) -> list[dict[str, Any]]:
     seen_sha: set[str] = set()
     shingles_list: list[set[str]] = []
+    inverted: dict[str, list[int]] = {}
     kept: list[dict[str, Any]] = []
 
     for item in items:
@@ -161,8 +211,13 @@ def deduplicate_prompts(items: list[dict[str, Any]], jaccard_thresh: float = 0.8
             continue
         words = norm.split()
         shingles = {" ".join(words[i : i + 5]) for i in range(max(1, len(words) - 4))}
+        candidate_ids: set[int] = set()
+        for sh in shingles:
+            for cid in inverted.get(sh, ()):
+                candidate_ids.add(cid)
         is_dup = False
-        for prev in shingles_list:
+        for cid in candidate_ids:
+            prev = shingles_list[cid]
             inter = len(shingles & prev)
             union = max(1, len(shingles | prev))
             if inter / union >= jaccard_thresh:
@@ -170,7 +225,10 @@ def deduplicate_prompts(items: list[dict[str, Any]], jaccard_thresh: float = 0.8
                 break
         if not is_dup:
             seen_sha.add(h)
+            idx = len(shingles_list)
             shingles_list.append(shingles)
+            for sh in shingles:
+                inverted.setdefault(sh, []).append(idx)
             kept.append(item)
     return kept
 
@@ -202,33 +260,38 @@ def curate_s1k_batch(
     max_workers: int = 4,
 ) -> dict[str, Any]:
     unique_items = deduplicate_prompts(raw_items)
-    curated: list[dict[str, Any]] = []
+    curated_count = 0
+    output_jsonl.parent.mkdir(parents=True, exist_ok=True)
 
-    if max_workers <= 1 or len(unique_items) <= 1:
-        for item in unique_items:
-            res = _curate_one(item, rollouts_per_item)
-            if res is not None:
-                curated.append(res)
-    else:
-        workers = min(max_workers, len(unique_items))
-        batch_timeout = min(18000, max(180, math.ceil(len(unique_items) / max(1, workers)) * 180))
-        pool = concurrent.futures.ThreadPoolExecutor(max_workers=workers)
-        try:
-            futs = [pool.submit(_curate_one, item, rollouts_per_item) for item in unique_items]
-            for fut in concurrent.futures.as_completed(futs, timeout=batch_timeout):
-                try:
-                    res = fut.result()
-                    if res is not None:
-                        curated.append(res)
-                except Exception:
-                    continue
-        except concurrent.futures.TimeoutError:
-            pass
-        finally:
-            pool.shutdown(wait=False, cancel_futures=True)
+    with output_jsonl.open("w", encoding="utf-8") as out_f:
+        if max_workers <= 1 or len(unique_items) <= 1:
+            for item in unique_items:
+                res = _curate_one(item, rollouts_per_item)
+                if res is not None:
+                    out_f.write(json.dumps(res, ensure_ascii=False) + "\n")
+                    out_f.flush()
+                    curated_count += 1
+        else:
+            workers = min(max_workers, len(unique_items))
+            batch_timeout = min(18000, max(180, math.ceil(len(unique_items) / max(1, workers)) * 180))
+            pool = concurrent.futures.ThreadPoolExecutor(max_workers=workers)
+            try:
+                futs = [pool.submit(_curate_one, item, rollouts_per_item) for item in unique_items]
+                for fut in concurrent.futures.as_completed(futs, timeout=batch_timeout):
+                    try:
+                        res = fut.result()
+                        if res is not None:
+                            out_f.write(json.dumps(res, ensure_ascii=False) + "\n")
+                            out_f.flush()
+                            curated_count += 1
+                    except Exception:
+                        continue
+            except concurrent.futures.TimeoutError:
+                pass
+            finally:
+                pool.shutdown(wait=False, cancel_futures=True)
 
-    output_jsonl.write_text("\n".join(json.dumps(x, ensure_ascii=False) for x in curated), encoding="utf-8")
-    return {"input": len(raw_items), "deduped": len(unique_items), "curated": len(curated), "path": str(output_jsonl)}
+    return {"input": len(raw_items), "deduped": len(unique_items), "curated": curated_count, "path": str(output_jsonl)}
 
 
 if __name__ == "__main__":

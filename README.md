@@ -183,11 +183,24 @@ Lệnh này sẽ tự động kiểm tra: đủ 10 biến `.env`, biên dịch t
 # Chạy điều phối trên PC (tận dụng RTX 4060 + cloud, tự giữ máy không sleep)
 python dispatch.py --loop 60
 
-# Xem bảng trạng thái hàng đợi và quota thực tế
-python dispatch.py --watch
+# Chặn job train nếu điểm eval dưới ngưỡng
+python dispatch.py --min-eval-score 0.6
+
+# Xem bảng trạng thái theo chế độ (all / research / eval / train)
+python dispatch.py --watch --mode research
+
+# Xuất báo cáo kết quả không chứa smoke-test (md / csv / json / tex)
+python dispatch.py --export nckh-project --format tex
 
 # Chạy 1 lượt chỉ cho các backend cloud
 python dispatch.py --cloud-only
+```
+
+### Tự nghiên cứu HPO đa seed
+
+```bash
+python engines/auto_research.py sweep --project nckh-demo --study st1 --trials 3 --seeds 42,43,44
+python engines/auto_research.py promote --project nckh-demo --study st1 --target-model unsloth/Qwen2.5-7B-Instruct-bnb-4bit
 ```
 
 ### Sử dụng các Engine & Plugin AI

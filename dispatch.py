@@ -39,6 +39,9 @@ KAGGLE_PROFILES = {
     },
 }
 
+_LAST_KAGGLE_PUSH: dict[str, float] = {}
+KAGGLE_PUSH_COOLDOWN_SEC = 90.0
+
 
 def set_windows_keep_awake(enable: bool) -> None:
     if os.name == "nt":
@@ -80,21 +83,33 @@ def clean_subprocess_env() -> dict[str, str]:
 
 
 def kaggle_kernel_is_idle(slug: str) -> bool:
-    res = subprocess.run(
-        ["kaggle", "kernels", "status", slug],
-        capture_output=True,
-        text=True,
-        env=clean_subprocess_env(),
-        check=False,
-    )
+    try:
+        res = subprocess.run(
+            ["kaggle", "kernels", "status", slug],
+            capture_output=True,
+            text=True,
+            env=clean_subprocess_env(),
+            timeout=30,
+            check=False,
+        )
+    except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
+        return False
+    if res.returncode != 0:
+        return False
     out = (res.stdout + res.stderr).upper()
+    if any(err in out for err in ("401", "403", "404", "UNAUTHORIZED", "ERROR", "EXCEPTION")):
+        return False
     return not any(s in out for s in ("QUEUED", "RUNNING", "CANCELREQUESTED"))
 
 
 def trigger_kaggle(backend: str) -> bool:
     prof = KAGGLE_PROFILES[backend]
+    last_push = _LAST_KAGGLE_PUSH.get(backend, 0.0)
+    if (time.monotonic() - last_push) < KAGGLE_PUSH_COOLDOWN_SEC:
+        print(f"[DISPATCH] Skip {backend}: within push cooldown window.")
+        return False
     if not kaggle_kernel_is_idle(prof["id"]):
-        print(f"[DISPATCH] Skip {backend}: kernel {prof['id']} already QUEUED/RUNNING.")
+        print(f"[DISPATCH] Skip {backend}: kernel {prof['id']} busy or status check failed.")
         return False
     kdir = Path(prof["dir"])
     kdir.mkdir(parents=True, exist_ok=True)
@@ -120,6 +135,7 @@ def trigger_kaggle(backend: str) -> bool:
         (eng_dir / "__init__.py").write_text("", encoding="utf-8")
     print(f"[DISPATCH] Pushing {prof['id']} ({prof['machine_shape']})...")
     subprocess.run(["kaggle", "kernels", "push", "-p", str(kdir)], env=clean_subprocess_env(), check=True)
+    _LAST_KAGGLE_PUSH[backend] = time.monotonic()
     return True
 
 
@@ -130,16 +146,20 @@ def trigger_modal(backend: str) -> bool:
     return True
 
 
-def trigger_gh_actions(job_id: str, stage: str) -> bool:
+def trigger_gh_actions(job_id: str, stage: str, input_jsonl: str = "") -> bool:
     repo = os.environ.get("GH_REPO", "").strip()
     if not repo or repo == "your-gh-user/ai-hub" or not re.match(r"^[\w.-]+/[\w.-]+$", repo):
         raise ValueError("GH_REPO environment variable must be set to owner/repo")
+    cmd = [
+        "gh", "workflow", "run", "data_eval_factory.yml",
+        "--repo", repo,
+        "-f", f"job_id={job_id}",
+        "-f", f"stage={stage}",
+    ]
+    if input_jsonl:
+        cmd.extend(["-f", f"input_jsonl={input_jsonl}"])
     print(f"[DISPATCH] Triggering GitHub Actions for {job_id} ({stage})...")
-    subprocess.run(
-        ["gh", "workflow", "run", "data_eval_factory.yml", "--repo", repo, "-f", f"job_id={job_id}", "-f", f"stage={stage}"],
-        env=clean_subprocess_env(),
-        check=True,
-    )
+    subprocess.run(cmd, env=clean_subprocess_env(), check=True)
     return True
 
 
@@ -187,6 +207,29 @@ def trigger_local_4060() -> bool:
     return True
 
 
+def _parse_job_config(job: dict[str, Any]) -> dict[str, Any]:
+    raw = job.get("config_json")
+    if isinstance(raw, dict):
+        return raw
+    if isinstance(raw, str) and raw.strip():
+        try:
+            parsed = json.loads(raw)
+            return parsed if isinstance(parsed, dict) else {}
+        except Exception:
+            return {}
+    return {}
+
+
+def _resolve_gate_eval_score(job: dict[str, Any], cfg: dict[str, Any]) -> float | None:
+    for cand in (job.get("eval_score"), job.get("parent_eval_score"), cfg.get("winner_eval_score")):
+        if cand is not None:
+            try:
+                return float(cand)
+            except (TypeError, ValueError):
+                continue
+    return None
+
+
 def dispatch_once(hub_url: str, admin_token: str, cloud_only: bool = False, min_eval_score: float | None = None) -> None:
     state = get_hub_status(hub_url, admin_token)
     quotas = {q["backend"]: dict(q) for q in state.get("quotas", [])}
@@ -197,10 +240,11 @@ def dispatch_once(hub_url: str, admin_token: str, cloud_only: bool = False, min_
 
     pushed_kaggle: set[str] = set()
     for job in runnable:
+        cfg = _parse_job_config(job)
         if min_eval_score is not None and job.get("stage") == "train":
-            ev = job.get("eval_score")
-            if ev is not None and float(ev) < min_eval_score:
-                print(f"[DISPATCH] Skip {job['job_id']}: eval_score {ev} < {min_eval_score}.")
+            ev = _resolve_gate_eval_score(job, cfg)
+            if ev is None or ev < min_eval_score:
+                print(f"[DISPATCH] Skip {job['job_id']}: gate eval_score {ev} < {min_eval_score}.")
                 continue
 
         backend = job["target_backend"]
@@ -228,7 +272,8 @@ def dispatch_once(hub_url: str, admin_token: str, cloud_only: bool = False, min_
             elif backend in ("modal_l4", "modal_a100"):
                 dispatched = trigger_modal(backend)
             elif backend == "gh_actions":
-                dispatched = trigger_gh_actions(job["job_id"], job["stage"])
+                input_jsonl = str(cfg.get("input_jsonl") or cfg.get("dataset_path") or "").strip()
+                dispatched = trigger_gh_actions(job["job_id"], job["stage"], input_jsonl=input_jsonl)
             elif backend == "local_4060":
                 if cloud_only:
                     print(f"[DISPATCH] Skip {job['job_id']}: local_4060 skipped in --cloud-only mode.")

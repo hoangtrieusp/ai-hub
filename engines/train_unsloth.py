@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import json
+import math
 import os
+import random
 import shutil
 import socket
 import sys
@@ -17,7 +19,7 @@ except ImportError:
     pass
 
 from huggingface_hub import HfApi, hf_hub_download
-from worker_wrapper import run_resilient_job, sha256_file
+from worker_wrapper import ZClipGuard, run_resilient_job, sha256_file
 
 
 class UnslothQLoRATrainer:
@@ -29,6 +31,8 @@ class UnslothQLoRATrainer:
         self.model: Any = None
         self.tokenizer: Any = None
         self.optimizer: Any = None
+        self.scaler: Any = None
+        self.zclip = ZClipGuard()
         self.dataset: list[dict[str, str]] = []
         self.device = "cuda"
         self._pending_ckpt: Path | None = None
@@ -39,6 +43,36 @@ class UnslothQLoRATrainer:
             return 100
         self._load_dataset(config)
         return len(self.dataset)
+
+    def _torch_load_cpu(self, path: Path) -> Any:
+        import torch
+        try:
+            return torch.load(str(path), map_location="cpu", weights_only=True)
+        except Exception:
+            return torch.load(str(path), map_location="cpu", weights_only=False)
+
+    def _apply_opt_state(self, opt_path: Path) -> None:
+        import torch
+        state_blob = self._torch_load_cpu(opt_path)
+        if isinstance(state_blob, dict) and "optimizer" in state_blob:
+            self.optimizer.load_state_dict(state_blob["optimizer"])
+            if "rng_cpu" in state_blob:
+                try:
+                    torch.set_rng_state(state_blob["rng_cpu"])
+                except Exception:
+                    pass
+            if "rng_cuda" in state_blob and torch.cuda.is_available():
+                try:
+                    torch.cuda.set_rng_state(state_blob["rng_cuda"])
+                except Exception:
+                    pass
+            if "rng_py" in state_blob:
+                try:
+                    random.setstate(state_blob["rng_py"])
+                except Exception:
+                    pass
+        else:
+            self.optimizer.load_state_dict(state_blob)
 
     def _setup(self, config: dict[str, Any]) -> None:
         if self.initialized:
@@ -51,6 +85,8 @@ class UnslothQLoRATrainer:
         import torch
 
         self.device = "cuda" if torch.cuda.is_available() else "cpu"
+        if self.device == "cuda":
+            torch.cuda.reset_peak_memory_stats()
         model_id = config.get("model_id", "unsloth/Qwen2.5-1.5B-Instruct-bnb-4bit")
         max_seq_len = int(config.get("seq_len", 1024))
         lora_r = int(config.get("lora_r", 16))
@@ -58,13 +94,6 @@ class UnslothQLoRATrainer:
 
         mup_mult = 1.0 if config.get("mup_lr_prescaled") else float(config.get("mup_width_mult", 1.0))
         effective_lr = lr / max(mup_mult, 1e-6)
-
-        try:
-            from liger_kernel.transformers import apply_liger_kernel_to_qwen2
-            if "qwen" in model_id.lower():
-                apply_liger_kernel_to_qwen2()
-        except Exception:
-            pass
 
         try:
             from unsloth import FastLanguageModel
@@ -85,18 +114,30 @@ class UnslothQLoRATrainer:
                 random_state=int(config.get("seed", 42)),
             )
         except ImportError:
-            from peft import LoraConfig, get_peft_model
+            from peft import LoraConfig, get_peft_model, prepare_model_for_kbit_training
             from transformers import AutoModelForCausalLM, AutoTokenizer
 
             self.using_peft_fallback = True
+            try:
+                from liger_kernel.transformers import apply_liger_kernel_to_qwen2
+                if "qwen" in model_id.lower():
+                    apply_liger_kernel_to_qwen2()
+            except Exception:
+                pass
+
             self.tokenizer = AutoTokenizer.from_pretrained(model_id)
             use_bf16 = self.device == "cuda" and torch.cuda.is_bf16_supported()
             fallback_dtype = (torch.bfloat16 if use_bf16 else torch.float16) if self.device == "cuda" else torch.float32
             base = AutoModelForCausalLM.from_pretrained(
                 model_id,
                 torch_dtype=fallback_dtype,
+                device_map="auto" if self.device == "cuda" else None,
             )
-            base.to(self.device)
+            is_kbit = bool(getattr(base, "is_loaded_in_4bit", False) or getattr(base, "is_loaded_in_8bit", False))
+            if is_kbit:
+                base = prepare_model_for_kbit_training(base)
+            elif getattr(base, "hf_device_map", None) is None:
+                base.to(self.device)
             peft_cfg = LoraConfig(r=lora_r, lora_alpha=lora_r * 2, target_modules=["q_proj", "v_proj"])
             self.model = get_peft_model(base, peft_cfg)
 
@@ -109,6 +150,9 @@ class UnslothQLoRATrainer:
             lr=effective_lr,
             weight_decay=float(config.get("weight_decay", 0.01)),
         )
+        use_fp16_scaler = bool(self.using_peft_fallback and self.device == "cuda" and not torch.cuda.is_bf16_supported())
+        self.scaler = torch.amp.GradScaler("cuda", enabled=use_fp16_scaler) if self.device == "cuda" else None
+
         if not self.dataset:
             self._load_dataset(config)
         if self._pending_ckpt is not None and self._pending_ckpt.exists():
@@ -116,7 +160,7 @@ class UnslothQLoRATrainer:
             self.model.load_state_dict(load_file(str(self._pending_ckpt)), strict=False)
             opt_path = self._pending_ckpt.with_suffix(".opt.pt")
             if opt_path.exists():
-                self.optimizer.load_state_dict(torch.load(str(opt_path), map_location=self.device))
+                self._apply_opt_state(opt_path)
                 opt_path.unlink(missing_ok=True)
             self._pending_ckpt.unlink(missing_ok=True)
             self._pending_ckpt = None
@@ -151,13 +195,14 @@ class UnslothQLoRATrainer:
         self.model.train()
         max_seq_len = int(config.get("seq_len", 1024))
         micro_bs = max(1, int(config.get("micro_batch_size", 1)))
-        grad_accum = max(1, (len(batch_indices) + micro_bs - 1) // micro_bs)
+        total_items = max(1, len(batch_indices))
 
         self.optimizer.zero_grad(set_to_none=True)
         total_loss = 0.0
 
         for start in range(0, len(batch_indices), micro_bs):
             chunk_idx = batch_indices[start : start + micro_bs]
+            weight = len(chunk_idx) / total_items
             texts = [self.dataset[i % len(self.dataset)]["text"] for i in chunk_idx]
             enc = self.tokenizer(
                 texts,
@@ -174,15 +219,33 @@ class UnslothQLoRATrainer:
                 amp_dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
                 with torch.amp.autocast("cuda", dtype=amp_dtype):
                     out = self.model(**enc)
-                    loss = out.loss / grad_accum
+                    loss = out.loss * weight
+                if self.scaler is not None and self.scaler.is_enabled():
+                    self.scaler.scale(loss).backward()
+                else:
+                    loss.backward()
             else:
                 out = self.model(**enc)
-                loss = out.loss / grad_accum
-            loss.backward()
+                loss = out.loss * weight
+                loss.backward()
             total_loss += float(loss.detach().cpu())
 
+        if self.scaler is not None and self.scaler.is_enabled():
+            self.scaler.unscale_(self.optimizer)
+
         gnorm = float(torch.nn.utils.clip_grad_norm_(self.model.parameters(), 1.0))
-        self.optimizer.step()
+        ok, z_score = self.zclip.check(gnorm)
+        if not ok or not math.isfinite(total_loss):
+            self.optimizer.zero_grad(set_to_none=True)
+            if self.scaler is not None and self.scaler.is_enabled():
+                self.scaler.update()
+            raise RuntimeError(f"Pre-step ZClip guardrail trip at step {step}: loss={total_loss}, gnorm={gnorm}, z={z_score:.2f}")
+
+        if self.scaler is not None and self.scaler.is_enabled():
+            self.scaler.step(self.optimizer)
+            self.scaler.update()
+        else:
+            self.optimizer.step()
         return total_loss, gnorm
 
     def save_ckpt(self, local_path: Path, step: int) -> None:
@@ -192,16 +255,26 @@ class UnslothQLoRATrainer:
         import torch
         from safetensors.torch import save_file
 
-        lora_state = {k: v.detach().cpu().contiguous() for k, v in self.model.state_dict().items() if "lora_" in k}
         meta = {"step": str(step), "dataset_len": str(len(self.dataset))}
-        save_file(lora_state, str(local_path), metadata=meta)
         if self.optimizer is not None:
-            torch.save(self.optimizer.state_dict(), str(local_path.with_suffix(".opt.pt")))
+            opt_path = local_path.with_suffix(".opt.pt")
+            blob: dict[str, Any] = {
+                "optimizer": self.optimizer.state_dict(),
+                "rng_cpu": torch.get_rng_state(),
+                "rng_py": random.getstate(),
+            }
+            if torch.cuda.is_available():
+                blob["rng_cuda"] = torch.cuda.get_rng_state()
+            torch.save(blob, str(opt_path))
+            meta["opt_sha256"] = sha256_file(opt_path)
+
+        lora_state = {k: v.detach().cpu().contiguous() for k, v in self.model.state_dict().items() if "lora_" in k}
+        save_file(lora_state, str(local_path), metadata=meta)
 
     def load_ckpt(self, uri: str, expected_sha: str, dst: Path) -> None:
         if self.is_smoke:
             return
-        import torch
+        from safetensors import safe_open
         from safetensors.torch import load_file
 
         repo_id = os.environ["HF_CKPT_REPO"]
@@ -209,16 +282,30 @@ class UnslothQLoRATrainer:
         downloaded = Path(hf_hub_download(repo_id=repo_id, filename=rel, repo_type="model", token=os.environ["HF_TOKEN"]))
         if sha256_file(downloaded) != expected_sha:
             raise RuntimeError(f"SHA-256 mismatch on {uri}")
+
+        expected_opt_sha = ""
+        try:
+            with safe_open(str(downloaded), framework="pt", device="cpu") as sf:
+                meta = sf.metadata() or {}
+                expected_opt_sha = meta.get("opt_sha256", "")
+        except Exception:
+            expected_opt_sha = ""
+
         opt_downloaded: Path | None = None
         try:
             opt_downloaded = Path(hf_hub_download(repo_id=repo_id, filename=f"{rel}.opt.pt", repo_type="model", token=os.environ["HF_TOKEN"]))
+            if expected_opt_sha and sha256_file(opt_downloaded) != expected_opt_sha:
+                raise RuntimeError(f"SHA-256 mismatch on {uri}.opt.pt")
+        except RuntimeError:
+            raise
         except Exception:
             opt_downloaded = None
+
         if self.initialized:
             state = load_file(str(downloaded))
             self.model.load_state_dict(state, strict=False)
             if opt_downloaded is not None and opt_downloaded.exists() and self.optimizer is not None:
-                self.optimizer.load_state_dict(torch.load(str(opt_downloaded), map_location=self.device))
+                self._apply_opt_state(opt_downloaded)
         else:
             resume_copy = dst.with_suffix(".pending.safetensors")
             shutil.copyfile(downloaded, resume_copy)
@@ -232,7 +319,6 @@ class UnslothQLoRATrainer:
         val_path = config.get("val_dataset_path")
         if not val_path or not Path(val_path).exists():
             return None
-        import math
         import torch
 
         rows = [json.loads(ln) for ln in Path(val_path).read_text(encoding="utf-8").splitlines() if ln.strip()]
@@ -256,16 +342,20 @@ class UnslothQLoRATrainer:
                         labels[enc["attention_mask"] == 0] = -100
                     enc["labels"] = labels
                     out = self.model(**enc)
-                    losses.append(float(out.loss.detach().cpu()))
+                    v = float(out.loss.detach().cpu())
+                    if math.isfinite(v):
+                        losses.append(v)
         finally:
             self.model.train()
         if not losses:
             return None
         mean_loss = sum(losses) / len(losses)
+        if not math.isfinite(mean_loss):
+            return None
         return round(math.exp(-min(mean_loss, 20.0)), 4)
 
 
-def run_qlora_worker(backend: str = "local_4060", max_wall_seconds: int = 34200) -> None:
+def run_qlora_worker(backend: str = "local_4060", max_wall_seconds: int = 34200, job_id: str | None = None) -> None:
     trainer = UnslothQLoRATrainer()
     api = HfApi(token=os.environ["HF_TOKEN"])
     repo_id = os.environ["HF_CKPT_REPO"]
@@ -286,6 +376,7 @@ def run_qlora_worker(backend: str = "local_4060", max_wall_seconds: int = 34200)
         load_ckpt_fn=trainer.load_ckpt,
         init_fn=trainer.prepare,
         eval_fn=trainer.eval_val,
+        job_id=job_id,
         max_wall_seconds=max_wall_seconds,
     )
 

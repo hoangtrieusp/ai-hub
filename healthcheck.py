@@ -89,7 +89,7 @@ def main() -> None:
     )
     print("  ENQUEUE:", enq.get("status"), job_id)
 
-    res = subprocess.run([sys.executable, "train_local.py"], capture_output=True, text=True)
+    res = subprocess.run([sys.executable, "train_local.py", "--job-id", job_id], capture_output=True, text=True)
     print("  TRAIN_LOCAL_EXIT:", res.returncode)
     if res.returncode != 0:
         print("  STDERR:", res.stderr[-500:])
@@ -102,10 +102,24 @@ def main() -> None:
     match = [j for j in st2.get("recent_jobs", []) if j["job_id"] == job_id]
     print("  FINAL_JOB_STATE:", match[0] if match else "NOT_FOUND")
 
-    print("\n=== 5. HF REPO CHECK ===")
+    exp = json.loads(
+        urllib.request.urlopen(urllib.request.Request(f"{url}/export?project=healthcheck&format=json", headers=admin_hdr), timeout=15)
+        .read()
+        .decode()
+    )
+    leaked = [r for r in exp.get("rows", []) if str(r.get("job_id", "")).startswith("smoke")]
+    print(f"  EXPORT_SMOKE_FILTER: {'OK' if not leaked else f'FAIL ({len(leaked)} leaked)'}")
+
+    print("\n=== 5. HF REPO CHECK & CLEANUP ===")
     api = HfApi(token=os.environ["HF_TOKEN"])
-    files = [f for f in api.list_repo_files(os.environ["HF_CKPT_REPO"], repo_type="model") if job_id in f]
+    repo_id = os.environ["HF_CKPT_REPO"]
+    files = [f for f in api.list_repo_files(repo_id, repo_type="model") if job_id in f]
     print("  HF_UPLOADED_CKPTS:", files)
+    for f in files:
+        try:
+            api.delete_file(path_in_repo=f, repo_id=repo_id, repo_type="model")
+        except Exception as exc:
+            print(f"  HF_CLEANUP_WARN ({f}): {exc}")
 
 
 if __name__ == "__main__":

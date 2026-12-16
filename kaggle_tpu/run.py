@@ -1,5 +1,7 @@
 import os
+import shutil
 import socket
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -11,6 +13,7 @@ for key in ("AI_HUB_URL", "AI_HUB_WORKER_TOKEN", "HF_TOKEN", "HF_CKPT_REPO"):
 
 os.environ.setdefault("CKPT_TMP_DIR", "/kaggle/working/ai_hub_ckpts")
 os.environ.setdefault("JAX_COMPILATION_CACHE_DIR", "/kaggle/working/jax_cache")
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from huggingface_hub import HfApi, hf_hub_download
 from worker_wrapper import run_resilient_job, sha256_file
@@ -29,7 +32,7 @@ def load_ckpt(uri: str, expected_sha: str, dst: Path) -> None:
     downloaded = Path(hf_hub_download(repo_id=repo_id, filename=rel, repo_type="model", token=os.environ["HF_TOKEN"]))
     if sha256_file(downloaded) != expected_sha:
         raise RuntimeError(f"SHA-256 mismatch on {uri}")
-    dst.write_bytes(downloaded.read_bytes())
+    shutil.copyfile(downloaded, dst)
 
 
 def train_step(cfg: dict[str, Any], step: int, batch_idx: list[int]) -> tuple[float, float]:

@@ -42,25 +42,45 @@ jobs:
           STAGE: ${{ inputs.stage }}
           INPUT_JSONL: ${{ inputs.input_jsonl }}
         run: |
+          set -euo pipefail
           export WORKER_ID="gh-actions-${GITHUB_RUN_ID}"
+          RESOLVED_INPUT="$INPUT_JSONL"
           if [ -n "$AI_HUB_URL" ] && [ -n "$AI_HUB_WORKER_TOKEN" ]; then
-            python -c "import json, os, urllib.request; req=urllib.request.Request(os.environ['AI_HUB_URL'].rstrip('/')+'/jobs/claim', data=json.dumps({'backend':'gh_actions','worker_instance_id':os.environ['WORKER_ID']}).encode(), headers={'Authorization':'Bearer '+os.environ['AI_HUB_WORKER_TOKEN'],'Content-Type':'application/json','User-Agent':'AI-Hub-GHA/2.0'}, method='POST'); urllib.request.urlopen(req, timeout=20)" || true
+            CLAIMED_INPUT=$(python -c "import json, os, urllib.request; req=urllib.request.Request(os.environ['AI_HUB_URL'].rstrip('/')+'/jobs/claim', data=json.dumps({'backend':'gh_actions','worker_instance_id':os.environ['WORKER_ID'],'job_id':os.environ['JOB_ID']}).encode(), headers={'Authorization':'Bearer '+os.environ['AI_HUB_WORKER_TOKEN'],'Content-Type':'application/json','User-Agent':'AI-Hub-GHA/2.0'}, method='POST'); r=json.loads(urllib.request.urlopen(req, timeout=20).read().decode()); cfg=json.loads((r.get('job') or {}).get('config_json') or '{}'); print(cfg.get('input_jsonl') or cfg.get('dataset_path') or '')")
+            if [ -z "$RESOLVED_INPUT" ] && [ -n "$CLAIMED_INPUT" ]; then
+              RESOLVED_INPUT="$CLAIMED_INPUT"
+            fi
+          fi
+          HB_PID=""
+          cleanup_hb() {
+            if [ -n "$HB_PID" ]; then
+              kill "$HB_PID" 2>/dev/null || true
+            fi
+          }
+          trap cleanup_hb EXIT
+          if [ -n "$AI_HUB_URL" ] && [ -n "$AI_HUB_WORKER_TOKEN" ]; then
+            (
+              while true; do
+                sleep 60
+                python -c "import json, os, urllib.request; req=urllib.request.Request(os.environ['AI_HUB_URL'].rstrip('/')+'/jobs/heartbeat', data=json.dumps({'job_id':os.environ['JOB_ID'],'backend':'gh_actions','worker_instance_id':os.environ['WORKER_ID'],'step':0,'elapsed_sec':60,'cost_cents':0}).encode(), headers={'Authorization':'Bearer '+os.environ['AI_HUB_WORKER_TOKEN'],'Content-Type':'application/json','User-Agent':'AI-Hub-GHA/2.0'}, method='POST'); urllib.request.urlopen(req, timeout=20)" || true
+              done
+            ) &
+            HB_PID=$!
           fi
           export OUT_FILE="curated_${JOB_ID}.jsonl"
-          if [ -n "$INPUT_JSONL" ] && [ -f "$INPUT_JSONL" ]; then
-            if [ "$STAGE" = "eval" ]; then
-              python plugins/ttc_router.py --mode eval --input-jsonl "$INPUT_JSONL" | tee eval_out.json
-              SCORE=$(python -c "import json; print(json.load(open('eval_out.json')).get('eval_score',''))")
-              echo "eval_score=$SCORE" >> "$GITHUB_OUTPUT"
-            else
-              python engines/data_factory.py --input-jsonl "$INPUT_JSONL" --output-jsonl "$OUT_FILE" --workers 4
-              if [ -s "$OUT_FILE" ] && [ -n "$HF_TOKEN" ] && [ -n "$HF_CKPT_REPO" ]; then
-                python -c "import os; from huggingface_hub import HfApi; HfApi(token=os.environ['HF_TOKEN']).upload_file(path_or_fileobj=os.environ['OUT_FILE'], path_in_repo='datasets/' + os.environ['OUT_FILE'], repo_id=os.environ['HF_CKPT_REPO'], repo_type='model')"
-              fi
-            fi
+          if [ -z "$RESOLVED_INPUT" ] || [ ! -f "$RESOLVED_INPUT" ]; then
+            echo "Missing or invalid input_jsonl: $RESOLVED_INPUT" >&2
+            exit 1
+          fi
+          if [ "$STAGE" = "eval" ]; then
+            python plugins/ttc_router.py --mode eval --input-jsonl "$RESOLVED_INPUT" | tee eval_out.json
+            SCORE=$(python -c "import json; print(json.load(open('eval_out.json')).get('eval_score',''))")
+            echo "eval_score=$SCORE" >> "$GITHUB_OUTPUT"
           else
-            python -m py_compile engines/data_factory.py plugins/ttc_router.py
-            echo "Factory ready for stage=$STAGE job=$JOB_ID"
+            python engines/data_factory.py --input-jsonl "$RESOLVED_INPUT" --output-jsonl "$OUT_FILE" --workers 4
+            if [ -s "$OUT_FILE" ] && [ -n "$HF_TOKEN" ] && [ -n "$HF_CKPT_REPO" ]; then
+              python -c "import os; from huggingface_hub import HfApi; HfApi(token=os.environ['HF_TOKEN']).upload_file(path_or_fileobj=os.environ['OUT_FILE'], path_in_repo='datasets/' + os.environ['OUT_FILE'], repo_id=os.environ['HF_CKPT_REPO'], repo_type='model')"
+            fi
           fi
       - name: Finalize D1 job status
         if: always()
