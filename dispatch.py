@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import ctypes
+import io
 import json
 import os
 import re
@@ -11,6 +13,7 @@ import sys
 import time
 import urllib.parse
 import urllib.request
+import zipfile
 from pathlib import Path
 from typing import Any
 
@@ -103,7 +106,31 @@ def kaggle_kernel_is_idle(slug: str) -> bool:
         return False
     if any(err in out for err in ("401", "403", "UNAUTHORIZED", "FORBIDDEN", "EXCEPTION", "TIMED OUT")):
         return False
-    return not any(s in out for s in ("QUEUED", "RUNNING", "CANCELREQUESTED"))
+    return not any(s in out for s in ("QUEUED", "RUNNING", "CANCELREQUESTED", "CANCEL_REQUESTED"))
+
+
+def _build_kaggle_bundle(kdir: Path, entry_script: Path, deps: list[tuple[Path, str]]) -> str:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for src, arcname in deps:
+            if src.exists():
+                zf.write(src, arcname=arcname)
+        zf.writestr("engines/__init__.py", "")
+    b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+    entry_code = entry_script.read_text(encoding="utf-8")
+    bundle_name = "bundled_run.py"
+    bootstrap = (
+        "import base64, io, sys, zipfile\n"
+        "from pathlib import Path\n"
+        "_BUNDLE_DIR = Path('/tmp/ai_hub_kaggle_bundle')\n"
+        "_BUNDLE_DIR.mkdir(parents=True, exist_ok=True)\n"
+        f"with zipfile.ZipFile(io.BytesIO(base64.b64decode({b64!r}))) as _zf:\n"
+        "    _zf.extractall(_BUNDLE_DIR)\n"
+        "if str(_BUNDLE_DIR) not in sys.path:\n"
+        "    sys.path.insert(0, str(_BUNDLE_DIR))\n\n"
+    )
+    (kdir / bundle_name).write_text(bootstrap + entry_code, encoding="utf-8")
+    return bundle_name
 
 
 def trigger_kaggle(backend: str) -> bool:
@@ -117,10 +144,14 @@ def trigger_kaggle(backend: str) -> bool:
         return False
     kdir = Path(prof["dir"])
     kdir.mkdir(parents=True, exist_ok=True)
+    deps: list[tuple[Path, str]] = [(Path("worker_wrapper.py"), "worker_wrapper.py")]
+    if backend == "kaggle_t4":
+        deps.append((Path("engines/train_unsloth.py"), "engines/train_unsloth.py"))
+    code_file = _build_kaggle_bundle(kdir, kdir / "run.py", deps)
     meta = {
         "id": prof["id"],
         "title": prof["title"],
-        "code_file": "run.py",
+        "code_file": code_file,
         "language": "python",
         "kernel_type": "script",
         "is_private": True,
@@ -130,13 +161,6 @@ def trigger_kaggle(backend: str) -> bool:
         "machine_shape": prof["machine_shape"],
     }
     (kdir / "kernel-metadata.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
-    if Path("worker_wrapper.py").exists():
-        shutil.copy2("worker_wrapper.py", kdir / "worker_wrapper.py")
-    if backend == "kaggle_t4" and Path("engines/train_unsloth.py").exists():
-        eng_dir = kdir / "engines"
-        eng_dir.mkdir(parents=True, exist_ok=True)
-        shutil.copy2("engines/train_unsloth.py", eng_dir / "train_unsloth.py")
-        (eng_dir / "__init__.py").write_text("", encoding="utf-8")
     print(f"[DISPATCH] Pushing {prof['id']} ({prof['machine_shape']})...")
     subprocess.run(["kaggle", "kernels", "push", "-p", str(kdir)], env=clean_subprocess_env(), check=True)
     _LAST_KAGGLE_PUSH[backend] = time.monotonic()
@@ -274,9 +298,18 @@ def dispatch_once(hub_url: str, admin_token: str, cloud_only: bool = False, min_
         if q.get("active_sessions", 0) >= q.get("max_concurrent", 1):
             print(f"[DISPATCH] Skip {job['job_id']}: {backend} at concurrency cap.")
             continue
-        if q.get("monthly_limit_cents") and q.get("used_cents", 0) >= q["monthly_limit_cents"]:
-            print(f"[DISPATCH] Skip {job['job_id']}: {backend} hit monthly budget cap.")
+        if q.get("weekly_limit_sec") and q.get("used_sec", 0) >= q["weekly_limit_sec"] - 600:
+            print(f"[DISPATCH] Skip {job['job_id']}: {backend} hit weekly time cap.")
             continue
+        if q.get("monthly_limit_sec") and q.get("used_sec", 0) >= q["monthly_limit_sec"] - 300:
+            print(f"[DISPATCH] Skip {job['job_id']}: {backend} hit monthly time cap.")
+            continue
+        if q.get("monthly_limit_cents"):
+            pool = q.get("budget_pool")
+            pool_cents = sum(v.get("used_cents", 0) for v in quotas.values() if v.get("budget_pool") == pool) if pool else q.get("used_cents", 0)
+            if pool_cents >= q["monthly_limit_cents"]:
+                print(f"[DISPATCH] Skip {job['job_id']}: {backend} hit monthly budget cap.")
+                continue
 
         dispatched = False
         try:

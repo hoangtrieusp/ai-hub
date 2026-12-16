@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import math
+import re
 from pathlib import Path
 
 
@@ -38,31 +39,19 @@ def _trim_and_orthogonalize(tensors: list, weights: list[float], trim_density: f
 
 
 def _lora_b_key(k: str) -> str | None:
-    for a_tok, b_tok in (
-        (".lora_A.", ".lora_B."),
-        (".lora_embedding_A.", ".lora_embedding_B."),
-    ):
-        if a_tok in k:
-            return k.replace(a_tok, b_tok, 1)
-    if k.startswith("lora_A."):
-        return "lora_B." + k[len("lora_A."):]
-    if k.startswith("lora_embedding_A."):
-        return "lora_embedding_B." + k[len("lora_embedding_A."):]
-    return None
+    new_k, n = re.subn(r"(^|\.)lora_A($|\.)", r"\1lora_B\2", k, count=1)
+    if n:
+        return new_k
+    new_k, n = re.subn(r"(^|\.)lora_embedding_A($|\.)", r"\1lora_embedding_B\2", k, count=1)
+    return new_k if n else None
 
 
 def _lora_a_key(k: str) -> str | None:
-    for b_tok, a_tok in (
-        (".lora_B.", ".lora_A."),
-        (".lora_embedding_B.", ".lora_embedding_A."),
-    ):
-        if b_tok in k:
-            return k.replace(b_tok, a_tok, 1)
-    if k.startswith("lora_B."):
-        return "lora_A." + k[len("lora_B."):]
-    if k.startswith("lora_embedding_B."):
-        return "lora_embedding_A." + k[len("lora_embedding_B."):]
-    return None
+    new_k, n = re.subn(r"(^|\.)lora_B($|\.)", r"\1lora_A\2", k, count=1)
+    if n:
+        return new_k
+    new_k, n = re.subn(r"(^|\.)lora_embedding_B($|\.)", r"\1lora_embedding_A\2", k, count=1)
+    return new_k if n else None
 
 
 def orthogonal_merge_safetensors(

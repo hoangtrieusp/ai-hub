@@ -57,7 +57,7 @@ class UnslothQLoRATrainer:
         state_blob = self._torch_load_cpu(opt_path)
         if isinstance(state_blob, dict) and "optimizer" in state_blob:
             self.optimizer.load_state_dict(state_blob["optimizer"])
-            if "scaler" in state_blob and self.scaler is not None and self.scaler.is_enabled():
+            if state_blob.get("scaler") and self.scaler is not None and self.scaler.is_enabled():
                 try:
                     self.scaler.load_state_dict(state_blob["scaler"])
                 except Exception:
@@ -135,17 +135,37 @@ class UnslothQLoRATrainer:
             self.tokenizer = AutoTokenizer.from_pretrained(model_id)
             use_bf16 = self.device == "cuda" and torch.cuda.is_bf16_supported()
             fallback_dtype = (torch.bfloat16 if use_bf16 else torch.float16) if self.device == "cuda" else torch.float32
-            base = AutoModelForCausalLM.from_pretrained(
-                model_id,
-                torch_dtype=fallback_dtype,
-                device_map={"": self.device} if self.device == "cuda" else None,
-            )
+            load_kwargs: dict[str, Any] = {
+                "torch_dtype": fallback_dtype,
+                "device_map": {"": self.device} if self.device == "cuda" else None,
+            }
+            if self.device == "cuda":
+                try:
+                    from transformers import BitsAndBytesConfig
+                    load_kwargs["quantization_config"] = BitsAndBytesConfig(
+                        load_in_4bit=True,
+                        bnb_4bit_quant_type="nf4",
+                        bnb_4bit_use_double_quant=True,
+                        bnb_4bit_compute_dtype=fallback_dtype,
+                    )
+                except Exception:
+                    pass
+            base = AutoModelForCausalLM.from_pretrained(model_id, **load_kwargs)
             is_kbit = bool(getattr(base, "is_loaded_in_4bit", False) or getattr(base, "is_loaded_in_8bit", False))
             if is_kbit:
                 base = prepare_model_for_kbit_training(base)
-            elif getattr(base, "hf_device_map", None) is None:
-                base.to(self.device)
-            peft_cfg = LoraConfig(r=lora_r, lora_alpha=lora_r * 2, target_modules=["q_proj", "v_proj"])
+            else:
+                if hasattr(base, "gradient_checkpointing_enable"):
+                    base.gradient_checkpointing_enable()
+                if hasattr(base, "enable_input_require_grads"):
+                    base.enable_input_require_grads()
+                if getattr(base, "hf_device_map", None) is None:
+                    base.to(self.device)
+            peft_cfg = LoraConfig(
+                r=lora_r,
+                lora_alpha=lora_r * 2,
+                target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],
+            )
             self.model = get_peft_model(base, peft_cfg)
 
         if self.tokenizer.pad_token is None:
@@ -157,7 +177,7 @@ class UnslothQLoRATrainer:
             lr=effective_lr,
             weight_decay=float(config.get("weight_decay", 0.01)),
         )
-        use_fp16_scaler = bool(self.using_peft_fallback and self.device == "cuda" and not torch.cuda.is_bf16_supported())
+        use_fp16_scaler = bool(self.device == "cuda" and not torch.cuda.is_bf16_supported())
         self.scaler = torch.amp.GradScaler("cuda", enabled=use_fp16_scaler) if self.device == "cuda" else None
 
         if not self.dataset:
@@ -165,7 +185,7 @@ class UnslothQLoRATrainer:
         if self._pending_ckpt is not None and self._pending_ckpt.exists():
             from safetensors.torch import load_file
             self.model.load_state_dict(load_file(str(self._pending_ckpt)), strict=False)
-            opt_path = self._pending_ckpt.with_suffix(".opt.pt")
+            opt_path = Path(f"{self._pending_ckpt}.opt.pt")
             if opt_path.exists():
                 self._apply_opt_state(opt_path)
                 opt_path.unlink(missing_ok=True)
@@ -234,15 +254,18 @@ class UnslothQLoRATrainer:
             else:
                 out = self.model(**enc)
                 loss = out.loss * weight
-                loss.backward()
+                if self.scaler is not None and self.scaler.is_enabled():
+                    self.scaler.scale(loss).backward()
+                else:
+                    loss.backward()
             total_loss += float(loss.detach().cpu())
 
-        if self.scaler is not None and self.scaler.is_enabled():
+        scaler_active = bool(self.scaler is not None and self.scaler.is_enabled())
+        if scaler_active:
             self.scaler.unscale_(self.optimizer)
 
         gnorm = float(torch.nn.utils.clip_grad_norm_(self.model.parameters(), 1.0))
-        scaler_active = bool(self.scaler is not None and self.scaler.is_enabled())
-        if scaler_active and math.isfinite(total_loss) and not math.isfinite(gnorm):
+        if scaler_active and (not math.isfinite(total_loss) or not math.isfinite(gnorm)):
             self._scaler_overflows += 1
             if self._scaler_overflows > 20:
                 self.optimizer.zero_grad(set_to_none=True)
@@ -250,14 +273,17 @@ class UnslothQLoRATrainer:
                 raise RuntimeError(f"Repeated FP16 GradScaler overflow at step {step}: loss={total_loss}")
             self.scaler.step(self.optimizer)
             self.scaler.update()
-            return total_loss, 0.0
+            return (total_loss if math.isfinite(total_loss) else 0.0), 0.0
 
         self._scaler_overflows = 0
+        if not math.isfinite(total_loss) or not math.isfinite(gnorm):
+            self.optimizer.zero_grad(set_to_none=True)
+            raise RuntimeError(f"Non-finite step {step}: loss={total_loss}, gnorm={gnorm}")
         ok, z_score = self.zclip.check(gnorm)
-        if not ok or not math.isfinite(total_loss):
+        if not ok:
             self.optimizer.zero_grad(set_to_none=True)
             if scaler_active:
-                self.scaler.update()
+                self.scaler.update(new_scale=self.scaler.get_scale())
             raise RuntimeError(f"Pre-step ZClip guardrail trip at step {step}: loss={total_loss}, gnorm={gnorm}, z={z_score:.2f}")
 
         if scaler_active:
@@ -276,7 +302,7 @@ class UnslothQLoRATrainer:
 
         meta = {"step": str(step), "dataset_len": str(len(self.dataset))}
         if self.optimizer is not None:
-            opt_path = local_path.with_suffix(".opt.pt")
+            opt_path = Path(f"{local_path}.opt.pt")
             blob: dict[str, Any] = {
                 "optimizer": self.optimizer.state_dict(),
                 "rng_cpu": torch.get_rng_state(),
@@ -319,7 +345,9 @@ class UnslothQLoRATrainer:
                 raise RuntimeError(f"SHA-256 mismatch on {uri}.opt.pt")
         except RuntimeError:
             raise
-        except Exception:
+        except Exception as opt_exc:
+            if expected_opt_sha:
+                raise RuntimeError(f"Missing required opt sidecar {uri}.opt.pt: {opt_exc}") from opt_exc
             opt_downloaded = None
 
         if self.initialized:
@@ -328,10 +356,12 @@ class UnslothQLoRATrainer:
             if opt_downloaded is not None and opt_downloaded.exists() and self.optimizer is not None:
                 self._apply_opt_state(opt_downloaded)
         else:
-            resume_copy = dst.with_suffix(".pending.safetensors")
+            resume_copy = dst.parent / f"{dst.name}.pending.safetensors"
+            pending_opt = Path(f"{resume_copy}.opt.pt")
+            pending_opt.unlink(missing_ok=True)
             shutil.copyfile(downloaded, resume_copy)
             if opt_downloaded is not None and opt_downloaded.exists():
-                shutil.copyfile(opt_downloaded, resume_copy.with_suffix(".opt.pt"))
+                shutil.copyfile(opt_downloaded, pending_opt)
             self._pending_ckpt = resume_copy
 
     def eval_val(self, config: dict[str, Any]) -> float | None:
@@ -383,7 +413,7 @@ def run_qlora_worker(backend: str = "local_4060", max_wall_seconds: int = 34200,
 
     def upload_ckpt(local_path: Path, remote_key: str) -> str:
         api.upload_file(path_or_fileobj=str(local_path), path_in_repo=f"ckpts/{remote_key}", repo_id=repo_id, repo_type="model")
-        opt_path = local_path.with_suffix(".opt.pt")
+        opt_path = Path(f"{local_path}.opt.pt")
         if opt_path.exists():
             api.upload_file(path_or_fileobj=str(opt_path), path_in_repo=f"ckpts/{remote_key}.opt.pt", repo_id=repo_id, repo_type="model")
         return f"hf://{repo_id}/ckpts/{remote_key}"

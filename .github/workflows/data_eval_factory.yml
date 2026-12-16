@@ -80,7 +80,7 @@ jobs:
           fi
           export OUT_FILE="curated_${JOB_ID}.jsonl"
           if [[ "$RESOLVED_INPUT" == hf://* ]]; then
-            RESOLVED_INPUT=$(RESOLVED_URI="$RESOLVED_INPUT" python -c "import os; from huggingface_hub import hf_hub_download; u=os.environ['RESOLVED_URI'][5:]; parts=u.split('/', 2); print(hf_hub_download(repo_id=parts[0]+'/'+parts[1], filename=parts[2], repo_type='model', token=os.environ.get('HF_TOKEN') or None))")
+            RESOLVED_INPUT=$(RESOLVED_URI="$RESOLVED_INPUT" python -c "import os; from huggingface_hub import hf_hub_download; u=os.environ['RESOLVED_URI'][5:].lstrip('/'); rtype='model'; (rtype:='dataset', u:=u[9:]) if u.startswith('datasets/') else ((rtype:='space', u:=u[7:]) if u.startswith('spaces/') else None); parts=u.split('/', 2); print(hf_hub_download(repo_id=parts[0]+'/'+parts[1], filename=parts[2], repo_type=rtype, token=os.environ.get('HF_TOKEN') or None))")
           fi
           if [ -z "$RESOLVED_INPUT" ] || [ ! -f "$RESOLVED_INPUT" ]; then
             echo "Missing or invalid input_jsonl: $RESOLVED_INPUT" >&2

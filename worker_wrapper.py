@@ -57,7 +57,7 @@ class FeistelDataCursor:
                 return x
 
     def next_batch_indices(self, batch_size: int) -> list[int]:
-        out = [self.sample_index(self.idx + i) for i in range(batch_size)]
+        out = [self.sample_index((self.idx + i) % self.n) for i in range(batch_size)]
         self.idx = (self.idx + batch_size) % self.n
         return out
 
@@ -179,7 +179,7 @@ def run_resilient_job(
     claim_payload: dict[str, Any] = {"backend": backend, "worker_instance_id": worker_instance_id}
     if job_id:
         claim_payload["job_id"] = job_id
-    claim = hub.post("/jobs/claim", claim_payload)
+    claim = hub.post("/jobs/claim", claim_payload, max_retries=2 if job_id else 1)
     job = claim.get("job")
     if not job:
         print(f"[AI-HUB] No runnable job for {backend}: {claim.get('reason')}")
@@ -229,12 +229,12 @@ def run_resilient_job(
     prev_sigterm = None
     prev_sigint = None
     is_main = threading.current_thread() is threading.main_thread()
+    sig_event = threading.Event()
+    sig_reason = [""]
 
     def _handle_signal(signum: int, _frame: Any) -> None:
-        with state_lock:
-            state["preempt"] = True
-            state["preempt_reason"] = f"signal_{signum}"
-
+        sig_reason[0] = f"signal_{signum}"
+        sig_event.set()
     if is_main:
         prev_sigterm = signal.getsignal(signal.SIGTERM)
         prev_sigint = signal.getsignal(signal.SIGINT)
@@ -313,6 +313,16 @@ def run_resilient_job(
     def _state_flag(key: str) -> Any:
         with state_lock:
             return state[key]
+
+    def _safe_finish(payload: dict[str, Any]) -> None:
+        try:
+            hub.post("/jobs/finish", payload)
+        except urllib.error.HTTPError as he:
+            if he.code == 409:
+                with state_lock:
+                    state["reaped"] = True
+                return
+            raise
 
     if stage_handlers and stage in stage_handlers:
         try:
@@ -462,34 +472,36 @@ def run_resilient_job(
                 print(f"[AI-HUB] Worker reaped (409) for {job_id}, aborting without overwrite.")
                 return
 
-            if _state_flag("preempt") or (time.monotonic() - start_time) >= max_wall_seconds:
+            if sig_event.is_set() or _state_flag("preempt") or (time.monotonic() - start_time) >= max_wall_seconds:
                 with state_lock:
-                    reason = state["preempt_reason"] or "wall_clock_cap"
+                    reason = sig_reason[0] or state["preempt_reason"] or "wall_clock_cap"
                     remote_act = state["remote_action"]
                     cur_s = state["step"]
                     cur_l = state["loss"]
                     cur_g = state["gnorm"]
                 if remote_act not in ("cancelled", "pruned"):
-                    try:
-                        if pending_future:
+                    if pending_future:
+                        try:
                             pending_future.result(timeout=upload_timeout_s)
                             if in_flight_step is not None:
                                 last_committed_step = in_flight_step
                             pending_future = None
                             in_flight_step = None
-                        if cur_s > last_committed_step and not _state_flag("reaped"):
+                        except Exception as pend_exc:
+                            reason = f"{reason}; prev_upload_err={pend_exc}"
+                    if cur_s > last_committed_step and not _state_flag("reaped"):
+                        try:
                             p = ckpt_dir / f"step_{cur_s}.safetensors"
                             save_ckpt_fn(p, cur_s)
                             _upload_and_commit(p, cur_s, cur_l, cur_g, cursor.idx)
                             last_committed_step = cur_s
-                    except Exception as pre_exc:
-                        reason = f"{reason}; ckpt_save_err={pre_exc}"
+                        except Exception as pre_exc:
+                            reason = f"{reason}; ckpt_save_err={pre_exc}"
                 if _state_flag("reaped"):
                     return
                 outcome = remote_act if remote_act in ("cancelled", "paused", "pruned") else "preempted"
                 final_elapsed = _elapsed_since_hb()
-                hub.post(
-                    "/jobs/finish",
+                _safe_finish(
                     {
                         "job_id": job_id,
                         "backend": backend,
@@ -498,9 +510,10 @@ def run_resilient_job(
                         "elapsed_sec": final_elapsed,
                         "cost_cents": estimate_cost_cents(backend, final_elapsed),
                         "error": reason,
-                    },
+                    }
                 )
-                clean_exit = True
+                if pending_future is None:
+                    clean_exit = True
                 return
 
             batch_indices = cursor.next_batch_indices(batch_size)
@@ -555,13 +568,13 @@ def run_resilient_job(
         }
         if eval_score is not None and math.isfinite(eval_score):
             finish_payload["eval_score"] = eval_score
-        hub.post("/jobs/finish", finish_payload)
+        _safe_finish(finish_payload)
         clean_exit = True
-    except Exception as exc:
+    except BaseException as exc:
         if not _state_flag("reaped"):
             final_elapsed = _elapsed_since_hb()
             try:
-                hub.post(
+                _safe_finish(
                     "/jobs/finish",
                     {
                         "job_id": job_id,
