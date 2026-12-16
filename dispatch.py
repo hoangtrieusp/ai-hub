@@ -190,17 +190,37 @@ def dispatch_once(hub_url: str, admin_token: str, cloud_only: bool = False) -> N
         q["active_sessions"] = q.get("active_sessions", 0) + 1
 
 
-def watch_loop(hub_url: str, admin_token: str, interval: int = 10) -> None:
+def filter_jobs_by_mode(jobs: list[dict[str, Any]], mode: str) -> list[dict[str, Any]]:
+    if mode == "all":
+        return jobs
+    out = []
+    for j in jobs:
+        proj = str(j.get("project", "")).lower()
+        st = str(j.get("stage", "")).lower()
+        if mode == "research":
+            if proj.startswith(("nckh", "research")) or st == "proxy_search":
+                out.append(j)
+        elif mode == "eval":
+            if proj.startswith("eval") or st == "eval":
+                out.append(j)
+        elif mode == "train":
+            if proj.startswith("prod") or (st in ("train", "merge") and not proj.startswith(("nckh", "research", "eval"))):
+                out.append(j)
+    return out
+
+
+def watch_loop(hub_url: str, admin_token: str, interval: int = 10, mode: str = "all") -> None:
     while True:
         state = get_hub_status(hub_url, admin_token)
         os.system("cls" if os.name == "nt" else "clear")
-        print(f"=== AI-HUB LIVE STATUS ({time.strftime('%H:%M:%S')}) ===")
+        print(f"=== AI-HUB LIVE STATUS [MODE: {mode.upper()}] ({time.strftime('%H:%M:%S')}) ===")
         print("\n[QUOTAS]")
         for q in state.get("quotas", []):
             print(f"  {q['backend']:11s} | active={q['active_sessions']}/{q['max_concurrent']} | sec={q['used_sec']} | cents={q['used_cents']}")
-        print("\n[JOBS]")
-        for j in state.get("recent_jobs", [])[:12]:
-            print(f"  {j['job_id']:20s} | {j['stage']:12s} | {j['status']:9s} | {j['target_backend']:10s} | step={j['current_step']}/{j['max_steps']} | loss={j['best_val_loss']}")
+        jobs = filter_jobs_by_mode(state.get("recent_jobs", []), mode)
+        print(f"\n[JOBS - {mode.upper()} ({len(jobs)})]")
+        for j in jobs[:12]:
+            print(f"  {j['job_id']:20s} | {j.get('project',''):14s} | {j['stage']:12s} | {j['status']:9s} | {j['target_backend']:10s} | step={j['current_step']}/{j['max_steps']} | loss={j['best_val_loss']}")
         time.sleep(interval)
 
 
@@ -209,13 +229,14 @@ def main() -> None:
     parser.add_argument("--loop", type=int, default=0, help="Poll interval in seconds (0 = run once)")
     parser.add_argument("--watch", action="store_true", help="Live dashboard view")
     parser.add_argument("--cloud-only", action="store_true", help="Skip local_4060 (for GitHub Actions cloud cron)")
+    parser.add_argument("--mode", choices=["all", "research", "eval", "train"], default="all", help="Filter watch view by research / eval / train")
     args = parser.parse_args()
 
     hub_url = os.environ["AI_HUB_URL"]
     admin_token = os.environ["AI_HUB_ADMIN_TOKEN"]
 
     if args.watch:
-        watch_loop(hub_url, admin_token)
+        watch_loop(hub_url, admin_token, mode=args.mode)
         return
 
     if args.loop > 0:
