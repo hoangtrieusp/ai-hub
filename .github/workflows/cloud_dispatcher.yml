@@ -2,7 +2,6 @@ name: AI-Hub Cloud Auto-Dispatcher
 
 on:
   schedule:
-    # Runs every 30 min (~1,440 min/mo, safely under 2,000 free min/mo for private repos)
     - cron: "*/30 * * * *"
   workflow_dispatch:
 

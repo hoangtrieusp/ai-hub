@@ -19,7 +19,7 @@ def orthogonal_merge_safetensors(
     so new task vectors do not overwrite previously learned subspaces.
     """
     import torch
-    from safetensors.torch import load_file, save_file  # type: ignore
+    from safetensors.torch import load_file, save_file
 
     if not adapter_paths:
         raise ValueError("adapter_paths must not be empty")
@@ -35,11 +35,11 @@ def orthogonal_merge_safetensors(
 
         for idx in range(1, len(loaded)):
             t = loaded[idx][k].float()
-            # TIES magnitude trim
+
             if 0.0 < trim_density < 1.0:
                 thresh = torch.quantile(t.abs().reshape(-1), 1.0 - trim_density)
                 t = torch.where(t.abs() >= thresh, t, torch.zeros_like(t))
-            # Orthogonal projection against accumulated basis (prevents catastrophic forgetting)
+
             vec = t.reshape(-1).clone()
             for b in flat_basis:
                 denom = torch.dot(b, b)

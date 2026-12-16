@@ -69,7 +69,7 @@ def get_hub_status(hub_url: str, token: str) -> dict[str, Any]:
 
 
 def clean_subprocess_env() -> dict[str, str]:
-    # Never leak AI_HUB_ADMIN_TOKEN into external CLI subprocesses
+
     return {k: v for k, v in os.environ.items() if k != "AI_HUB_ADMIN_TOKEN"}
 
 

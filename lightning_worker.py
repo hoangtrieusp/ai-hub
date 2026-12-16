@@ -30,5 +30,5 @@ if __name__ == "__main__":
         train_step_fn=train_step,
         save_ckpt_fn=save_ckpt,
         upload_ckpt_fn=upload_ckpt,
-        max_wall_seconds=13500,  # 3h45m safe cap before 4h free Studio restart
+        max_wall_seconds=13500,
     )

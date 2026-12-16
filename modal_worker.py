@@ -40,7 +40,7 @@ def _run_backend(backend: str) -> None:
         dst.write_bytes(downloaded.read_bytes())
 
     def dummy_train_step(cfg, step, batch_idx):
-        # Replace with your Unsloth / Liger-Kernel step
+
         return 1.0 / (step + 1), 0.5
 
     def dummy_save(path: Path, step: int) -> None:
@@ -53,7 +53,7 @@ def _run_backend(backend: str) -> None:
         save_ckpt_fn=dummy_save,
         upload_ckpt_fn=upload_ckpt,
         load_ckpt_fn=load_ckpt,
-        max_wall_seconds=82800,  # 23h safe cap (Modal max 24h)
+        max_wall_seconds=82800,
     )
 
 

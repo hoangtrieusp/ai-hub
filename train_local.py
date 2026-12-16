@@ -21,7 +21,7 @@ def upload_ckpt(local_path: Path, remote_key: str) -> str:
 
 
 def train_step(cfg, step, batch_idx):
-    # Plug in Unsloth 4-bit / Liger-Kernel / QZO step for RTX 4060 8GB
+
     return 1.0 / (step + 1), 0.5
 
 
@@ -37,7 +37,7 @@ if __name__ == "__main__":
             train_step_fn=train_step,
             save_ckpt_fn=save_ckpt,
             upload_ckpt_fn=upload_ckpt,
-            max_wall_seconds=34200,  # 9.5h overnight window
+            max_wall_seconds=34200,
         )
     finally:
         Path(".local_4060.pid").unlink(missing_ok=True)

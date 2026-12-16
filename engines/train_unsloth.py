@@ -44,20 +44,20 @@ class UnslothQLoRATrainer:
         max_seq_len = int(config.get("seq_len", 1024))
         lora_r = int(config.get("lora_r", 16))
         lr = float(config.get("lr", 2e-4))
-        # μP width transfer multiplier (defaults to 1.0)
+
         mup_mult = float(config.get("mup_width_mult", 1.0))
         effective_lr = lr / max(mup_mult, 1e-6)
 
-        # Enable Liger-Kernel fused CrossEntropy / RMSNorm / SwiGLU if available
+
         try:
-            from liger_kernel.transformers import apply_liger_kernel_to_qwen2  # type: ignore
+            from liger_kernel.transformers import apply_liger_kernel_to_qwen2
             if "qwen" in model_id.lower():
                 apply_liger_kernel_to_qwen2()
         except Exception:
             pass
 
         try:
-            from unsloth import FastLanguageModel  # type: ignore
+            from unsloth import FastLanguageModel
 
             self.model, self.tokenizer = FastLanguageModel.from_pretrained(
                 model_name=model_id,
@@ -75,8 +75,8 @@ class UnslothQLoRATrainer:
                 random_state=int(config.get("seed", 42)),
             )
         except ImportError:
-            from peft import LoraConfig, get_peft_model  # type: ignore
-            from transformers import AutoModelForCausalLM, AutoTokenizer  # type: ignore
+            from peft import LoraConfig, get_peft_model
+            from transformers import AutoModelForCausalLM, AutoTokenizer
 
             self.tokenizer = AutoTokenizer.from_pretrained(model_id)
             base = AutoModelForCausalLM.from_pretrained(model_id, torch_dtype=torch.bfloat16 if self.device == "cuda" else torch.float32)
@@ -99,7 +99,7 @@ class UnslothQLoRATrainer:
         if ds_path and Path(ds_path).exists():
             self.dataset = [json.loads(line) for line in Path(ds_path).read_text(encoding="utf-8").splitlines() if line.strip()]
         else:
-            # Built-in fallback sanity corpus if no dataset_path specified
+
             self.dataset = [
                 {"text": f"Question: Solve x + {i} = {i * 2}. Answer: x = {i}."} for i in range(1, 1001)
             ]
@@ -137,7 +137,7 @@ class UnslothQLoRATrainer:
         return total_loss, gnorm
 
     def save_ckpt(self, local_path: Path, step: int) -> None:
-        from safetensors.torch import save_file  # type: ignore
+        from safetensors.torch import save_file
 
         if not self.initialized:
             local_path.write_bytes(b"")
@@ -146,7 +146,7 @@ class UnslothQLoRATrainer:
         save_file(lora_state, str(local_path))
 
     def load_ckpt(self, uri: str, expected_sha: str, dst: Path) -> None:
-        from safetensors.torch import load_file  # type: ignore
+        from safetensors.torch import load_file
 
         repo_id = os.environ["HF_CKPT_REPO"]
         rel = uri.split(f"hf://{repo_id}/", 1)[1]

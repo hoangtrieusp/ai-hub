@@ -1,14 +1,3 @@
-/**
- * DIY AI Training Control Plane v2 — Cloudflare Worker (P0-Hardened Reflex Layer)
- * Features:
- *  - Constant-time split auth (HUB_ADMIN_TOKEN vs HUB_WORKER_TOKEN)
- *  - Atomic /jobs/claim with shared modal_pool budget cap & multi-parent DAG
- *  - Fenced /jobs/heartbeat + telemetry logging + remote pause/cancel/budget abort
- *  - Idempotent /checkpoints + is_best tracking + optional R2 auto-GC
- *  - Sanitized [AI-HUB] Gmail alerts (prompt-injection hardened) + /command reverse path
- *  - Cron Trigger scheduled() zombie reaper & automatic quota window rollover
- */
-
 export interface Env {
   DB: D1Database;
   BUCKET?: R2Bucket;
@@ -79,7 +68,7 @@ async function sendGeminiAlert(
       }),
     });
   } catch {
-    // Best-effort alert
+
   }
 }
 
@@ -133,7 +122,6 @@ export default {
       }
     }
 
-    // 1. Enqueue job (Admin only)
     if (request.method === "POST" && path === "/jobs") {
       const jobId = String(body.job_id ?? "");
       const project = String(body.project ?? "");
@@ -182,7 +170,6 @@ export default {
       return json({ status: "queued", job_id: jobId, ace_warnings: lessons.results });
     }
 
-    // 2. Atomic /jobs/claim
     if (request.method === "POST" && path === "/jobs/claim") {
       const backend = String(body.backend ?? "");
       const workerId = sanitizeUntrusted(body.worker_instance_id ?? "", 64);
@@ -264,7 +251,6 @@ export default {
       return json({ job: claimed, latest_checkpoint: latestCkpt ?? null });
     }
 
-    // 3. Fenced /jobs/heartbeat + Telemetry + Remote Control Signal
     if (request.method === "POST" && path === "/jobs/heartbeat") {
       const jobId = String(body.job_id ?? "");
       const backend = String(body.backend ?? "");
@@ -316,7 +302,6 @@ export default {
       }
       await env.DB.batch(stmts);
 
-      // Check shared Modal budget pool live
       const quota = await env.DB.prepare(
         `SELECT budget_pool, monthly_limit_cents FROM backend_quotas WHERE backend = ?`
       )
@@ -332,7 +317,6 @@ export default {
       return json({ ok: true, action: "continue" });
     }
 
-    // 4. Idempotent /checkpoints + is_best + optional R2 GC
     if (request.method === "POST" && path === "/checkpoints") {
       const sha = String(body.sha256 ?? "");
       const uri = String(body.storage_uri ?? "");
@@ -389,7 +373,6 @@ export default {
         ).bind(step, valLoss, valLoss, valLoss, jobId),
       ]);
 
-      // Optional R2 GC: keep newest 2 full_state + is_best
       if (env.BUCKET && tier === "r2") {
         const oldR2 = await env.DB.prepare(
           `SELECT ckpt_id, storage_uri FROM checkpoints
@@ -399,7 +382,7 @@ export default {
           .bind(jobId)
           .all<{ ckpt_id: string; storage_uri: string }>();
         for (const row of oldR2.results ?? []) {
-          const key = row.storage_uri.replace(/^r2:\/\/[^/]+\//, "");
+          const key = row.storage_uri.replace(/^r2:\/\/[^/]+\
           await env.BUCKET.delete(key);
           await env.DB.prepare(`UPDATE checkpoints SET tier = 'deleted' WHERE ckpt_id = ?`)
             .bind(row.ckpt_id)
@@ -410,7 +393,6 @@ export default {
       return json({ committed: true, ckpt_id: body.ckpt_id, is_best: isBest === 1 });
     }
 
-    // 5. Fenced /jobs/finish
     if (request.method === "POST" && path === "/jobs/finish") {
       const jobId = String(body.job_id ?? "");
       const backend = String(body.backend ?? "");
@@ -509,7 +491,6 @@ export default {
       return json({ status: nextStatus });
     }
 
-    // 6. Reverse Command Path for Gemini / GAS (Admin only)
     if (request.method === "POST" && path === "/command") {
       const action = String(body.action ?? "");
       const jobId = String(body.job_id ?? "");
@@ -537,7 +518,6 @@ export default {
       return json({ error: "Unknown command action" }, 400);
     }
 
-    // 7. Status overview (Admin only; includes all active/queued jobs + fallback/parent)
     if (request.method === "GET" && path === "/status") {
       await refreshExpiredQuotas(env.DB);
       const [runnable, recent, quotas, lessons] = await Promise.all([
@@ -572,7 +552,6 @@ export default {
     return json({ error: "Not found" }, 404);
   },
 
-  // Cron Trigger every 2 min: Reap zombie jobs, self-heal active_sessions, prune old telemetry
   async scheduled(_event: ScheduledEvent, env: Env, _ctx: ExecutionContext): Promise<void> {
     await refreshExpiredQuotas(env.DB);
 

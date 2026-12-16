@@ -1,15 +1,3 @@
-/**
- * Google Apps Script — $0 Bidirectional Bridge (Cloudflare Worker <-> Gmail [AI-HUB] <-> Gemini)
- * Setup on https://script.google.com:
- *  1. Paste this file, save.
- *  2. Project Settings -> Script Properties -> add:
- *       WEBHOOK_SECRET   (matches Cloudflare ALERT_WEBHOOK_SECRET)
- *       AI_HUB_URL       (https://ai-hub-control-plane.<subdomain>.workers.dev)
- *       AI_HUB_ADMIN_TOKEN
- *  3. Deploy -> New deployment -> Web app (Execute as: Me, Who has access: Anyone) -> copy URL into Cloudflare ALERT_WEBHOOK_URL.
- *  4. Triggers -> Add Trigger -> pollCommands -> Time-driven -> Every minute.
- */
-
 function doPost(e) {
   const props = PropertiesService.getScriptProperties();
   const payload = JSON.parse(e.postData.contents || "{}");

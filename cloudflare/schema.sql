@@ -1,5 +1,3 @@
--- DIY AI Training Control Plane v2.1 — Cloudflare D1 Schema
--- Full Free-Tier Waterfall: Local 4060, Kaggle T4/TPU, Modal L4/A100, marimo molab 96GB, Lightning AI, Colab, GitHub Actions
 PRAGMA foreign_keys = ON;
 
 CREATE TABLE IF NOT EXISTS studies (

@@ -19,7 +19,7 @@ from collections import deque
 from pathlib import Path
 from typing import Any, Callable
 
-# Prevent CUDA memory fragmentation on 8 GB RTX 4060 / 16 GB T4
+
 os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
 
@@ -117,7 +117,7 @@ def sha256_file(path: Path) -> str:
 
 def check_local_vram_gb(min_free_gb: float = 5.5) -> None:
     try:
-        import torch  # type: ignore
+        import torch
         if torch.cuda.is_available():
             free_b, _ = torch.cuda.mem_get_info()
             free_gb = free_b / (1024 ** 3)
@@ -128,10 +128,10 @@ def check_local_vram_gb(min_free_gb: float = 5.5) -> None:
 
 
 def estimate_cost_cents(backend: str, elapsed_sec: float) -> int:
-    # Modal per-second GPU + CPU + RAM estimates (conservative ceiling)
+
     rates_per_sec = {
-        "modal_l4": 0.00022,    # ~$0.79/hr (L4 + 2 CPU + 8 GiB)
-        "modal_a100": 0.00064,  # ~$2.30/hr (A100-40G + 4 CPU + 16 GiB)
+        "modal_l4": 0.00022,
+        "modal_a100": 0.00064,
     }
     rate = rates_per_sec.get(backend, 0.0)
     return int(math.ceil(rate * elapsed_sec * 100)) if rate > 0 else 0
@@ -169,7 +169,7 @@ def run_resilient_job(
 
     start_step = int(latest_ckpt["step"]) if latest_ckpt else 0
     cursor_seed = int(latest_ckpt["data_cursor_seed"]) if latest_ckpt else int(config.get("seed", 42))
-    # Curriculum guardrail: reset cursor if dataset_len changed
+
     if latest_ckpt and latest_ckpt.get("dataset_len") == dataset_len:
         cursor_idx = int(latest_ckpt["data_cursor_idx"])
     else:
@@ -178,7 +178,7 @@ def run_resilient_job(
     ckpt_dir = Path(os.environ.get("CKPT_TMP_DIR", "/tmp/ai_hub_ckpts")) / job_id
     ckpt_dir.mkdir(parents=True, exist_ok=True)
 
-    # Verified weight/optimizer resume
+
     if latest_ckpt and load_ckpt_fn is not None:
         resume_path = ckpt_dir / f"resume_{start_step}.safetensors"
         load_ckpt_fn(latest_ckpt["storage_uri"], latest_ckpt["sha256"], resume_path)

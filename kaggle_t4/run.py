@@ -3,7 +3,7 @@ import os
 import socket
 from pathlib import Path
 
-from kaggle_secrets import UserSecretsClient  # type: ignore
+from kaggle_secrets import UserSecretsClient
 
 secrets = UserSecretsClient()
 for key in ("AI_HUB_URL", "AI_HUB_WORKER_TOKEN", "HF_TOKEN", "HF_CKPT_REPO"):
@@ -11,8 +11,8 @@ for key in ("AI_HUB_URL", "AI_HUB_WORKER_TOKEN", "HF_TOKEN", "HF_CKPT_REPO"):
 
 os.environ.setdefault("CKPT_TMP_DIR", "/kaggle/working/ai_hub_ckpts")
 
-from huggingface_hub import HfApi  # noqa: E402
-from worker_wrapper import run_resilient_job  # noqa: E402
+from huggingface_hub import HfApi
+from worker_wrapper import run_resilient_job
 
 api = HfApi(token=os.environ["HF_TOKEN"])
 repo_id = os.environ["HF_CKPT_REPO"]
@@ -24,7 +24,7 @@ def upload_ckpt(local_path: Path, remote_key: str) -> str:
 
 
 def train_step(cfg, step, batch_idx):
-    # Plug in your PyTorch / Unsloth / Liger-Kernel step here
+
     return 1.0 / (step + 1), 0.5
 
 
@@ -39,5 +39,5 @@ if __name__ == "__main__":
         train_step_fn=train_step,
         save_ckpt_fn=save_ckpt,
         upload_ckpt_fn=upload_ckpt,
-        max_wall_seconds=41400,  # 11.5h safe cap
+        max_wall_seconds=41400,
     )

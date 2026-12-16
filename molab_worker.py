@@ -31,7 +31,7 @@ if __name__ == "__main__":
         return f"hf://{repo_id}/ckpts/{remote_key}"
 
     def train_step(cfg, step, batch_idx):
-        # 96 GB VRAM: ideal for 32B-70B QLoRA (Unsloth + Liger-Kernel)
+
         return 1.0 / (step + 1), 0.5
 
     def save_ckpt(path: Path, step: int) -> None:
@@ -43,5 +43,5 @@ if __name__ == "__main__":
         train_step_fn=train_step,
         save_ckpt_fn=save_ckpt,
         upload_ckpt_fn=upload_ckpt,
-        max_wall_seconds=41400,  # 11.5h safe cap (molab max 12h)
+        max_wall_seconds=41400,
     )

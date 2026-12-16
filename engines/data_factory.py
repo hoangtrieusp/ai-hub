@@ -74,7 +74,7 @@ def extract_boxed(text: str) -> str:
 def verify_math(prediction: str, gold: str) -> bool:
     pred_ans = extract_boxed(prediction)
     try:
-        from math_verify import parse, verify  # type: ignore
+        from math_verify import parse, verify
         return bool(verify(parse(gold), parse(pred_ans)))
     except ImportError:
         return pred_ans.replace(" ", "").lower() == gold.replace(" ", "").lower()
@@ -132,7 +132,7 @@ def curate_s1k_batch(raw_items: list[dict[str, Any]], rollouts_per_item: int = 3
                 passed_traces.append(trace)
         pass_rate = len(passed_traces) / rollouts_per_item
         if 0.0 < pass_rate < 1.0:
-            # Keep longest verified reasoning trace (LIMO/s1K heuristic)
+
             best_trace = max(passed_traces, key=len)
             curated.append({
                 "prompt": item["prompt"],

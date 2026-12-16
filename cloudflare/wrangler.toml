@@ -9,8 +9,3 @@ crons = ["*/2 * * * *"]
 binding = "DB"
 database_name = "ai-hub-db"
 database_id = "b0d3dad1-79e7-48e4-9887-36507ac7b4b5"
-
-# Optional: uncomment if you enable Cloudflare R2 (10 GB free)
-# [[r2_buckets]]
-# binding = "BUCKET"
-# bucket_name = "ai-hub-ckpts"
