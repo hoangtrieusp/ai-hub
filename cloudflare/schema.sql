@@ -1,0 +1,129 @@
+-- DIY AI Training Control Plane v2.1 — Cloudflare D1 Schema
+-- Full Free-Tier Waterfall: Local 4060, Kaggle T4/TPU, Modal L4/A100, marimo molab 96GB, Lightning AI, Colab, GitHub Actions
+PRAGMA foreign_keys = ON;
+
+CREATE TABLE IF NOT EXISTS studies (
+    study_id TEXT PRIMARY KEY,
+    project TEXT NOT NULL,
+    base_config_json TEXT NOT NULL,
+    asha_rungs_json TEXT NOT NULL DEFAULT '[200, 600, 1800]',
+    asha_reduction INTEGER NOT NULL DEFAULT 3,
+    eval_gate_json TEXT NOT NULL DEFAULT '{}',
+    max_trials INTEGER NOT NULL DEFAULT 12,
+    trials_spawned INTEGER NOT NULL DEFAULT 0,
+    promoted_job_id TEXT,
+    status TEXT NOT NULL DEFAULT 'running' CHECK (status IN ('running', 'promoted', 'exhausted')),
+    created_at INTEGER NOT NULL DEFAULT (unixepoch())
+);
+
+CREATE TABLE IF NOT EXISTS jobs (
+    job_id TEXT PRIMARY KEY,
+    parent_job_id TEXT REFERENCES jobs(job_id),
+    study_id TEXT REFERENCES studies(study_id),
+    project TEXT NOT NULL,
+    stage TEXT NOT NULL CHECK (stage IN ('data_prep', 'proxy_search', 'train', 'eval', 'merge', 'steer')),
+    status TEXT NOT NULL CHECK (status IN ('queued', 'running', 'preempted', 'completed', 'failed', 'paused', 'pruned', 'cancelled')),
+    priority INTEGER NOT NULL DEFAULT 50,
+    target_backend TEXT NOT NULL CHECK (target_backend IN ('local_4060', 'kaggle_t4', 'kaggle_tpu', 'modal_l4', 'modal_a100', 'molab_96g', 'lightning_t4', 'colab_t4', 'colab_tpu', 'gh_actions')),
+    fallback_backend TEXT CHECK (fallback_backend IN ('local_4060', 'kaggle_t4', 'kaggle_tpu', 'modal_l4', 'modal_a100', 'molab_96g', 'lightning_t4', 'colab_t4', 'colab_tpu', 'gh_actions')),
+    running_backend TEXT CHECK (running_backend IN ('local_4060', 'kaggle_t4', 'kaggle_tpu', 'modal_l4', 'modal_a100', 'molab_96g', 'lightning_t4', 'colab_t4', 'colab_tpu', 'gh_actions')),
+    config_json TEXT NOT NULL,
+    mutation_diff TEXT,
+    current_step INTEGER NOT NULL DEFAULT 0,
+    max_steps INTEGER NOT NULL,
+    best_val_loss REAL,
+    eval_score REAL,
+    retry_count INTEGER NOT NULL DEFAULT 0,
+    preempt_count INTEGER NOT NULL DEFAULT 0,
+    max_retries INTEGER NOT NULL DEFAULT 4,
+    last_heartbeat_at INTEGER,
+    worker_instance_id TEXT,
+    last_error TEXT,
+    created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+    updated_at INTEGER NOT NULL DEFAULT (unixepoch())
+);
+
+CREATE INDEX IF NOT EXISTS idx_jobs_status_prio ON jobs(status, priority DESC, created_at ASC);
+CREATE INDEX IF NOT EXISTS idx_jobs_study_loss ON jobs(study_id, best_val_loss ASC);
+
+CREATE TABLE IF NOT EXISTS job_dependencies (
+    job_id TEXT NOT NULL REFERENCES jobs(job_id) ON DELETE CASCADE,
+    parent_job_id TEXT NOT NULL REFERENCES jobs(job_id) ON DELETE CASCADE,
+    PRIMARY KEY (job_id, parent_job_id)
+);
+CREATE INDEX IF NOT EXISTS idx_job_deps_parent ON job_dependencies(parent_job_id);
+
+CREATE TABLE IF NOT EXISTS checkpoints (
+    ckpt_id TEXT PRIMARY KEY,
+    job_id TEXT NOT NULL REFERENCES jobs(job_id) ON DELETE CASCADE,
+    step INTEGER NOT NULL,
+    ckpt_type TEXT NOT NULL DEFAULT 'full_state' CHECK (ckpt_type IN ('lora_only', 'full_state', 'dataset', 'merged', 'gguf', 'control_vector', 'eval')),
+    tier TEXT NOT NULL DEFAULT 'hf_xet' CHECK (tier IN ('r2', 'hf_xet', 'kaggle', 'deleted')),
+    storage_uri TEXT NOT NULL,
+    sha256 TEXT NOT NULL,
+    size_bytes INTEGER NOT NULL DEFAULT 0,
+    data_cursor_seed INTEGER NOT NULL DEFAULT 42,
+    data_cursor_idx INTEGER NOT NULL DEFAULT 0,
+    dataset_len INTEGER,
+    dataset_sha256 TEXT,
+    val_loss REAL,
+    grad_norm REAL,
+    is_best INTEGER NOT NULL DEFAULT 0,
+    metrics_json TEXT,
+    backend_used TEXT NOT NULL,
+    created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+    UNIQUE(job_id, step, ckpt_type)
+);
+CREATE INDEX IF NOT EXISTS idx_ckpt_job_step ON checkpoints(job_id, step DESC);
+
+CREATE TABLE IF NOT EXISTS backend_quotas (
+    backend TEXT PRIMARY KEY,
+    budget_pool TEXT,
+    weekly_limit_sec INTEGER,
+    monthly_limit_sec INTEGER,
+    monthly_limit_cents INTEGER,
+    used_sec INTEGER NOT NULL DEFAULT 0,
+    used_cents INTEGER NOT NULL DEFAULT 0,
+    active_sessions INTEGER NOT NULL DEFAULT 0,
+    max_concurrent INTEGER NOT NULL DEFAULT 1,
+    reset_period_sec INTEGER NOT NULL DEFAULT 0,
+    reset_at INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL DEFAULT (unixepoch())
+);
+
+INSERT OR IGNORE INTO backend_quotas (backend, budget_pool, weekly_limit_sec, monthly_limit_sec, monthly_limit_cents, max_concurrent, reset_period_sec, reset_at) VALUES
+    ('local_4060',   NULL,         NULL,   NULL,   NULL, 1, 0,       0),
+    ('kaggle_t4',    NULL,         108000, NULL,   NULL, 1, 604800,  unixepoch() + 604800),
+    ('kaggle_tpu',   NULL,         72000,  NULL,   NULL, 1, 604800,  unixepoch() + 604800),
+    ('modal_l4',     'modal_pool', NULL,   NULL,   2850, 5, 2592000, unixepoch() + 2592000),
+    ('modal_a100',   'modal_pool', NULL,   NULL,   2850, 2, 2592000, unixepoch() + 2592000),
+    ('molab_96g',    NULL,         NULL,   NULL,   NULL, 1, 0,       0),
+    ('lightning_t4', NULL,         NULL,   79200,  NULL, 1, 2592000, unixepoch() + 2592000),
+    ('colab_t4',     NULL,         NULL,   NULL,   NULL, 1, 0,       0),
+    ('colab_tpu',    NULL,         NULL,   NULL,   NULL, 1, 0,       0),
+    ('gh_actions',   NULL,         NULL,   120000, NULL, 4, 2592000, unixepoch() + 2592000);
+
+CREATE TABLE IF NOT EXISTS telemetry (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    job_id TEXT NOT NULL REFERENCES jobs(job_id) ON DELETE CASCADE,
+    step INTEGER NOT NULL,
+    loss REAL,
+    grad_norm REAL,
+    lr REAL,
+    vram_mb INTEGER,
+    tokens_per_sec REAL,
+    ts INTEGER NOT NULL DEFAULT (unixepoch())
+);
+CREATE INDEX IF NOT EXISTS idx_telemetry_job_ts ON telemetry(job_id, ts DESC);
+
+CREATE TABLE IF NOT EXISTS ace_memory (
+    lesson_id TEXT PRIMARY KEY,
+    model_family TEXT NOT NULL,
+    backend TEXT NOT NULL,
+    outcome TEXT NOT NULL CHECK (outcome IN ('success', 'oom', 'nan_spike', 'timeout', 'regression')),
+    config_signature TEXT NOT NULL,
+    lesson_summary TEXT NOT NULL,
+    helpful_score INTEGER NOT NULL DEFAULT 1,
+    created_at INTEGER NOT NULL DEFAULT (unixepoch())
+);
+CREATE INDEX IF NOT EXISTS idx_ace_lookup ON ace_memory(model_family, backend, outcome);

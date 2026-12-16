@@ -1,0 +1,357 @@
+"""
+Universal Resilient Worker Wrapper v2 (P0-Hardened)
+Runs identically on: Local RTX 4060, Kaggle (2x T4 / TPU v5e-8), Modal (L4 / A100), and GitHub Actions.
+"""
+
+from __future__ import annotations
+
+import concurrent.futures
+import hashlib
+import json
+import math
+import os
+import shutil
+import signal
+import threading
+import time
+import urllib.request
+from collections import deque
+from pathlib import Path
+from typing import Any, Callable
+
+# Prevent CUDA memory fragmentation on 8 GB RTX 4060 / 16 GB T4
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+
+
+class FeistelDataCursor:
+    """Stateless O(1) bijective permutation over [0, n) with dataset_len guardrail."""
+
+    def __init__(self, dataset_len: int, seed: int = 42, start_idx: int = 0) -> None:
+        if dataset_len <= 0:
+            raise ValueError("dataset_len must be > 0")
+        self.n = dataset_len
+        self.seed = seed
+        self.idx = start_idx % dataset_len
+        bits = max(2, math.ceil(math.log2(dataset_len)))
+        if bits % 2 != 0:
+            bits += 1
+        self.half_bits = bits // 2
+        self.half_mask = (1 << self.half_bits) - 1
+
+    def _round_fn(self, right: int, round_idx: int) -> int:
+        x = (right ^ self.seed ^ (round_idx * 0x9E3779B9)) & 0xFFFFFFFF
+        x = ((x ^ (x >> 16)) * 0x45D9F3B) & 0xFFFFFFFF
+        return (x ^ (x >> 16)) & self.half_mask
+
+    def _permute(self, val: int) -> int:
+        left = (val >> self.half_bits) & self.half_mask
+        right = val & self.half_mask
+        for r in range(4):
+            left, right = right, left ^ self._round_fn(right, r)
+        return (left << self.half_bits) | right
+
+    def sample_index(self, cursor_pos: int) -> int:
+        x = cursor_pos % self.n
+        while True:
+            x = self._permute(x)
+            if x < self.n:
+                return x
+
+    def next_batch_indices(self, batch_size: int) -> list[int]:
+        out = [self.sample_index(self.idx + i) for i in range(batch_size)]
+        self.idx = (self.idx + batch_size) % self.n
+        return out
+
+
+class ZClipGuard:
+    def __init__(self, window: int = 50, z_thresh: float = 3.5) -> None:
+        self.history: deque[float] = deque(maxlen=window)
+        self.z_thresh = z_thresh
+
+    def check(self, grad_norm: float) -> tuple[bool, float]:
+        if not math.isfinite(grad_norm):
+            return False, float("inf")
+        if len(self.history) < 10:
+            self.history.append(grad_norm)
+            return True, 0.0
+        mean = sum(self.history) / len(self.history)
+        var = sum((x - mean) ** 2 for x in self.history) / len(self.history)
+        std = max(math.sqrt(var), 1e-6)
+        z = (grad_norm - mean) / std
+        if z > self.z_thresh:
+            return False, z
+        self.history.append(grad_norm)
+        return True, z
+
+
+class HubClient:
+    def __init__(self, base_url: str, token: str) -> None:
+        if not (base_url.startswith("https://") or base_url.startswith("http://127.0.0.1")):
+            raise ValueError("AI_HUB_URL must use https://")
+        self.base_url = base_url.rstrip("/")
+        self.token = token
+
+    def post(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
+        data = json.dumps(payload).encode("utf-8")
+        req = urllib.request.Request(
+            f"{self.base_url}{path}",
+            data=data,
+            headers={
+                "Authorization": f"Bearer {self.token}",
+                "Content-Type": "application/json",
+                "User-Agent": "AI-Hub-Worker/2.0",
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def check_local_vram_gb(min_free_gb: float = 5.5) -> None:
+    try:
+        import torch  # type: ignore
+        if torch.cuda.is_available():
+            free_b, _ = torch.cuda.mem_get_info()
+            free_gb = free_b / (1024 ** 3)
+            if free_gb < min_free_gb:
+                raise RuntimeError(f"Insufficient free VRAM: {free_gb:.2f} GB < {min_free_gb:.2f} GB")
+    except ImportError:
+        pass
+
+
+def estimate_cost_cents(backend: str, elapsed_sec: float) -> int:
+    # Modal per-second GPU + CPU + RAM estimates (conservative ceiling)
+    rates_per_sec = {
+        "modal_l4": 0.00022,    # ~$0.79/hr (L4 + 2 CPU + 8 GiB)
+        "modal_a100": 0.00064,  # ~$2.30/hr (A100-40G + 4 CPU + 16 GiB)
+    }
+    rate = rates_per_sec.get(backend, 0.0)
+    return int(math.ceil(rate * elapsed_sec * 100)) if rate > 0 else 0
+
+
+def run_resilient_job(
+    backend: str,
+    worker_instance_id: str,
+    train_step_fn: Callable[[dict[str, Any], int, list[int]], tuple[float, float]],
+    save_ckpt_fn: Callable[[Path, int], None],
+    upload_ckpt_fn: Callable[[Path, str], str],
+    load_ckpt_fn: Callable[[str, str, Path], None] | None = None,
+    dataset_len: int = 1000,
+    dataset_sha256: str = "",
+    max_wall_seconds: int = 39600,
+    ckpt_every_steps: int = 200,
+) -> None:
+    is_master = os.environ.get("RANK", "0") == "0"
+    if backend == "local_4060":
+        check_local_vram_gb(5.5)
+
+    hub = HubClient(os.environ["AI_HUB_URL"], os.environ["AI_HUB_WORKER_TOKEN"])
+    if not is_master:
+        return
+
+    claim = hub.post("/jobs/claim", {"backend": backend, "worker_instance_id": worker_instance_id})
+    job = claim.get("job")
+    if not job:
+        print(f"[AI-HUB] No runnable job for {backend}: {claim.get('reason')}")
+        return
+
+    job_id = job["job_id"]
+    config = json.loads(job["config_json"])
+    latest_ckpt = claim.get("latest_checkpoint")
+
+    start_step = int(latest_ckpt["step"]) if latest_ckpt else 0
+    cursor_seed = int(latest_ckpt["data_cursor_seed"]) if latest_ckpt else int(config.get("seed", 42))
+    # Curriculum guardrail: reset cursor if dataset_len changed
+    if latest_ckpt and latest_ckpt.get("dataset_len") == dataset_len:
+        cursor_idx = int(latest_ckpt["data_cursor_idx"])
+    else:
+        cursor_idx = 0
+
+    ckpt_dir = Path(os.environ.get("CKPT_TMP_DIR", "/tmp/ai_hub_ckpts")) / job_id
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
+
+    # Verified weight/optimizer resume
+    if latest_ckpt and load_ckpt_fn is not None:
+        resume_path = ckpt_dir / f"resume_{start_step}.safetensors"
+        load_ckpt_fn(latest_ckpt["storage_uri"], latest_ckpt["sha256"], resume_path)
+        resume_path.unlink(missing_ok=True)
+
+    cursor = FeistelDataCursor(dataset_len=dataset_len, seed=cursor_seed, start_idx=cursor_idx)
+    zclip = ZClipGuard()
+
+    state = {
+        "step": start_step,
+        "loss": None,
+        "gnorm": None,
+        "remote_action": "continue",
+        "preempt": False,
+        "preempt_reason": "",
+    }
+    stop_hb = threading.Event()
+    last_hb_ts = [time.time()]
+
+    def _handle_signal(signum: int, _frame: Any) -> None:
+        state["preempt"] = True
+        state["preempt_reason"] = f"signal_{signum}"
+
+    signal.signal(signal.SIGTERM, _handle_signal)
+    signal.signal(signal.SIGINT, _handle_signal)
+
+    def _hb_loop() -> None:
+        while not stop_hb.wait(60):
+            now = time.time()
+            elapsed = int(now - last_hb_ts[0])
+            last_hb_ts[0] = now
+            try:
+                resp = hub.post(
+                    "/jobs/heartbeat",
+                    {
+                        "job_id": job_id,
+                        "backend": backend,
+                        "worker_instance_id": worker_instance_id,
+                        "step": state["step"],
+                        "elapsed_sec": elapsed,
+                        "cost_cents": estimate_cost_cents(backend, elapsed),
+                        "loss": state["loss"],
+                        "grad_norm": state["gnorm"],
+                        "lr": config.get("lr"),
+                    },
+                )
+                action = resp.get("action", "continue")
+                if action != "continue":
+                    state["remote_action"] = action
+                    state["preempt"] = True
+                    state["preempt_reason"] = f"remote_{action}"
+            except Exception:
+                pass
+
+    hb_thread = threading.Thread(target=_hb_loop, daemon=True)
+    hb_thread.start()
+
+    uploader = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+    pending_future: concurrent.futures.Future[Any] | None = None
+    last_committed_step = start_step
+
+    def _upload_and_commit(local_path: Path, cur_step: int, val_loss: float | None, gnorm: float | None, c_idx: int) -> None:
+        try:
+            digest = sha256_file(local_path)
+            size_bytes = local_path.stat().st_size
+            remote_uri = upload_ckpt_fn(local_path, f"{job_id}/step_{cur_step}.safetensors")
+            hub.post(
+                "/checkpoints",
+                {
+                    "ckpt_id": f"{job_id}-s{cur_step}",
+                    "job_id": job_id,
+                    "step": cur_step,
+                    "storage_uri": remote_uri,
+                    "sha256": digest,
+                    "size_bytes": size_bytes,
+                    "data_cursor_seed": cursor.seed,
+                    "data_cursor_idx": c_idx,
+                    "dataset_len": dataset_len,
+                    "dataset_sha256": dataset_sha256,
+                    "val_loss": val_loss,
+                    "grad_norm": gnorm,
+                    "backend_used": backend,
+                },
+            )
+        finally:
+            local_path.unlink(missing_ok=True)
+
+    start_time = time.time()
+    max_steps = int(job["max_steps"])
+    batch_size = int(config.get("global_batch_size", 16))
+
+    try:
+        while state["step"] < max_steps:
+            if state["preempt"] or (time.time() - start_time) >= max_wall_seconds:
+                reason = state["preempt_reason"] or "wall_clock_cap"
+                if pending_future:
+                    pending_future.result(timeout=20)
+                if state["step"] > last_committed_step:
+                    p = ckpt_dir / f"step_{state['step']}.safetensors"
+                    save_ckpt_fn(p, state["step"])
+                    _upload_and_commit(p, state["step"], state["loss"], state["gnorm"], cursor.idx)
+                    last_committed_step = state["step"]
+                outcome = "cancelled" if state["remote_action"] == "cancelled" else "preempted"
+                final_elapsed = int(time.time() - last_hb_ts[0])
+                hub.post(
+                    "/jobs/finish",
+                    {
+                        "job_id": job_id,
+                        "backend": backend,
+                        "worker_instance_id": worker_instance_id,
+                        "outcome": outcome,
+                        "elapsed_sec": final_elapsed,
+                        "cost_cents": estimate_cost_cents(backend, final_elapsed),
+                        "error": reason,
+                    },
+                )
+                return
+
+            batch_indices = cursor.next_batch_indices(batch_size)
+            loss, gnorm = train_step_fn(config, state["step"], batch_indices)
+            ok, z_score = zclip.check(gnorm)
+            if not ok or not math.isfinite(loss):
+                raise RuntimeError(f"Guardrail trip at step {state['step']}: loss={loss}, gnorm={gnorm}, z={z_score:.2f}")
+
+            state["loss"] = loss
+            state["gnorm"] = gnorm
+            state["step"] += 1
+
+            if state["step"] % ckpt_every_steps == 0 and state["step"] > last_committed_step:
+                if pending_future:
+                    pending_future.result()
+                p = ckpt_dir / f"step_{state['step']}.safetensors"
+                save_ckpt_fn(p, state["step"])
+                pending_future = uploader.submit(_upload_and_commit, p, state["step"], loss, gnorm, cursor.idx)
+                last_committed_step = state["step"]
+
+        if pending_future:
+            pending_future.result()
+        if state["step"] > last_committed_step:
+            p = ckpt_dir / f"step_{state['step']}.safetensors"
+            save_ckpt_fn(p, state["step"])
+            _upload_and_commit(p, state["step"], state["loss"], state["gnorm"], cursor.idx)
+
+        final_elapsed = int(time.time() - last_hb_ts[0])
+        hub.post(
+            "/jobs/finish",
+            {
+                "job_id": job_id,
+                "backend": backend,
+                "worker_instance_id": worker_instance_id,
+                "outcome": "completed",
+                "elapsed_sec": final_elapsed,
+                "cost_cents": estimate_cost_cents(backend, final_elapsed),
+            },
+        )
+    except Exception as exc:
+        final_elapsed = int(time.time() - last_hb_ts[0])
+        hub.post(
+            "/jobs/finish",
+            {
+                "job_id": job_id,
+                "backend": backend,
+                "worker_instance_id": worker_instance_id,
+                "outcome": "failed",
+                "elapsed_sec": final_elapsed,
+                "cost_cents": estimate_cost_cents(backend, final_elapsed),
+                "error": str(exc),
+                "model_family": str(config.get("model_id", "unknown")),
+                "config_signature": f"bs={batch_size},lr={config.get('lr', 'na')},seq={config.get('seq_len', 'na')}",
+            },
+        )
+        raise
+    finally:
+        stop_hb.set()
+        uploader.shutdown(wait=False)
+        shutil.rmtree(ckpt_dir, ignore_errors=True)

@@ -1,0 +1,228 @@
+"""
+Local Dispatcher v2 for DESKTOP-BE940PA (Windows 11 / WSL2)
+Usage:
+  python dispatch.py             # Single poll & dispatch pass
+  python dispatch.py --loop 60   # Daemon loop every 60s (prevents Windows sleep while active)
+  python dispatch.py --watch     # Live terminal status dashboard
+"""
+
+from __future__ import annotations
+
+import argparse
+import ctypes
+import json
+import os
+import subprocess
+import sys
+import time
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+try:
+    from dotenv import load_dotenv
+    load_dotenv()
+except ImportError:
+    pass
+
+KAGGLE_PROFILES = {
+    "kaggle_t4": {
+        "dir": "kaggle_t4",
+        "id": "tyonesp/ai-hub-worker-t4",
+        "title": "ai-hub-worker-t4",
+        "enable_gpu": True,
+        "enable_tpu": False,
+        "machine_shape": "NvidiaTeslaT4",
+    },
+    "kaggle_tpu": {
+        "dir": "kaggle_tpu",
+        "id": "tyonesp/ai-hub-worker-tpu",
+        "title": "ai-hub-worker-tpu",
+        "enable_gpu": False,
+        "enable_tpu": True,
+        "machine_shape": "TpuV5E8",
+    },
+}
+
+
+def set_windows_keep_awake(enable: bool) -> None:
+    if os.name == "nt":
+        ES_CONTINUOUS = 0x80000000
+        ES_SYSTEM_REQUIRED = 0x00000001
+        flags = (ES_CONTINUOUS | ES_SYSTEM_REQUIRED) if enable else ES_CONTINUOUS
+        ctypes.windll.kernel32.SetThreadExecutionState(flags)
+
+
+def get_hub_status(hub_url: str, token: str) -> dict[str, Any]:
+    if not (hub_url.startswith("https://") or hub_url.startswith("http://127.0.0.1")):
+        raise ValueError("AI_HUB_URL must use https://")
+    req = urllib.request.Request(
+        f"{hub_url.rstrip('/')}/status",
+        headers={
+            "Authorization": f"Bearer {token}",
+            "User-Agent": "AI-Hub-Dispatcher/2.0",
+        },
+        method="GET",
+    )
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def clean_subprocess_env() -> dict[str, str]:
+    # Never leak AI_HUB_ADMIN_TOKEN into external CLI subprocesses
+    return {k: v for k, v in os.environ.items() if k != "AI_HUB_ADMIN_TOKEN"}
+
+
+def kaggle_kernel_is_idle(slug: str) -> bool:
+    res = subprocess.run(
+        ["kaggle", "kernels", "status", slug],
+        capture_output=True,
+        text=True,
+        env=clean_subprocess_env(),
+        check=False,
+    )
+    out = (res.stdout + res.stderr).upper()
+    return not any(s in out for s in ("QUEUED", "RUNNING", "CANCELREQUESTED"))
+
+
+def trigger_kaggle(backend: str) -> None:
+    prof = KAGGLE_PROFILES[backend]
+    if not kaggle_kernel_is_idle(prof["id"]):
+        print(f"[DISPATCH] Skip {backend}: kernel {prof['id']} already QUEUED/RUNNING.")
+        return
+    kdir = Path(prof["dir"])
+    kdir.mkdir(parents=True, exist_ok=True)
+    meta = {
+        "id": prof["id"],
+        "title": prof["title"],
+        "code_file": "run.py",
+        "language": "python",
+        "kernel_type": "script",
+        "is_private": True,
+        "enable_gpu": prof["enable_gpu"],
+        "enable_tpu": prof["enable_tpu"],
+        "enable_internet": True,
+        "machine_shape": prof["machine_shape"],
+    }
+    (kdir / "kernel-metadata.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+    print(f"[DISPATCH] Pushing {prof['id']} ({prof['machine_shape']})...")
+    subprocess.run(["kaggle", "kernels", "push", "-p", str(kdir)], env=clean_subprocess_env(), check=True)
+
+
+def trigger_modal(backend: str) -> None:
+    fn = "run_a100" if backend == "modal_a100" else "run_l4"
+    print(f"[DISPATCH] Launching Modal detached worker modal_worker.py::{fn}...")
+    subprocess.run(["modal", "run", "--detach", f"modal_worker.py::{fn}"], env=clean_subprocess_env(), check=True)
+
+
+def trigger_gh_actions(job_id: str, stage: str) -> None:
+    repo = os.environ.get("GH_REPO", "hoangtrieusp/ai-hub")
+    print(f"[DISPATCH] Triggering GitHub Actions for {job_id} ({stage})...")
+    subprocess.run(
+        ["gh", "workflow", "run", "data_eval_factory.yml", "--repo", repo, "-f", f"job_id={job_id}", "-f", f"stage={stage}"],
+        env=clean_subprocess_env(),
+        check=True,
+    )
+
+
+def trigger_local_4060() -> None:
+    lock_file = Path(".local_4060.pid")
+    if lock_file.exists():
+        try:
+            pid = int(lock_file.read_text().strip())
+            os.kill(pid, 0)
+            print(f"[DISPATCH] Local RTX 4060 already busy (PID {pid}).")
+            return
+        except Exception:
+            lock_file.unlink(missing_ok=True)
+    print("[DISPATCH] Starting local RTX 4060 worker subprocess...")
+    proc = subprocess.Popen([sys.executable, "train_local.py"], env=clean_subprocess_env())
+    lock_file.write_text(str(proc.pid), encoding="utf-8")
+
+
+def dispatch_once(hub_url: str, admin_token: str, cloud_only: bool = False) -> None:
+    state = get_hub_status(hub_url, admin_token)
+    quotas = {q["backend"]: dict(q) for q in state.get("quotas", [])}
+    runnable = [j for j in state.get("runnable", []) if j["status"] in ("queued", "preempted")]
+    if not runnable:
+        print("[DISPATCH] Queue empty.")
+        return
+
+    dispatched_backends: set[str] = set()
+    for job in runnable:
+        backend = job["target_backend"]
+        if job["status"] == "preempted" and job.get("fallback_backend"):
+            backend = job["fallback_backend"]
+
+        if backend in dispatched_backends:
+            continue
+
+        q = quotas.get(backend, {})
+        if q.get("active_sessions", 0) >= q.get("max_concurrent", 1):
+            print(f"[DISPATCH] Skip {job['job_id']}: {backend} at concurrency cap.")
+            continue
+        if q.get("monthly_limit_cents") and q.get("used_cents", 0) >= q["monthly_limit_cents"]:
+            print(f"[DISPATCH] Skip {job['job_id']}: {backend} hit monthly budget cap.")
+            continue
+
+        if backend in ("kaggle_t4", "kaggle_tpu"):
+            trigger_kaggle(backend)
+        elif backend in ("modal_l4", "modal_a100"):
+            trigger_modal(backend)
+        elif backend == "gh_actions":
+            trigger_gh_actions(job["job_id"], job["stage"])
+        elif backend == "local_4060":
+            if cloud_only:
+                print(f"[DISPATCH] Skip {job['job_id']}: local_4060 skipped in --cloud-only mode.")
+                continue
+            trigger_local_4060()
+
+        dispatched_backends.add(backend)
+        q["active_sessions"] = q.get("active_sessions", 0) + 1
+
+
+def watch_loop(hub_url: str, admin_token: str, interval: int = 10) -> None:
+    while True:
+        state = get_hub_status(hub_url, admin_token)
+        os.system("cls" if os.name == "nt" else "clear")
+        print(f"=== AI-HUB LIVE STATUS ({time.strftime('%H:%M:%S')}) ===")
+        print("\n[QUOTAS]")
+        for q in state.get("quotas", []):
+            print(f"  {q['backend']:11s} | active={q['active_sessions']}/{q['max_concurrent']} | sec={q['used_sec']} | cents={q['used_cents']}")
+        print("\n[JOBS]")
+        for j in state.get("recent_jobs", [])[:12]:
+            print(f"  {j['job_id']:20s} | {j['stage']:12s} | {j['status']:9s} | {j['target_backend']:10s} | step={j['current_step']}/{j['max_steps']} | loss={j['best_val_loss']}")
+        time.sleep(interval)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--loop", type=int, default=0, help="Poll interval in seconds (0 = run once)")
+    parser.add_argument("--watch", action="store_true", help="Live dashboard view")
+    parser.add_argument("--cloud-only", action="store_true", help="Skip local_4060 (for GitHub Actions cloud cron)")
+    args = parser.parse_args()
+
+    hub_url = os.environ["AI_HUB_URL"]
+    admin_token = os.environ["AI_HUB_ADMIN_TOKEN"]
+
+    if args.watch:
+        watch_loop(hub_url, admin_token)
+        return
+
+    if args.loop > 0:
+        set_windows_keep_awake(True)
+        try:
+            while True:
+                try:
+                    dispatch_once(hub_url, admin_token, cloud_only=args.cloud_only)
+                except Exception as exc:
+                    print(f"[DISPATCH] Error: {exc}")
+                time.sleep(args.loop)
+        finally:
+            set_windows_keep_awake(False)
+    else:
+        dispatch_once(hub_url, admin_token, cloud_only=args.cloud_only)
+
+
+if __name__ == "__main__":
+    main()

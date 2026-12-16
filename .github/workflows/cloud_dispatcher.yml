@@ -1,0 +1,48 @@
+name: AI-Hub Cloud Auto-Dispatcher
+
+on:
+  schedule:
+    # Runs every 30 min (~1,440 min/mo, safely under 2,000 free min/mo for private repos)
+    - cron: "*/30 * * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: ai-hub-cloud-dispatcher
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  actions: write
+
+jobs:
+  dispatch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install Kaggle & Modal CLIs
+        run: pip install --quiet --no-cache-dir kaggle modal
+
+      - name: Configure Kaggle credentials
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+        run: |
+          mkdir -p ~/.kaggle
+          printf "%s" "$KAGGLE_API_TOKEN" > ~/.kaggle/access_token
+          chmod 600 ~/.kaggle/access_token
+
+      - name: Run Cloud Auto-Dispatcher
+        env:
+          AI_HUB_URL: ${{ secrets.AI_HUB_URL }}
+          AI_HUB_ADMIN_TOKEN: ${{ secrets.AI_HUB_ADMIN_TOKEN }}
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+          MODAL_TOKEN_ID: ${{ secrets.MODAL_TOKEN_ID }}
+          MODAL_TOKEN_SECRET: ${{ secrets.MODAL_TOKEN_SECRET }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: python dispatch.py --cloud-only
