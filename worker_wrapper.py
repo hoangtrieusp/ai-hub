@@ -307,7 +307,10 @@ def run_resilient_job(
     hb_thread = threading.Thread(target=_hb_loop, daemon=True)
     hb_thread.start()
 
-    ckpt_dir = Path(os.environ.get("CKPT_TMP_DIR", "/tmp/ai_hub_ckpts")) / job_id
+    ckpt_root = Path(os.environ.get("CKPT_TMP_DIR", "/tmp/ai_hub_ckpts")).resolve()
+    ckpt_dir = (ckpt_root / job_id).resolve()
+    if not ckpt_dir.is_relative_to(ckpt_root):
+        raise ValueError(f"Invalid job_id path: {job_id}")
     ckpt_dir.mkdir(parents=True, exist_ok=True)
 
     def _state_flag(key: str) -> Any:
@@ -339,13 +342,16 @@ def run_resilient_job(
                 }
                 if stage_score is not None and math.isfinite(stage_score):
                     fp["eval_score"] = stage_score
-                hub.post("/jobs/finish", fp)
+                stop_hb.set()
+                hb_thread.join(timeout=5.0)
+                _safe_finish(fp)
         except Exception as exc:
+            stop_hb.set()
+            hb_thread.join(timeout=5.0)
             if not _state_flag("reaped"):
                 final_elapsed = _elapsed_since_hb()
                 try:
-                    hub.post(
-                        "/jobs/finish",
+                    _safe_finish(
                         {
                             "job_id": job_id,
                             "backend": backend,
@@ -354,7 +360,7 @@ def run_resilient_job(
                             "elapsed_sec": final_elapsed,
                             "cost_cents": estimate_cost_cents(backend, final_elapsed),
                             "error": str(exc),
-                        },
+                        }
                     )
                 except Exception:
                     pass
@@ -398,17 +404,17 @@ def run_resilient_job(
                 signal.signal(signal.SIGINT, prev_sigint)
         if not _state_flag("reaped"):
             try:
-                hub.post(
-                    "/jobs/finish",
+                final_elapsed = _elapsed_since_hb()
+                _safe_finish(
                     {
                         "job_id": job_id,
                         "backend": backend,
                         "worker_instance_id": worker_instance_id,
                         "outcome": "failed",
-                        "elapsed_sec": _elapsed_since_hb(),
-                        "cost_cents": 0,
+                        "elapsed_sec": final_elapsed,
+                        "cost_cents": estimate_cost_cents(backend, final_elapsed),
                         "error": str(init_exc),
-                    },
+                    }
                 )
             except Exception:
                 pass
@@ -458,13 +464,14 @@ def run_resilient_job(
             raise
         finally:
             local_path.unlink(missing_ok=True)
-            local_path.with_suffix(".opt.pt").unlink(missing_ok=True)
+            Path(f"{local_path}.opt.pt").unlink(missing_ok=True)
 
     start_time = time.monotonic()
     max_steps = int(job["max_steps"])
     batch_size = int(config.get("global_batch_size", 16))
     seq_len = int(config.get("seq_len", 1024))
     clean_exit = False
+    timed_out_upload = False
 
     try:
         while _state_flag("step") < max_steps:
@@ -480,16 +487,22 @@ def run_resilient_job(
                     cur_l = state["loss"]
                     cur_g = state["gnorm"]
                 if remote_act not in ("cancelled", "pruned"):
+                    min_next_step = last_committed_step
                     if pending_future:
                         try:
                             pending_future.result(timeout=upload_timeout_s)
                             if in_flight_step is not None:
                                 last_committed_step = in_flight_step
+                                min_next_step = max(min_next_step, in_flight_step)
+                        except Exception as pend_exc:
+                            timed_out_upload = True
+                            if in_flight_step is not None:
+                                min_next_step = max(min_next_step, in_flight_step)
+                            reason = f"{reason}; prev_upload_err={pend_exc}"
+                        finally:
                             pending_future = None
                             in_flight_step = None
-                        except Exception as pend_exc:
-                            reason = f"{reason}; prev_upload_err={pend_exc}"
-                    if cur_s > last_committed_step and not _state_flag("reaped"):
+                    if cur_s > min_next_step and not _state_flag("reaped"):
                         try:
                             p = ckpt_dir / f"step_{cur_s}.safetensors"
                             save_ckpt_fn(p, cur_s)
@@ -500,6 +513,8 @@ def run_resilient_job(
                 if _state_flag("reaped"):
                     return
                 outcome = remote_act if remote_act in ("cancelled", "paused", "pruned") else "preempted"
+                stop_hb.set()
+                hb_thread.join(timeout=5.0)
                 final_elapsed = _elapsed_since_hb()
                 _safe_finish(
                     {
@@ -552,17 +567,44 @@ def run_resilient_job(
             print(f"[AI-HUB] Worker reaped (409) before eval for {job_id}, aborting.")
             return
 
+        if sig_event.is_set() or _state_flag("preempt"):
+            remote_act = _state_flag("remote_action")
+            outcome = remote_act if remote_act in ("cancelled", "paused", "pruned") else "preempted"
+            stop_hb.set()
+            hb_thread.join(timeout=5.0)
+            final_elapsed = _elapsed_since_hb()
+            _safe_finish(
+                {
+                    "job_id": job_id,
+                    "backend": backend,
+                    "worker_instance_id": worker_instance_id,
+                    "outcome": outcome,
+                    "elapsed_sec": final_elapsed,
+                    "cost_cents": estimate_cost_cents(backend, final_elapsed),
+                    "error": sig_reason[0] or _state_flag("preempt_reason") or outcome,
+                }
+            )
+            clean_exit = True
+            return
+
         eval_score = eval_fn(config) if eval_fn is not None else None
         if _state_flag("reaped"):
             print(f"[AI-HUB] Worker reaped (409) during eval for {job_id}, aborting.")
             return
 
+        stop_hb.set()
+        hb_thread.join(timeout=5.0)
         final_elapsed = _elapsed_since_hb()
+        if sig_event.is_set() or _state_flag("preempt"):
+            remote_act = _state_flag("remote_action")
+            outcome = remote_act if remote_act in ("cancelled", "paused", "pruned") else "preempted"
+        else:
+            outcome = "completed"
         finish_payload: dict[str, Any] = {
             "job_id": job_id,
             "backend": backend,
             "worker_instance_id": worker_instance_id,
-            "outcome": "completed",
+            "outcome": outcome,
             "elapsed_sec": final_elapsed,
             "cost_cents": estimate_cost_cents(backend, final_elapsed),
         }
@@ -571,11 +613,12 @@ def run_resilient_job(
         _safe_finish(finish_payload)
         clean_exit = True
     except BaseException as exc:
+        stop_hb.set()
+        hb_thread.join(timeout=5.0)
         if not _state_flag("reaped"):
             final_elapsed = _elapsed_since_hb()
             try:
                 _safe_finish(
-                    "/jobs/finish",
                     {
                         "job_id": job_id,
                         "backend": backend,
@@ -586,7 +629,7 @@ def run_resilient_job(
                         "error": str(exc),
                         "model_family": str(config.get("model_id", "unknown")),
                         "config_signature": f"bs={batch_size},lr={config.get('lr', 'na')},seq={config.get('seq_len', 'na')}",
-                    },
+                    }
                 )
             except Exception:
                 pass
@@ -599,5 +642,5 @@ def run_resilient_job(
                 signal.signal(signal.SIGTERM, prev_sigterm)
             if prev_sigint is not None:
                 signal.signal(signal.SIGINT, prev_sigint)
-        uploader.shutdown(wait=True, cancel_futures=not clean_exit)
+        uploader.shutdown(wait=clean_exit and not timed_out_upload, cancel_futures=(not clean_exit) or timed_out_upload)
         shutil.rmtree(ckpt_dir, ignore_errors=True)

@@ -7,7 +7,12 @@ export interface Env {
   ALERT_WEBHOOK_SECRET?: string;
 }
 
-const SAFE_ID_RE = /^[a-zA-Z0-9._:/-]{1,64}$/;
+const SAFE_ID_RE = /^[a-zA-Z0-9._-]{1,64}$/;
+const VALID_CKPT_TYPES = new Set(["lora_only", "full_state", "dataset", "merged", "gguf", "control_vector", "eval"]);
+
+function isSafeId(val: string): boolean {
+  return SAFE_ID_RE.test(val) && !val.includes("..");
+}
 const SHA256_RE = /^[a-f0-9]{64}$/i;
 const VALID_STAGES = new Set(["data_prep", "proxy_search", "train", "eval", "merge", "steer"]);
 const VALID_BACKENDS = new Set([
@@ -73,7 +78,10 @@ function isPlainObject(v: unknown): v is Record<string, unknown> {
 }
 
 function safeInt(val: unknown, fallback: number, min: number, max: number): number {
-  const n = Number(val ?? fallback);
+  if (val === null || val === undefined || typeof val === "boolean" || Array.isArray(val) || (typeof val === "string" && val.trim() === "")) {
+    return fallback;
+  }
+  const n = Number(val);
   if (!Number.isFinite(n)) return fallback;
   return Math.min(max, Math.max(min, Math.floor(n)));
 }
@@ -85,17 +93,18 @@ async function sendGeminiAlert(
   eventTitle: string,
   details: Record<string, unknown>
 ): Promise<void> {
-  if (!env.ALERT_WEBHOOK_URL) return;
+  if (!env.ALERT_WEBHOOK_URL || !env.ALERT_WEBHOOK_SECRET) return;
   try {
     await fetch(env.ALERT_WEBHOOK_URL, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
-        secret: env.ALERT_WEBHOOK_SECRET ?? "",
+        secret: env.ALERT_WEBHOOK_SECRET,
         subject: `[AI-HUB] ${sanitizeUntrusted(eventTitle, 80)}`,
         timestamp: new Date().toISOString(),
         data: details,
       }),
+      signal: AbortSignal.timeout(5000),
     });
   } catch {
   }
@@ -156,7 +165,11 @@ export default {
     let body: Record<string, any> = {};
     if (request.method === "POST") {
       try {
-        body = (await request.json()) as Record<string, any>;
+        const parsed = await request.json();
+        if (!isPlainObject(parsed)) {
+          return json({ error: "JSON body must be an object" }, 400);
+        }
+        body = parsed;
       } catch {
         return json({ error: "Invalid JSON" }, 400);
       }
@@ -209,6 +222,9 @@ export default {
         }
       }
 
+      if (body.config !== undefined && !isPlainObject(body.config)) {
+        return json({ error: "config must be a JSON object" }, 400);
+      }
       const config = (body.config ?? {}) as Record<string, unknown>;
       const modelFamily = sanitizeUntrusted(config.model_id ?? "unknown", 64);
 
@@ -222,16 +238,30 @@ export default {
 
       const stmts: D1PreparedStatement[] = [];
       if (body.study_id) {
+        const studyId = String(body.study_id);
+        if (!isSafeId(studyId)) {
+          return json({ error: "Invalid study_id" }, 400);
+        }
+        if (stage === "proxy_search") {
+          const studyRow = await env.DB.prepare(
+            `SELECT trials_spawned, max_trials FROM studies WHERE study_id = ?`
+          )
+            .bind(studyId)
+            .first<{ trials_spawned: number; max_trials: number }>();
+          if (studyRow && studyRow.trials_spawned >= studyRow.max_trials) {
+            return json({ error: "study_max_trials_reached" }, 409);
+          }
+        }
         stmts.push(
           env.DB.prepare(
             `INSERT OR IGNORE INTO studies (study_id, project, base_config_json) VALUES (?, ?, '{}')`
-          ).bind(body.study_id, project)
+          ).bind(studyId, project)
         );
         if (stage === "proxy_search") {
           stmts.push(
             env.DB.prepare(
               `UPDATE studies SET trials_spawned = trials_spawned + 1 WHERE study_id = ?`
-            ).bind(body.study_id)
+            ).bind(studyId)
           );
         }
         if (body.promote_study === true || (stage === "train" && jobId.endsWith("-promoted"))) {
@@ -407,7 +437,7 @@ export default {
         ).bind(elapsed, costCents, usedBackend, jobId, workerId),
       ];
 
-      if (body.loss !== undefined || body.vram_mb !== undefined) {
+      if (body.loss != null || body.grad_norm != null || body.lr != null || body.vram_mb != null || body.tokens_per_sec != null) {
         stmts.push(
           env.DB.prepare(
             `INSERT INTO telemetry (job_id, step, loss, grad_norm, lr, vram_mb, tokens_per_sec)
@@ -443,16 +473,27 @@ export default {
     if (request.method === "POST" && path === "/checkpoints") {
       const sha = String(body.sha256 ?? "");
       const uri = String(body.storage_uri ?? "");
-      const step = Math.max(0, Math.floor(Number(body.step ?? 0)));
+      const step = safeInt(body.step, -1, 0, 100000000);
       const workerId = String(body.worker_instance_id ?? "");
+      const ckptId = String(body.ckpt_id ?? "");
+      const ckptType = String(body.ckpt_type ?? "full_state");
+      const jobId = String(body.job_id ?? "");
+      if (step < 0 || !isSafeId(jobId) || !isSafeId(ckptId) || !VALID_CKPT_TYPES.has(ckptType)) {
+        return json({ error: "Invalid step, job_id, ckpt_id, or ckpt_type" }, 400);
+      }
       if (!SHA256_RE.test(sha) || !(uri.startsWith("hf://") || uri.startsWith("r2://") || uri.startsWith("kaggle://"))) {
         return json({ error: "Invalid sha256 or storage_uri" }, 400);
+      }
+      if (uri.startsWith("r2://") && !/^r2:\/\/[^/]+\//.test(uri)) {
+        return json({ error: "Invalid r2 storage_uri" }, 400);
+      }
+      if (uri.startsWith("r2://") && !uri.replace(/^r2:\/\/[^/]+\//, "").startsWith(`${jobId}/`)) {
+        return json({ error: "r2 storage_uri must be scoped under job_id/" }, 400);
       }
       if (!workerId) {
         return json({ error: "Missing worker_instance_id" }, 400);
       }
 
-      const jobId = String(body.job_id ?? "");
       const jobRow = await env.DB.prepare(
         `SELECT status, worker_instance_id, running_backend FROM jobs WHERE job_id = ?`
       )
@@ -462,8 +503,6 @@ export default {
       if (!jobRow || jobRow.worker_instance_id !== workerId || jobRow.status !== "running") {
         return json({ ok: false, error: "stale_or_reaped_worker" }, 409);
       }
-
-      const ckptType = String(body.ckpt_type ?? "full_state");
       const tier = uri.startsWith("r2://") ? "r2" : uri.startsWith("kaggle://") ? "kaggle" : "hf_xet";
       const valLoss = typeof body.val_loss === "number" && Number.isFinite(body.val_loss) ? body.val_loss : null;
 
@@ -474,7 +513,7 @@ export default {
            SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?
            WHERE EXISTS (SELECT 1 FROM jobs WHERE job_id = ? AND worker_instance_id = ? AND status = 'running')`
         ).bind(
-          String(body.ckpt_id),
+          ckptId,
           jobId,
           step,
           ckptType,
@@ -509,7 +548,11 @@ export default {
            WHERE job_id = ? AND worker_instance_id = ? AND status = 'running'`
         ).bind(step, jobId, jobId, workerId),
       ];
-      await env.DB.batch(ckptStmts);
+      const ckptBatchRes = await env.DB.batch(ckptStmts);
+      const insertedRows = Number(ckptBatchRes[0]?.meta?.changes ?? 0);
+      if (insertedRows === 0) {
+        return json({ committed: false, error: "checkpoint_conflict_or_stale_worker" }, 409);
+      }
       const bestRow = await env.DB.prepare(
         `SELECT is_best FROM checkpoints WHERE job_id = ? AND step = ? AND ckpt_type = ?`
       ).bind(jobId, step, ckptType).first<{ is_best: number }>();
@@ -532,7 +575,7 @@ export default {
         }
       }
 
-      return json({ committed: true, ckpt_id: body.ckpt_id, is_best: isBest === 1 });
+      return json({ committed: true, ckpt_id: ckptId, is_best: isBest === 1 });
     }
 
     if (request.method === "POST" && path === "/jobs/finish") {
@@ -549,20 +592,21 @@ export default {
       const evalScore =
         typeof body.eval_score === "number" && Number.isFinite(body.eval_score) ? body.eval_score : null;
 
+      await refreshExpiredQuotas(env.DB);
       const job = await env.DB.prepare(`SELECT * FROM jobs WHERE job_id = ?`)
         .bind(jobId)
         .first<any>();
       if (!job) return json({ error: "Job not found" }, 404);
 
       let nextStatus: string;
-      if (outcome === "completed") {
-        nextStatus = "completed";
-      } else if (outcome === "cancelled" || job.status === "cancelled") {
+      if (outcome === "cancelled" || job.status === "cancelled") {
         nextStatus = "cancelled";
       } else if (outcome === "paused" || job.status === "paused") {
         nextStatus = "paused";
       } else if (outcome === "pruned" || job.status === "pruned") {
         nextStatus = "pruned";
+      } else if (outcome === "completed") {
+        nextStatus = "completed";
       } else if (outcome === "preempted") {
         nextStatus = "preempted";
       } else {
@@ -649,7 +693,7 @@ export default {
     if (request.method === "POST" && path === "/command") {
       const action = String(body.action ?? "");
       const jobId = String(body.job_id ?? "");
-      if (!SAFE_ID_RE.test(jobId)) {
+      if (!isSafeId(jobId)) {
         return json({ error: "Invalid job_id" }, 400);
       }
       if (action === "pause" || action === "cancel") {
@@ -818,6 +862,27 @@ export default {
           lines.push("\\bottomrule", "\\end{tabular}");
           return new Response(lines.join("\n"), { status: 200, headers: { "Content-Type": "text/plain; charset=utf-8" } });
         }
+        if (fmt === "csv") {
+          const header = "trial_id,stage,n_seeds,lr,lora_r,mean_val_loss,std_val_loss,mean_eval_score,std_eval_score";
+          const csvCell = (v: unknown) => {
+            const raw = String(v ?? "");
+            const safe = /^[=+\-@\t\r]/.test(raw) ? `'${raw}` : raw;
+            return `"${safe.replace(/"/g, '""')}"`;
+          };
+          const lines = aggRows.map((a) =>
+            [a.trial_id, a.stage, a.n_seeds, a.lr, a.lora_r, a.mean_val_loss, a.std_val_loss, a.mean_eval_score, a.std_eval_score].map(csvCell).join(",")
+          );
+          return new Response([header, ...lines].join("\n"), { status: 200, headers: { "Content-Type": "text/csv; charset=utf-8" } });
+        }
+        if (fmt === "md") {
+          const mdCell = (v: unknown) => String(v ?? "-").replace(/\\/g, "\\\\").replace(/\|/g, "\\|").replace(/[\r\n]+/g, " ");
+          const lines = [
+            "| Trial | Stage | Seeds | LR | Mean Val Loss | Mean Eval |",
+            "|---|---|---|---|---|---|",
+            ...aggRows.map((a) => `| ${mdCell(a.trial_id)} | ${mdCell(a.stage)} | ${a.n_seeds} | ${mdCell(a.lr)} | ${a.mean_val_loss ?? "-"} | ${a.mean_eval_score ?? "-"} |`),
+          ];
+          return new Response(lines.join("\n"), { status: 200, headers: { "Content-Type": "text/markdown; charset=utf-8" } });
+        }
         return json({ count: aggRows.length, rows: aggRows });
       }
 
@@ -929,7 +994,7 @@ export default {
       env.DB.prepare(
         `UPDATE backend_quotas
          SET active_sessions = (
-           SELECT COUNT(*) FROM jobs WHERE jobs.running_backend = backend_quotas.backend AND jobs.worker_instance_id IS NOT NULL
+           SELECT COUNT(*) FROM jobs WHERE jobs.running_backend = backend_quotas.backend AND jobs.status = 'running' AND jobs.worker_instance_id IS NOT NULL
          ),
          updated_at = unixepoch()`
       ),

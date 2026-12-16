@@ -85,7 +85,7 @@ def _s1_parallel_solve(prompt: str, task_type: str = "math", k_samples: int = 1,
             f.cancel()
         pool.shutdown(wait=False, cancel_futures=True)
     if not samples:
-        return ""
+        raise RuntimeError("All s1_parallel_solve samples failed or timed out")
     if task_type == "math":
         extracted = [extract_boxed(s) for s in samples]
         votes = Counter(a.replace(" ", "").lower() for a in extracted if a)
@@ -114,7 +114,9 @@ def symbolic_moa_solve(prompt: str, timeout_s: float = 50.0, k_samples: int = 1,
         try:
             for fut in concurrent.futures.as_completed(futs, timeout=timeout_s):
                 try:
-                    drafts.append(fut.result())
+                    res = fut.result()
+                    if res and res.strip():
+                        drafts.append(res)
                 except Exception:
                     pass
         except concurrent.futures.TimeoutError:
@@ -129,9 +131,9 @@ def symbolic_moa_solve(prompt: str, timeout_s: float = 50.0, k_samples: int = 1,
         return {"answer": ans, "num_proposers": "0", "aggregator": src}
 
     has_boxed = task_type == "math" and any(r"\boxed{" in d for d in drafts)
-    extracted = [extract_boxed(d) for d in drafts] if task_type == "math" else []
+    extracted = [(extract_boxed(d) if r"\boxed{" in d else "") for d in drafts] if task_type == "math" else []
     votes = Counter(a.replace(" ", "").lower() for a in extracted if a)
-    if task_type == "math" and has_boxed and k_samples > 1 and votes:
+    if task_type == "math" and has_boxed and len(drafts) > 1 and votes:
         top_norm, top_count = votes.most_common(1)[0]
         if top_count > len(drafts) / 2:
             for d, ex in zip(drafts, extracted):

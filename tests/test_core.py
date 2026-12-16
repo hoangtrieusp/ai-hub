@@ -158,3 +158,40 @@ def test_eval_benchmark_non_oracle_s1(tmp_path: Path) -> None:
         res = eval_benchmark(ds, mode="s1", k_samples=3)
     assert res["passed"] == 1
     assert verify_calls[0] == 1
+
+
+def test_feistel_next_batch_wrap_around() -> None:
+    c = FeistelDataCursor(10, seed=42, start_idx=8)
+    batch = c.next_batch_indices(4)
+    assert len(batch) == 4
+    assert all(0 <= x < 10 for x in batch)
+    assert c.idx == 2
+
+
+def test_dispatch_cancel_requested_and_kaggle_bundle(tmp_path) -> None:
+    import dispatch as disp
+    assert not disp.kaggle_kernel_is_idle("status: CANCEL_REQUESTED")
+    assert not disp.kaggle_kernel_is_idle("CANCELREQUESTED")
+    entry = tmp_path / "run.py"
+    entry.write_text("print('ok')\n", encoding="utf-8")
+    dep = tmp_path / "dep.py"
+    dep.write_text("X = 1\n", encoding="utf-8")
+    bundle_name = disp._build_kaggle_bundle(tmp_path, entry, [(dep, "dep.py")])
+    bundled_src = (tmp_path / bundle_name).read_text(encoding="utf-8")
+    compile(bundled_src, bundle_name, "exec")
+    assert "base64.b64decode" in bundled_src
+
+
+def test_auto_research_budget_pool_and_mup() -> None:
+    from engines.auto_research import choose_optimal_backend, mup_transfer_config
+    quotas = [
+        {"backend": "modal_l4", "active_sessions": 0, "max_concurrent": 2, "budget_pool": "mp", "used_cents": 80, "monthly_limit_cents": 100},
+        {"backend": "modal_a100", "active_sessions": 0, "max_concurrent": 2, "budget_pool": "mp", "used_cents": 20, "monthly_limit_cents": 100},
+        {"backend": "kaggle_t4", "active_sessions": 0, "max_concurrent": 1, "used_sec": 0, "weekly_limit_sec": 36000},
+    ]
+    assert choose_optimal_backend("train", "qwen-7b", quotas, cloud_only=True) == "kaggle_t4"
+    try:
+        mup_transfer_config({"lr": 1e-4}, 0, 1024, "m")
+        assert False
+    except ValueError:
+        pass

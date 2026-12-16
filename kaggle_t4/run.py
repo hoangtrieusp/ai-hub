@@ -1,3 +1,4 @@
+import importlib.metadata
 import importlib.util
 import os
 import subprocess
@@ -10,7 +11,19 @@ REQUIRED_PKGS = {
     "trl": "trl",
     "accelerate": "accelerate",
 }
-missing = [spec for mod, spec in REQUIRED_PKGS.items() if importlib.util.find_spec(mod) is None]
+def _needs_install(mod: str) -> bool:
+    if importlib.util.find_spec(mod) is None:
+        return True
+    if mod == "bitsandbytes":
+        try:
+            ver = tuple(int(x) for x in importlib.metadata.version("bitsandbytes").split(".")[:2])
+            return ver < (0, 43)
+        except Exception:
+            return True
+    return False
+
+
+missing = [spec for mod, spec in REQUIRED_PKGS.items() if _needs_install(mod)]
 if missing:
     subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", "--no-cache-dir", *missing])
 
@@ -23,7 +36,7 @@ for key in ("AI_HUB_URL", "AI_HUB_WORKER_TOKEN", "HF_TOKEN", "HF_CKPT_REPO"):
 os.environ.setdefault("CUDA_VISIBLE_DEVICES", "0")
 os.environ.setdefault("HF_HOME", "/tmp/hf_cache")
 os.environ.setdefault("CKPT_TMP_DIR", "/kaggle/working/ai_hub_ckpts")
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from engines.train_unsloth import run_qlora_worker
 

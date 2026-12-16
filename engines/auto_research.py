@@ -39,11 +39,16 @@ def choose_optimal_backend(stage: str, model_id: str, quotas: list[dict[str, Any
         q = qmap.get(be)
         if not q:
             return False
-        if q.get("active_sessions", 0) >= q.get("max_concurrent", 1):
+        if (q.get("active_sessions") or 0) >= (q.get("max_concurrent") or 1):
             return False
-        if q.get("monthly_limit_cents") and q.get("used_cents", 0) >= q["monthly_limit_cents"]:
-            return False
-        if q.get("weekly_limit_sec") and q.get("used_sec", 0) >= q["weekly_limit_sec"] - 600:
+        monthly_lim = q.get("monthly_limit_cents")
+        if monthly_lim is not None:
+            pool = q.get("budget_pool")
+            pool_cents = sum((v.get("used_cents") or 0) for v in qmap.values() if v.get("budget_pool") == pool) if pool else (q.get("used_cents") or 0)
+            if pool_cents >= monthly_lim:
+                return False
+        weekly_lim = q.get("weekly_limit_sec")
+        if weekly_lim is not None and (q.get("used_sec") or 0) >= weekly_lim - 600:
             return False
         return True
 
@@ -70,7 +75,9 @@ def choose_optimal_backend(stage: str, model_id: str, quotas: list[dict[str, Any
 
 
 def mup_transfer_config(proxy_config: dict[str, Any], base_width: int, target_width: int, target_model_id: str) -> dict[str, Any]:
-    width_mult = target_width / max(1, base_width)
+    if base_width <= 0 or target_width <= 0:
+        raise ValueError("base_width and target_width must be positive")
+    width_mult = target_width / base_width
     promoted = dict(proxy_config)
     promoted["model_id"] = target_model_id
     promoted["mup_base_width"] = base_width
@@ -125,7 +132,7 @@ def spawn_proxy_sweep(
             target_be = choose_optimal_backend("proxy_search", str(base_config.get("model_id", "")), quotas, cloud_only=cloud_only)
             for q in quotas:
                 if q.get("backend") == target_be:
-                    q["active_sessions"] = q.get("active_sessions", 0) + 1
+                    q["active_sessions"] = q.get("active_sessions", 0) + len(seed_list)
                     break
         fb_be = "modal_l4" if target_be == fallback_backend else fallback_backend
         for s in seed_list:
@@ -164,6 +171,13 @@ def promote_best_trial_to_cloud(
 ) -> dict[str, Any]:
     scaled = mup_transfer_config(best_proxy_config, base_width, target_width, target_model_id)
     jid = f"{study_id}-promoted"
+    try:
+        exp = _hub_req(f"/export?study_id={study_id}&format=json")
+        for ex_row in exp.get("rows", []):
+            if ex_row.get("stage") == "train" and ex_row.get("status") not in ("failed", "cancelled", "pruned"):
+                return {"status": "already_promoted", "job_id": ex_row.get("job_id", jid), "job": ex_row}
+    except Exception:
+        pass
     try:
         existing = _hub_req(f"/jobs/{jid}")
         ex_job = existing.get("job")
@@ -237,7 +251,11 @@ def auto_promote_from_status(
 
     study_rows = [
         j for j in rows
-        if (j.get("study_id") == study_id or str(j.get("job_id", "")).startswith(f"{study_id}-t"))
+        if (
+            j.get("study_id") == study_id
+            if j.get("study_id") is not None
+            else bool(re.match(rf"^{re.escape(study_id)}-t\d+(?:-s\d+)?$", str(j.get("job_id", ""))))
+        )
         and j.get("stage") == "proxy_search"
     ]
     in_flight = [j for j in study_rows if j.get("status") in ("queued", "running", "preempted")]
@@ -265,11 +283,20 @@ def auto_promote_from_status(
     best_group = min(eligible_groups, key=_trial_rank_key)
     best = min(best_group, key=_row_rank_key)
     raw_cfg = best.get("config_json")
-    if isinstance(raw_cfg, str) and raw_cfg.strip():
+    winner_cfg: Any = None
+    if isinstance(raw_cfg, dict):
+        winner_cfg = dict(raw_cfg)
+    elif isinstance(raw_cfg, str) and raw_cfg.strip():
         winner_cfg = json.loads(raw_cfg)
     else:
-        job_detail = _hub_req(f"/jobs/{best['job_id']}").get("job", {})
-        winner_cfg = json.loads(job_detail.get("config_json") or json.dumps({"lr": base_lr}))
+        job_detail = _hub_req(f"/jobs/{best['job_id']}").get("job") or {}
+        det_cfg = job_detail.get("config_json")
+        if isinstance(det_cfg, dict):
+            winner_cfg = dict(det_cfg)
+        elif isinstance(det_cfg, str) and det_cfg.strip():
+            winner_cfg = json.loads(det_cfg)
+    if not isinstance(winner_cfg, dict):
+        winner_cfg = {"lr": base_lr}
 
     winner_cfg["winner_job_id"] = best["job_id"]
     winner_cfg["winner_loss"] = best.get("best_val_loss")

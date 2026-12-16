@@ -30,7 +30,7 @@ def _trim_and_orthogonalize(tensors: list, weights: list[float], trim_density: f
         vec = t.reshape(-1).clone()
         for b in flat_basis:
             denom = torch.dot(b, b)
-            if denom > 1e-8:
+            if denom > 1e-12:
                 vec = vec - (torch.dot(vec, b) / denom) * b
         if torch.dot(vec, vec) > 1e-12:
             flat_basis.append(vec)

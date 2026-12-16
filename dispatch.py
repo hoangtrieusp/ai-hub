@@ -12,6 +12,7 @@ import subprocess
 import sys
 import time
 import urllib.parse
+import urllib.parse
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -57,7 +58,8 @@ def set_windows_keep_awake(enable: bool) -> None:
 
 
 def _hub_get(hub_url: str, token: str, path: str) -> bytes:
-    if not (hub_url.startswith("https://") or hub_url.startswith("http://127.0.0.1")):
+    parsed = urllib.parse.urlparse(hub_url)
+    if not (parsed.scheme == "https" or (parsed.scheme == "http" and parsed.hostname == "127.0.0.1")):
         raise ValueError("AI_HUB_URL must use https://")
     req = urllib.request.Request(
         f"{hub_url.rstrip('/')}{path}",
@@ -110,11 +112,14 @@ def kaggle_kernel_is_idle(slug: str) -> bool:
 
 
 def _build_kaggle_bundle(kdir: Path, entry_script: Path, deps: list[tuple[Path, str]]) -> str:
+    if not entry_script.exists():
+        raise FileNotFoundError(f"Missing Kaggle entry script: {entry_script}")
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         for src, arcname in deps:
-            if src.exists():
-                zf.write(src, arcname=arcname)
+            if not src.exists():
+                raise FileNotFoundError(f"Missing Kaggle bundle dependency: {src}")
+            zf.write(src, arcname=arcname)
         zf.writestr("engines/__init__.py", "")
     b64 = base64.b64encode(buf.getvalue()).decode("ascii")
     entry_code = entry_script.read_text(encoding="utf-8")
@@ -142,11 +147,12 @@ def trigger_kaggle(backend: str) -> bool:
     if not kaggle_kernel_is_idle(prof["id"]):
         print(f"[DISPATCH] Skip {backend}: kernel {prof['id']} busy or status check failed.")
         return False
-    kdir = Path(prof["dir"])
+    repo_root = Path(__file__).resolve().parent
+    kdir = repo_root / prof["dir"]
     kdir.mkdir(parents=True, exist_ok=True)
-    deps: list[tuple[Path, str]] = [(Path("worker_wrapper.py"), "worker_wrapper.py")]
+    deps: list[tuple[Path, str]] = [(repo_root / "worker_wrapper.py", "worker_wrapper.py")]
     if backend == "kaggle_t4":
-        deps.append((Path("engines/train_unsloth.py"), "engines/train_unsloth.py"))
+        deps.append((repo_root / "engines/train_unsloth.py", "engines/train_unsloth.py"))
     code_file = _build_kaggle_bundle(kdir, kdir / "run.py", deps)
     meta = {
         "id": prof["id"],
@@ -162,7 +168,7 @@ def trigger_kaggle(backend: str) -> bool:
     }
     (kdir / "kernel-metadata.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
     print(f"[DISPATCH] Pushing {prof['id']} ({prof['machine_shape']})...")
-    subprocess.run(["kaggle", "kernels", "push", "-p", str(kdir)], env=clean_subprocess_env(), check=True)
+    subprocess.run(["kaggle", "kernels", "push", "-p", str(kdir)], env=clean_subprocess_env(), check=True, timeout=120)
     _LAST_KAGGLE_PUSH[backend] = time.monotonic()
     return True
 
@@ -174,7 +180,7 @@ def trigger_modal(backend: str) -> bool:
         return False
     fn = "run_a100" if backend == "modal_a100" else "run_l4"
     print(f"[DISPATCH] Launching Modal detached worker modal_worker.py::{fn}...")
-    subprocess.run(["modal", "run", "--detach", f"modal_worker.py::{fn}"], env=clean_subprocess_env(), check=True)
+    subprocess.run(["modal", "run", "--detach", f"modal_worker.py::{fn}"], env=clean_subprocess_env(), check=True, timeout=120)
     _LAST_TRIGGER_TS[backend] = time.monotonic()
     return True
 
@@ -298,13 +304,13 @@ def dispatch_once(hub_url: str, admin_token: str, cloud_only: bool = False, min_
         if q.get("active_sessions", 0) >= q.get("max_concurrent", 1):
             print(f"[DISPATCH] Skip {job['job_id']}: {backend} at concurrency cap.")
             continue
-        if q.get("weekly_limit_sec") and q.get("used_sec", 0) >= q["weekly_limit_sec"] - 600:
+        if q.get("weekly_limit_sec") is not None and q.get("used_sec", 0) >= q["weekly_limit_sec"] - 600:
             print(f"[DISPATCH] Skip {job['job_id']}: {backend} hit weekly time cap.")
             continue
-        if q.get("monthly_limit_sec") and q.get("used_sec", 0) >= q["monthly_limit_sec"] - 300:
+        if q.get("monthly_limit_sec") is not None and q.get("used_sec", 0) >= q["monthly_limit_sec"] - 300:
             print(f"[DISPATCH] Skip {job['job_id']}: {backend} hit monthly time cap.")
             continue
-        if q.get("monthly_limit_cents"):
+        if q.get("monthly_limit_cents") is not None:
             pool = q.get("budget_pool")
             pool_cents = sum(v.get("used_cents", 0) for v in quotas.values() if v.get("budget_pool") == pool) if pool else q.get("used_cents", 0)
             if pool_cents >= q["monthly_limit_cents"]:
@@ -327,6 +333,8 @@ def dispatch_once(hub_url: str, admin_token: str, cloud_only: bool = False, min_
                     print(f"[DISPATCH] Skip {job['job_id']}: local_4060 skipped in --cloud-only mode.")
                     continue
                 dispatched = trigger_local_4060()
+            else:
+                print(f"[DISPATCH] Skip {job['job_id']}: unsupported backend {backend}.")
         except Exception as exc:
             print(f"[DISPATCH] Failed {job['job_id']} on {backend}: {exc}")
             continue

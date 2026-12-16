@@ -13,7 +13,7 @@ from engines.train_unsloth import run_qlora_worker
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--max-wall-seconds", type=int, default=int(os.environ.get("MAX_WALL_SECONDS", "34200")))
+    parser.add_argument("--max-wall-seconds", type=int, default=int(os.environ.get("MAX_WALL_SECONDS") or "34200"))
     parser.add_argument("--job-id", type=str, default=None)
     args = parser.parse_args()
     try:

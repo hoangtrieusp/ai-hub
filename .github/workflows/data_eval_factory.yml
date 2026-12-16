@@ -80,7 +80,7 @@ jobs:
           fi
           export OUT_FILE="curated_${JOB_ID}.jsonl"
           if [[ "$RESOLVED_INPUT" == hf://* ]]; then
-            RESOLVED_INPUT=$(RESOLVED_URI="$RESOLVED_INPUT" python -c "import os; from huggingface_hub import hf_hub_download; u=os.environ['RESOLVED_URI'][5:].lstrip('/'); rtype='model'; (rtype:='dataset', u:=u[9:]) if u.startswith('datasets/') else ((rtype:='space', u:=u[7:]) if u.startswith('spaces/') else None); parts=u.split('/', 2); print(hf_hub_download(repo_id=parts[0]+'/'+parts[1], filename=parts[2], repo_type=rtype, token=os.environ.get('HF_TOKEN') or None))")
+            RESOLVED_INPUT=$(RESOLVED_URI="$RESOLVED_INPUT" python -c "import os; from huggingface_hub import HfFileSystem, hf_hub_download; tok=os.environ.get('HF_TOKEN') or None; r=HfFileSystem(token=tok).resolve_path(os.environ['RESOLVED_URI']); print(hf_hub_download(repo_id=r.repo_id, filename=r.path_in_repo, repo_type=r.repo_type, revision=r.revision, token=tok))")
           fi
           if [ -z "$RESOLVED_INPUT" ] || [ ! -f "$RESOLVED_INPUT" ]; then
             echo "Missing or invalid input_jsonl: $RESOLVED_INPUT" >&2
@@ -110,5 +110,6 @@ jobs:
             NOW_TS=$(date +%s)
             ELAPSED=$(( NOW_TS - ${START_TS:-$NOW_TS} ))
             if [ "$ELAPSED" -lt 1 ]; then ELAPSED=1; fi
-            ELAPSED_SEC="$ELAPSED" python -c "import json, os, urllib.request; out='completed' if os.environ['JOB_STATUS']=='success' else 'failed'; p={'job_id':os.environ['JOB_ID'],'backend':'gh_actions','worker_instance_id':'gh-actions-'+os.environ['GITHUB_RUN_ID'],'outcome':out,'elapsed_sec':int(os.environ['ELAPSED_SEC']),'cost_cents':0}; ev=os.environ.get('EVAL_SCORE',''); (p.update({'eval_score':float(ev)}) if ev else None); req=urllib.request.Request(os.environ['AI_HUB_URL'].rstrip('/')+'/jobs/finish', data=json.dumps(p).encode(), headers={'Authorization':'Bearer '+os.environ['AI_HUB_WORKER_TOKEN'],'Content-Type':'application/json','User-Agent':'AI-Hub-GHA/2.0'}, method='POST'); urllib.request.urlopen(req, timeout=20)" || true
+            ELAPSED_REM=$(( ELAPSED % 60 ))
+            ELAPSED_SEC="$ELAPSED_REM" python -c "import json, os, urllib.request; st=os.environ['JOB_STATUS']; out='completed' if st=='success' else ('cancelled' if st=='cancelled' else 'failed'); p={'job_id':os.environ['JOB_ID'],'backend':'gh_actions','worker_instance_id':'gh-actions-'+os.environ['GITHUB_RUN_ID'],'outcome':out,'elapsed_sec':int(os.environ['ELAPSED_SEC']),'cost_cents':0}; ev=os.environ.get('EVAL_SCORE',''); (p.update({'eval_score':float(ev)}) if ev else None); req=urllib.request.Request(os.environ['AI_HUB_URL'].rstrip('/')+'/jobs/finish', data=json.dumps(p).encode(), headers={'Authorization':'Bearer '+os.environ['AI_HUB_WORKER_TOKEN'],'Content-Type':'application/json','User-Agent':'AI-Hub-GHA/2.0'}, method='POST'); urllib.request.urlopen(req, timeout=20)" || true
           fi

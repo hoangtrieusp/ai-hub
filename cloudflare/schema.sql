@@ -113,6 +113,7 @@ CREATE TABLE IF NOT EXISTS telemetry (
     ts INTEGER NOT NULL DEFAULT (unixepoch())
 );
 CREATE INDEX IF NOT EXISTS idx_telemetry_job_ts ON telemetry(job_id, ts DESC);
+CREATE INDEX IF NOT EXISTS idx_telemetry_ts ON telemetry(ts);
 
 CREATE TABLE IF NOT EXISTS ace_memory (
     lesson_id TEXT PRIMARY KEY,

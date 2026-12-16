@@ -95,7 +95,9 @@ def _openai_chat(base_url: str, api_key: str, model: str, prompt: str, max_token
                 choices = data.get("choices")
                 if not isinstance(choices, list) or not choices:
                     raise ValueError("Empty choices in chat completion response")
-                content = choices[0].get("message", {}).get("content")
+                if not isinstance(choices[0], dict) or not isinstance(choices[0].get("message"), dict):
+                    raise ValueError("Invalid message object in chat completion response")
+                content = choices[0]["message"].get("content")
                 if not isinstance(content, str):
                     raise ValueError("Missing string content in chat completion response")
                 return content
@@ -170,12 +172,19 @@ def verify_math(prediction: str, gold: str) -> bool:
     try:
         from math_verify import parse, verify
         return bool(verify(parse(gold_clean), parse(pred_ans)))
-    except ImportError:
+    except Exception:
         return pred_ans.replace(" ", "").lower() == gold_clean.replace(" ", "").lower()
 
 
+def _extract_code_block(text: str) -> str:
+    m = re.search(r"```(?:python)?\s*\n(.*?)```", text, flags=re.DOTALL | re.IGNORECASE)
+    return m.group(1).strip() if m else text.strip()
+
+
 def verify_code(solution_code: str, test_code: str, timeout_s: int = 5) -> bool:
-    if not solution_code.strip() or not test_code.strip():
+    solution_code = _extract_code_block(solution_code)
+    test_code = _extract_code_block(test_code)
+    if not solution_code or not test_code:
         return False
     if not _is_safe_python_source(solution_code) or not _is_safe_python_source(test_code):
         return False
@@ -196,7 +205,7 @@ def verify_code(solution_code: str, test_code: str, timeout_s: int = 5) -> bool:
                 safe_env[os_key] = os.environ[os_key]
         try:
             res = subprocess.run(
-                [sys.executable, "-I", "-m", "pytest", "-q", "--noconftest", "--rootdir", tmp, str(p / "test_solution.py")],
+                [sys.executable, "-s", "-m", "pytest", "-q", "--noconftest", "--rootdir", tmp, str(p / "test_solution.py")],
                 cwd=tmp,
                 env=safe_env,
                 capture_output=True,
@@ -257,7 +266,7 @@ def _curate_one(item: dict[str, Any], rollouts_per_item: int) -> dict[str, Any] 
         best_trace = max(passed_traces, key=len)
         return {
             "prompt": item["prompt"],
-            "gold": item["gold"],
+            "gold": item.get("gold", ""),
             "pass_rate": round(pass_rate, 3),
             "text": f"User: {item['prompt']}\nAssistant: {best_trace}",
         }
@@ -277,7 +286,10 @@ def curate_s1k_batch(
     with output_jsonl.open("w", encoding="utf-8") as out_f:
         if max_workers <= 1 or len(unique_items) <= 1:
             for item in unique_items:
-                res = _curate_one(item, rollouts_per_item)
+                try:
+                    res = _curate_one(item, rollouts_per_item)
+                except Exception:
+                    continue
                 if res is not None:
                     out_f.write(json.dumps(res, ensure_ascii=False) + "\n")
                     out_f.flush()

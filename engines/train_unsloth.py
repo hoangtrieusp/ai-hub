@@ -18,7 +18,7 @@ try:
 except ImportError:
     pass
 
-from huggingface_hub import HfApi, hf_hub_download
+from huggingface_hub import CommitOperationAdd, HfApi, hf_hub_download
 from worker_wrapper import ZClipGuard, run_resilient_job, sha256_file
 
 
@@ -224,58 +224,58 @@ class UnslothQLoRATrainer:
         micro_bs = max(1, int(config.get("micro_batch_size", 1)))
         total_items = max(1, len(batch_indices))
 
-        self.optimizer.zero_grad(set_to_none=True)
-        total_loss = 0.0
+        for _ov_attempt in range(5):
+            self.optimizer.zero_grad(set_to_none=True)
+            total_loss = 0.0
 
-        for start in range(0, len(batch_indices), micro_bs):
-            chunk_idx = batch_indices[start : start + micro_bs]
-            weight = len(chunk_idx) / total_items
-            texts = [self.dataset[i % len(self.dataset)]["text"] for i in chunk_idx]
-            enc = self.tokenizer(
-                texts,
-                return_tensors="pt",
-                padding=True,
-                truncation=True,
-                max_length=max_seq_len,
-            ).to(self.device)
-            labels = enc["input_ids"].clone()
-            if "attention_mask" in enc:
-                labels[enc["attention_mask"] == 0] = -100
-            enc["labels"] = labels
-            if self.using_peft_fallback and self.device == "cuda":
-                amp_dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
-                with torch.amp.autocast("cuda", dtype=amp_dtype):
+            for start in range(0, len(batch_indices), micro_bs):
+                chunk_idx = batch_indices[start : start + micro_bs]
+                weight = len(chunk_idx) / total_items
+                texts = [self.dataset[i % len(self.dataset)]["text"] for i in chunk_idx]
+                enc = self.tokenizer(
+                    texts,
+                    return_tensors="pt",
+                    padding=True,
+                    truncation=True,
+                    max_length=max_seq_len,
+                ).to(self.device)
+                labels = enc["input_ids"].clone()
+                if "attention_mask" in enc:
+                    labels[enc["attention_mask"] == 0] = -100
+                enc["labels"] = labels
+                if self.using_peft_fallback and self.device == "cuda":
+                    amp_dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+                    with torch.amp.autocast("cuda", dtype=amp_dtype):
+                        out = self.model(**enc)
+                        loss = out.loss * weight
+                    if self.scaler is not None and self.scaler.is_enabled():
+                        self.scaler.scale(loss).backward()
+                    else:
+                        loss.backward()
+                else:
                     out = self.model(**enc)
                     loss = out.loss * weight
-                if self.scaler is not None and self.scaler.is_enabled():
-                    self.scaler.scale(loss).backward()
-                else:
-                    loss.backward()
-            else:
-                out = self.model(**enc)
-                loss = out.loss * weight
-                if self.scaler is not None and self.scaler.is_enabled():
-                    self.scaler.scale(loss).backward()
-                else:
-                    loss.backward()
-            total_loss += float(loss.detach().cpu())
+                    if self.scaler is not None and self.scaler.is_enabled():
+                        self.scaler.scale(loss).backward()
+                    else:
+                        loss.backward()
+                total_loss += float(loss.detach().cpu())
 
-        scaler_active = bool(self.scaler is not None and self.scaler.is_enabled())
-        if scaler_active:
-            self.scaler.unscale_(self.optimizer)
+            scaler_active = bool(self.scaler is not None and self.scaler.is_enabled())
+            if scaler_active:
+                self.scaler.unscale_(self.optimizer)
 
-        gnorm = float(torch.nn.utils.clip_grad_norm_(self.model.parameters(), 1.0))
-        if scaler_active and (not math.isfinite(total_loss) or not math.isfinite(gnorm)):
-            self._scaler_overflows += 1
-            if self._scaler_overflows > 20:
+            gnorm = float(torch.nn.utils.clip_grad_norm_(self.model.parameters(), 1.0))
+            if scaler_active and (not math.isfinite(total_loss) or not math.isfinite(gnorm)):
+                self._scaler_overflows += 1
                 self.optimizer.zero_grad(set_to_none=True)
                 self.scaler.update()
+                if self._scaler_overflows <= 20 and _ov_attempt < 4:
+                    continue
                 raise RuntimeError(f"Repeated FP16 GradScaler overflow at step {step}: loss={total_loss}")
-            self.scaler.step(self.optimizer)
-            self.scaler.update()
-            return (total_loss if math.isfinite(total_loss) else 0.0), 0.0
 
-        self._scaler_overflows = 0
+            self._scaler_overflows = 0
+            break
         if not math.isfinite(total_loss) or not math.isfinite(gnorm):
             self.optimizer.zero_grad(set_to_none=True)
             raise RuntimeError(f"Non-finite step {step}: loss={total_loss}, gnorm={gnorm}")
@@ -325,18 +325,20 @@ class UnslothQLoRATrainer:
         from safetensors.torch import load_file
 
         repo_id = os.environ["HF_CKPT_REPO"]
-        rel = uri.split(f"hf://{repo_id}/", 1)[1]
+        prefix = f"hf://{repo_id}/"
+        if not uri.startswith(prefix):
+            raise RuntimeError(f"Unsupported checkpoint URI for {repo_id}: {uri}")
+        rel = uri[len(prefix):]
         downloaded = Path(hf_hub_download(repo_id=repo_id, filename=rel, repo_type="model", token=os.environ["HF_TOKEN"]))
         if sha256_file(downloaded) != expected_sha:
             raise RuntimeError(f"SHA-256 mismatch on {uri}")
 
-        expected_opt_sha = ""
         try:
             with safe_open(str(downloaded), framework="pt", device="cpu") as sf:
                 meta = sf.metadata() or {}
                 expected_opt_sha = meta.get("opt_sha256", "")
-        except Exception:
-            expected_opt_sha = ""
+        except Exception as meta_exc:
+            raise RuntimeError(f"Failed to read safetensors metadata for {uri}: {meta_exc}") from meta_exc
 
         opt_downloaded: Path | None = None
         try:
@@ -379,6 +381,7 @@ class UnslothQLoRATrainer:
         self.model.eval()
         losses: list[float] = []
         try:
+            amp_dtype = torch.bfloat16 if (self.device == "cuda" and torch.cuda.is_bf16_supported()) else torch.float16
             with torch.inference_mode():
                 for r in rows[:64]:
                     enc = self.tokenizer(
@@ -392,7 +395,11 @@ class UnslothQLoRATrainer:
                     if "attention_mask" in enc:
                         labels[enc["attention_mask"] == 0] = -100
                     enc["labels"] = labels
-                    out = self.model(**enc)
+                    if self.using_peft_fallback and self.device == "cuda":
+                        with torch.amp.autocast("cuda", dtype=amp_dtype):
+                            out = self.model(**enc)
+                    else:
+                        out = self.model(**enc)
                     v = float(out.loss.detach().cpu())
                     if math.isfinite(v):
                         losses.append(v)
@@ -412,10 +419,19 @@ def run_qlora_worker(backend: str = "local_4060", max_wall_seconds: int = 34200,
     repo_id = os.environ["HF_CKPT_REPO"]
 
     def upload_ckpt(local_path: Path, remote_key: str) -> str:
-        api.upload_file(path_or_fileobj=str(local_path), path_in_repo=f"ckpts/{remote_key}", repo_id=repo_id, repo_type="model")
         opt_path = Path(f"{local_path}.opt.pt")
         if opt_path.exists():
-            api.upload_file(path_or_fileobj=str(opt_path), path_in_repo=f"ckpts/{remote_key}.opt.pt", repo_id=repo_id, repo_type="model")
+            api.create_commit(
+                repo_id=repo_id,
+                repo_type="model",
+                commit_message=f"ckpt {remote_key}",
+                operations=[
+                    CommitOperationAdd(path_in_repo=f"ckpts/{remote_key}", path_or_fileobj=str(local_path)),
+                    CommitOperationAdd(path_in_repo=f"ckpts/{remote_key}.opt.pt", path_or_fileobj=str(opt_path)),
+                ],
+            )
+        else:
+            api.upload_file(path_or_fileobj=str(local_path), path_in_repo=f"ckpts/{remote_key}", repo_id=repo_id, repo_type="model")
         return f"hf://{repo_id}/ckpts/{remote_key}"
 
     run_resilient_job(

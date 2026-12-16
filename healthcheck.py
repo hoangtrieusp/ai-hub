@@ -60,7 +60,11 @@ def main() -> None:
         print("  AUTH_GUARD: FAIL (accepted wrong token!)")
         failures.append("AUTH_GUARD accepted wrong token")
     except urllib.error.HTTPError as e:
-        print(f"  AUTH_GUARD: OK (rejected wrong token with HTTP {e.code})")
+        if e.code != 401:
+            print(f"  AUTH_GUARD: FAIL (expected 401, got HTTP {e.code})")
+            failures.append(f"AUTH_GUARD expected 401, got {e.code}")
+        else:
+            print(f"  AUTH_GUARD: OK (rejected wrong token with HTTP {e.code})")
 
     st = json.loads(
         urllib.request.urlopen(urllib.request.Request(f"{url}/status", headers=admin_hdr), timeout=15)
@@ -70,7 +74,7 @@ def main() -> None:
     print(f"  D1_QUOTAS: {len(st.get('quotas', []))} backends online")
 
     print("\n=== 4. END-TO-END SMOKE TEST (D1 -> local_4060 -> HF Xet -> Gmail) ===")
-    job_id = f"smoke-{int(time.time())}"
+    job_id = f"smoke-{int(time.time())}-{os.getpid()}"
     payload = json.dumps(
         {
             "job_id": job_id,
@@ -91,21 +95,43 @@ def main() -> None:
     )
     print("  ENQUEUE:", enq.get("status"), job_id)
 
-    res = subprocess.run([sys.executable, "train_local.py", "--job-id", job_id], capture_output=True, text=True)
-    print("  TRAIN_LOCAL_EXIT:", res.returncode)
-    if res.returncode != 0:
-        print("  STDERR:", res.stderr[-500:])
-        failures.append(f"train_local.py exited with {res.returncode}")
+    try:
+        res = subprocess.run(
+            [sys.executable, str(Path(__file__).resolve().parent / "train_local.py"), "--job-id", job_id],
+            capture_output=True,
+            text=True,
+            timeout=180,
+        )
+        print("  TRAIN_LOCAL_EXIT:", res.returncode)
+        if res.returncode != 0:
+            print("  STDERR:", res.stderr[-500:])
+            failures.append(f"train_local.py exited with {res.returncode}")
+    finally:
+        try:
+            job_res = json.loads(
+                urllib.request.urlopen(urllib.request.Request(f"{url}/jobs/{job_id}", headers=admin_hdr), timeout=15)
+                .read()
+                .decode()
+            ).get("job")
+        except Exception:
+            job_res = None
+        if job_res and job_res.get("status") in ("queued", "running", "preempted"):
+            try:
+                urllib.request.urlopen(
+                    urllib.request.Request(
+                        f"{url}/command",
+                        data=json.dumps({"action": "cancel", "job_id": job_id}).encode(),
+                        headers=admin_hdr,
+                        method="POST",
+                    ),
+                    timeout=10,
+                )
+            except Exception:
+                pass
 
-    st2 = json.loads(
-        urllib.request.urlopen(urllib.request.Request(f"{url}/status", headers=admin_hdr), timeout=15)
-        .read()
-        .decode()
-    )
-    match = [j for j in st2.get("recent_jobs", []) if j["job_id"] == job_id]
-    print("  FINAL_JOB_STATE:", match[0] if match else "NOT_FOUND")
-    if not match or match[0].get("status") != "completed":
-        failures.append(f"smoke job status={match[0].get('status') if match else 'NOT_FOUND'}")
+    print("  FINAL_JOB_STATE:", job_res if job_res else "NOT_FOUND")
+    if not job_res or job_res.get("status") != "completed" or int(job_res.get("current_step", -1)) != 2:
+        failures.append(f"smoke job status={job_res.get('status') if job_res else 'NOT_FOUND'}")
 
     exp = json.loads(
         urllib.request.urlopen(urllib.request.Request(f"{url}/export?project=healthcheck&format=json", headers=admin_hdr), timeout=15)
@@ -122,11 +148,14 @@ def main() -> None:
     repo_id = os.environ["HF_CKPT_REPO"]
     files = [f for f in api.list_repo_files(repo_id, repo_type="model") if job_id in f]
     print("  HF_UPLOADED_CKPTS:", files)
+    if not files:
+        failures.append("no HF checkpoint uploaded for smoke job")
     for f in files:
         try:
             api.delete_file(path_in_repo=f, repo_id=repo_id, repo_type="model")
         except Exception as exc:
-            print(f"  HF_CLEANUP_WARN ({f}): {exc}")
+            print("  HF_CLEANUP_WARN:", exc)
+            failures.append(f"HF cleanup failed for {f}: {exc}")
 
     if failures:
         print("\nHEALTHCHECK FAILED:", "; ".join(failures))
