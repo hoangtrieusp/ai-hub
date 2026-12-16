@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import concurrent.futures
 import hashlib
 import json
 import os
@@ -135,27 +136,52 @@ def deduplicate_prompts(items: list[dict[str, Any]], jaccard_thresh: float = 0.8
     return kept
 
 
-def curate_s1k_batch(raw_items: list[dict[str, Any]], rollouts_per_item: int = 3, output_jsonl: Path = Path("curated_s1k.jsonl")) -> dict[str, Any]:
+def _curate_one(item: dict[str, Any], rollouts_per_item: int) -> dict[str, Any] | None:
+    passed_traces: list[str] = []
+    for _ in range(rollouts_per_item):
+        trace, _provider = generate_with_free_cascade(item["prompt"])
+        ok = verify_math(trace, item["gold"]) if item.get("task", "math") == "math" else verify_code(trace, item.get("test_code", ""))
+        if ok:
+            passed_traces.append(trace)
+    pass_rate = len(passed_traces) / max(1, rollouts_per_item)
+    if 0.0 < pass_rate < 1.0:
+        best_trace = max(passed_traces, key=len)
+        return {
+            "prompt": item["prompt"],
+            "gold": item["gold"],
+            "pass_rate": round(pass_rate, 3),
+            "text": f"User: {item['prompt']}\nAssistant: {best_trace}",
+        }
+    return None
+
+
+def curate_s1k_batch(
+    raw_items: list[dict[str, Any]],
+    rollouts_per_item: int = 3,
+    output_jsonl: Path = Path("curated_s1k.jsonl"),
+    max_workers: int = 4,
+) -> dict[str, Any]:
     unique_items = deduplicate_prompts(raw_items)
     curated: list[dict[str, Any]] = []
 
-    for item in unique_items:
-        passed_traces: list[str] = []
-        for _ in range(rollouts_per_item):
-            trace, provider = generate_with_free_cascade(item["prompt"])
-            ok = verify_math(trace, item["gold"]) if item.get("task", "math") == "math" else verify_code(trace, item.get("test_code", ""))
-            if ok:
-                passed_traces.append(trace)
-        pass_rate = len(passed_traces) / rollouts_per_item
-        if 0.0 < pass_rate < 1.0:
-
-            best_trace = max(passed_traces, key=len)
-            curated.append({
-                "prompt": item["prompt"],
-                "gold": item["gold"],
-                "pass_rate": round(pass_rate, 3),
-                "text": f"User: {item['prompt']}\nAssistant: {best_trace}",
-            })
+    if max_workers <= 1 or len(unique_items) <= 1:
+        for item in unique_items:
+            res = _curate_one(item, rollouts_per_item)
+            if res is not None:
+                curated.append(res)
+    else:
+        pool = concurrent.futures.ThreadPoolExecutor(max_workers=min(max_workers, len(unique_items)))
+        try:
+            futs = [pool.submit(_curate_one, item, rollouts_per_item) for item in unique_items]
+            for fut in futs:
+                try:
+                    res = fut.result()
+                    if res is not None:
+                        curated.append(res)
+                except Exception:
+                    continue
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
 
     output_jsonl.write_text("\n".join(json.dumps(x, ensure_ascii=False) for x in curated), encoding="utf-8")
     return {"input": len(raw_items), "deduped": len(unique_items), "curated": len(curated), "path": str(output_jsonl)}
@@ -167,6 +193,7 @@ if __name__ == "__main__":
     parser.add_argument("--input-jsonl", type=Path, required=True)
     parser.add_argument("--output-jsonl", type=Path, default=Path("curated_s1k.jsonl"))
     parser.add_argument("--rollouts", type=int, default=3)
+    parser.add_argument("--workers", type=int, default=4)
     args = parser.parse_args()
     items = [json.loads(ln) for ln in args.input_jsonl.read_text(encoding="utf-8").splitlines() if ln.strip()]
-    print(json.dumps(curate_s1k_batch(items, rollouts_per_item=args.rollouts, output_jsonl=args.output_jsonl), ensure_ascii=False))
+    print(json.dumps(curate_s1k_batch(items, rollouts_per_item=args.rollouts, output_jsonl=args.output_jsonl, max_workers=args.workers), ensure_ascii=False))

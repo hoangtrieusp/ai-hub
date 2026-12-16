@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import argparse
 import json
 import math
 import os
@@ -25,6 +26,43 @@ def _hub_req(path: str, method: str = "GET", payload: dict[str, Any] | None = No
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
     with urllib.request.urlopen(req, timeout=20) as resp:
         return json.loads(resp.read().decode("utf-8"))
+
+
+def choose_optimal_backend(stage: str, model_id: str, quotas: list[dict[str, Any]], cloud_only: bool = False) -> str:
+    qmap = {q["backend"]: q for q in quotas}
+
+    def _avail(be: str) -> bool:
+        q = qmap.get(be)
+        if not q:
+            return False
+        if q.get("active_sessions", 0) >= q.get("max_concurrent", 1):
+            return False
+        if q.get("monthly_limit_cents") and q.get("used_cents", 0) >= q["monthly_limit_cents"]:
+            return False
+        if q.get("weekly_limit_sec") and q.get("used_sec", 0) >= q["weekly_limit_sec"] - 600:
+            return False
+        return True
+
+    if stage in ("data_prep", "eval"):
+        return "gh_actions" if _avail("gh_actions") else ("kaggle_t4" if cloud_only else "local_4060")
+
+    low = model_id.lower()
+    is_large = any(tag in low for tag in ("14b", "27b", "32b", "70b", "72b"))
+    if is_large:
+        for be in ("modal_a100", "modal_l4", "kaggle_tpu"):
+            if _avail(be):
+                return be
+        return "modal_l4"
+
+    if stage == "proxy_search":
+        candidates = ["kaggle_t4", "kaggle_tpu", "modal_l4"] if cloud_only else ["local_4060", "kaggle_t4", "kaggle_tpu"]
+    else:
+        candidates = ["kaggle_tpu", "kaggle_t4", "modal_l4"] if cloud_only else ["kaggle_t4", "local_4060", "kaggle_tpu", "modal_l4"]
+
+    for be in candidates:
+        if _avail(be):
+            return be
+    return candidates[0]
 
 
 def mup_transfer_config(proxy_config: dict[str, Any], base_width: int, target_width: int, target_model_id: str) -> dict[str, Any]:
@@ -59,16 +97,21 @@ def spawn_proxy_sweep(
     project: str,
     study_id: str,
     base_config: dict[str, Any],
-    num_trials: int = 4,
+    num_trials: int = 3,
     proxy_steps: int = 200,
-) -> list[str]:
+    backends: list[str] | None = None,
+    fallback_backend: str = "kaggle_t4",
+) -> list[dict[str, str]]:
     status = _hub_req("/status")
     ace = status.get("ace_memory", [])
-    created_ids: list[str] = []
+    pool_backends = backends or ["local_4060", "kaggle_t4", "kaggle_tpu"]
+    created: list[dict[str, str]] = []
 
     for i in range(num_trials):
         cfg = mutate_hyperparams(base_config, ace, seed=100 + i)
         jid = f"{study_id}-t{i + 1}"
+        target_be = pool_backends[i % len(pool_backends)]
+        fb_be = "modal_l4" if target_be == fallback_backend else fallback_backend
         _hub_req(
             "/jobs",
             method="POST",
@@ -78,14 +121,14 @@ def spawn_proxy_sweep(
                 "project": project,
                 "stage": "proxy_search",
                 "priority": 60 - i,
-                "target_backend": "local_4060",
-                "fallback_backend": "kaggle_t4",
+                "target_backend": target_be,
+                "fallback_backend": fb_be,
                 "config": cfg,
                 "max_steps": proxy_steps,
             },
         )
-        created_ids.append(jid)
-    return created_ids
+        created.append({"job_id": jid, "target_backend": target_be, "fallback_backend": fb_be})
+    return created
 
 
 def promote_best_trial_to_cloud(
@@ -116,3 +159,85 @@ def promote_best_trial_to_cloud(
             "max_steps": max_steps,
         },
     )
+
+
+def auto_promote_from_status(
+    project: str,
+    study_id: str,
+    base_width: int,
+    target_width: int,
+    target_model_id: str,
+    base_lr: float = 2e-4,
+    target_backend: str = "kaggle_tpu",
+    fallback_backend: str = "modal_l4",
+    max_steps: int = 2000,
+) -> dict[str, Any]:
+    status = _hub_req("/status")
+    completed = [
+        j for j in status.get("recent_jobs", [])
+        if j.get("job_id", "").startswith(f"{study_id}-t") and j.get("status") == "completed" and j.get("best_val_loss") is not None
+    ]
+    if not completed:
+        raise RuntimeError(f"No completed proxy trials found for {study_id}")
+    best = min(completed, key=lambda j: float(j["best_val_loss"]))
+    return promote_best_trial_to_cloud(
+        project=project,
+        study_id=study_id,
+        best_proxy_config={"lr": base_lr, "winner_job_id": best["job_id"], "winner_loss": best["best_val_loss"]},
+        base_width=base_width,
+        target_width=target_width,
+        target_model_id=target_model_id,
+        target_backend=target_backend,
+        fallback_backend=fallback_backend,
+        max_steps=max_steps,
+    )
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="AI-Hub Multi-Backend Auto-Research CLI")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_sweep = sub.add_parser("sweep", help="Spawn parallel proxy trials across multiple backends")
+    p_sweep.add_argument("--project", required=True)
+    p_sweep.add_argument("--study", required=True)
+    p_sweep.add_argument("--model", default="unsloth/Qwen2.5-1.5B-Instruct-bnb-4bit")
+    p_sweep.add_argument("--dataset", default="")
+    p_sweep.add_argument("--trials", type=int, default=3)
+    p_sweep.add_argument("--steps", type=int, default=200)
+    p_sweep.add_argument("--lr", type=float, default=2e-4)
+    p_sweep.add_argument("--backends", default="local_4060,kaggle_t4,kaggle_tpu")
+
+    p_prom = sub.add_parser("promote", help="Auto-pick lowest-loss trial and promote with muP scaling")
+    p_prom.add_argument("--project", required=True)
+    p_prom.add_argument("--study", required=True)
+    p_prom.add_argument("--target-model", required=True)
+    p_prom.add_argument("--base-width", type=int, default=1536)
+    p_prom.add_argument("--target-width", type=int, default=3584)
+    p_prom.add_argument("--target-backend", default="kaggle_tpu")
+    p_prom.add_argument("--fallback-backend", default="modal_l4")
+    p_prom.add_argument("--steps", type=int, default=2000)
+
+    args = parser.parse_args()
+    if args.cmd == "sweep":
+        cfg: dict[str, Any] = {"model_id": args.model, "lr": args.lr, "seq_len": 1024}
+        if args.dataset:
+            cfg["dataset_path"] = args.dataset
+        be_list = [b.strip() for b in args.backends.split(",") if b.strip()]
+        res = spawn_proxy_sweep(args.project, args.study, cfg, num_trials=args.trials, proxy_steps=args.steps, backends=be_list)
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+    elif args.cmd == "promote":
+        res = auto_promote_from_status(
+            args.project,
+            args.study,
+            args.base_width,
+            args.target_width,
+            args.target_model,
+            target_backend=args.target_backend,
+            fallback_backend=args.fallback_backend,
+            max_steps=args.steps,
+        )
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    main()

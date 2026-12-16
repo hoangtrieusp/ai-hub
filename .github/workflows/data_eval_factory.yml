@@ -9,6 +9,10 @@ on:
       stage:
         description: "data_prep or eval"
         required: true
+      input_jsonl:
+        description: "Optional input JSONL path in repo"
+        required: false
+        default: ""
 
 jobs:
   run-factory:
@@ -20,7 +24,7 @@ jobs:
         with:
           python-version: "3.11"
       - name: Install lightweight verifier & curation deps
-        run: pip install -q huggingface_hub math-verify pytest datasketch pyarrow httpx
+        run: pip install -q huggingface_hub math-verify pytest datasketch pyarrow httpx python-dotenv
       - name: Run factory stage
         env:
           AI_HUB_URL: ${{ secrets.AI_HUB_URL }}
@@ -30,4 +34,9 @@ jobs:
           GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
         run: |
-          echo "Ready to execute stage=${{ inputs.stage }} for job=${{ inputs.job_id }}"
+          if [ -n "${{ inputs.input_jsonl }}" ] && [ -f "${{ inputs.input_jsonl }}" ]; then
+            python engines/data_factory.py --input-jsonl "${{ inputs.input_jsonl }}" --output-jsonl "curated_${{ inputs.job_id }}.jsonl" --workers 4
+          else
+            python -m py_compile engines/data_factory.py
+            echo "Factory ready for stage=${{ inputs.stage }} job=${{ inputs.job_id }}"
+          fi
