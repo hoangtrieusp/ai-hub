@@ -49,7 +49,7 @@ def choose_optimal_backend(stage: str, model_id: str, quotas: list[dict[str, Any
     low = model_id.lower()
     is_large = any(tag in low for tag in ("14b", "27b", "32b", "70b", "72b"))
     if is_large:
-        for be in ("modal_a100", "modal_l4", "kaggle_tpu"):
+        for be in ("modal_a100", "modal_l4"):
             if _avail(be):
                 return be
         return "modal_l4"
@@ -177,9 +177,14 @@ def auto_promote_from_status(
     fallback_backend: str = "modal_l4",
     max_steps: int = 2000,
 ) -> dict[str, Any]:
-    status = _hub_req("/status")
+    exp = _hub_req(f"/export?study_id={study_id}&format=json")
+    rows = exp.get("rows", [])
+    if not rows:
+        status = _hub_req("/status")
+        rows = status.get("recent_jobs", [])
+
     completed = [
-        j for j in status.get("recent_jobs", [])
+        j for j in rows
         if (j.get("study_id") == study_id or j.get("job_id", "").startswith(f"{study_id}-t"))
         and j.get("status") == "completed"
         and (j.get("best_val_loss") is not None or j.get("eval_score") is not None)
@@ -187,12 +192,24 @@ def auto_promote_from_status(
     if not completed:
         raise RuntimeError(f"No completed proxy trials found for {study_id}")
 
-    def _rank_key(j: dict[str, Any]) -> tuple[float, float]:
-        if j.get("eval_score") is not None:
-            return (-float(j["eval_score"]), float(j.get("best_val_loss") or 0.0))
-        return (0.0, float(j["best_val_loss"]))
+    by_trial: dict[str, list[dict[str, Any]]] = {}
+    for j in completed:
+        jid = str(j["job_id"])
+        trial_key = jid.rsplit("-s", 1)[0] if "-s" in jid else jid
+        by_trial.setdefault(trial_key, []).append(j)
 
-    best = min(completed, key=_rank_key)
+    def _trial_score(group: list[dict[str, Any]]) -> tuple[float, float]:
+        evals = [float(x["eval_score"]) for x in group if x.get("eval_score") is not None]
+        losses = [float(x["best_val_loss"]) for x in group if x.get("best_val_loss") is not None]
+        mean_eval = -(sum(evals) / len(evals)) if evals else 0.0
+        mean_loss = (sum(losses) / len(losses)) if losses else 0.0
+        return (mean_eval, mean_loss)
+
+    best_group = min(by_trial.values(), key=_trial_score)
+    best = min(
+        best_group,
+        key=lambda x: (-float(x["eval_score"]) if x.get("eval_score") is not None else 0.0, float(x.get("best_val_loss") or 0.0)),
+    )
     raw_cfg = best.get("config_json")
     if isinstance(raw_cfg, str) and raw_cfg.strip():
         winner_cfg = json.loads(raw_cfg)

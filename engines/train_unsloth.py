@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import socket
 import sys
 from pathlib import Path
@@ -89,9 +90,11 @@ class UnslothQLoRATrainer:
 
             self.using_peft_fallback = True
             self.tokenizer = AutoTokenizer.from_pretrained(model_id)
+            use_bf16 = self.device == "cuda" and torch.cuda.is_bf16_supported()
+            fallback_dtype = (torch.bfloat16 if use_bf16 else torch.float16) if self.device == "cuda" else torch.float32
             base = AutoModelForCausalLM.from_pretrained(
                 model_id,
-                torch_dtype=torch.bfloat16 if self.device == "cuda" else torch.float32,
+                torch_dtype=fallback_dtype,
             )
             base.to(self.device)
             peft_cfg = LoraConfig(r=lora_r, lora_alpha=lora_r * 2, target_modules=["q_proj", "v_proj"])
@@ -168,7 +171,8 @@ class UnslothQLoRATrainer:
                 labels[enc["attention_mask"] == 0] = -100
             enc["labels"] = labels
             if self.using_peft_fallback and self.device == "cuda":
-                with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                amp_dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+                with torch.amp.autocast("cuda", dtype=amp_dtype):
                     out = self.model(**enc)
                     loss = out.loss / grad_accum
             else:
@@ -206,7 +210,7 @@ class UnslothQLoRATrainer:
             self.model.load_state_dict(state, strict=False)
         else:
             resume_copy = dst.with_suffix(".pending.safetensors")
-            resume_copy.write_bytes(downloaded.read_bytes())
+            shutil.copyfile(downloaded, resume_copy)
             self._pending_ckpt = resume_copy
 
 

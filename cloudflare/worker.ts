@@ -161,6 +161,17 @@ export default {
       if (!SAFE_ID_RE.test(jobId) || !SAFE_ID_RE.test(project)) {
         return json({ error: "Invalid job_id or project" }, 400);
       }
+      if (body.study_id != null && (typeof body.study_id !== "string" || !SAFE_ID_RE.test(body.study_id))) {
+        return json({ error: "Invalid study_id" }, 400);
+      }
+      if (body.parent_job_id != null && (typeof body.parent_job_id !== "string" || !SAFE_ID_RE.test(body.parent_job_id))) {
+        return json({ error: "Invalid parent_job_id" }, 400);
+      }
+      if (body.parent_job_ids != null) {
+        if (!Array.isArray(body.parent_job_ids) || body.parent_job_ids.length > 50 || !body.parent_job_ids.every((id: unknown) => typeof id === "string" && SAFE_ID_RE.test(id))) {
+          return json({ error: "Invalid parent_job_ids" }, 400);
+        }
+      }
       if (!VALID_STAGES.has(stage)) {
         return json({ error: "Invalid stage" }, 400);
       }
@@ -182,7 +193,15 @@ export default {
         .bind(modelFamily, targetBackend)
         .all();
 
-      const stmts: D1PreparedStatement[] = [
+      const stmts: D1PreparedStatement[] = [];
+      if (body.study_id) {
+        stmts.push(
+          env.DB.prepare(
+            `INSERT OR IGNORE INTO studies (study_id, project, base_config_json) VALUES (?, ?, '{}')`
+          ).bind(body.study_id, project)
+        );
+      }
+      stmts.push(
         env.DB.prepare(
           `INSERT INTO jobs (job_id, parent_job_id, study_id, project, stage, status, priority, target_backend, fallback_backend, config_json, max_steps)
            VALUES (?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?)`
@@ -197,8 +216,8 @@ export default {
           fallbackBackend,
           JSON.stringify(config),
           Math.max(1, Number(body.max_steps ?? 1))
-        ),
-      ];
+        )
+      );
 
       if (Array.isArray(body.parent_job_ids)) {
         for (const pid of body.parent_job_ids) {
@@ -476,7 +495,7 @@ export default {
              worker_instance_id = NULL,
              last_error = COALESCE(?, last_error),
              updated_at = unixepoch()
-         WHERE job_id = ? AND worker_instance_id = ? AND status IN ('running', 'paused', 'cancelled')`
+         WHERE job_id = ? AND worker_instance_id = ? AND status IN ('running', 'paused')`
       )
         .bind(nextStatus, nextRetry, nextPreempt, evalScore, safeErr, jobId, workerId)
         .run();
@@ -588,7 +607,12 @@ export default {
     }
 
     if (request.method === "GET" && path.startsWith("/jobs/")) {
-      const jobId = decodeURIComponent(path.slice(6));
+      let jobId: string;
+      try {
+        jobId = decodeURIComponent(path.slice(6));
+      } catch {
+        return json({ error: "Invalid job_id encoding" }, 400);
+      }
       if (!SAFE_ID_RE.test(jobId)) {
         return json({ error: "Invalid job_id" }, 400);
       }
@@ -653,10 +677,11 @@ export default {
       }
 
       if (fmt === "md") {
+        const mdCell = (v: unknown) => String(v ?? "").replace(/\r?\n/g, " ").replace(/\|/g, "\\|");
         const cols = ["job_id", "study_id", "stage", "status", "target_backend", "seed", "lr", "best_val_loss", "eval_score", "peak_vram_mb"];
         const header = `| ${cols.join(" | ")} |`;
         const sep = `| ${cols.map(() => "---").join(" | ")} |`;
-        const bodyLines = rows.map((r) => `| ${cols.map((c) => String(r[c] ?? "")).join(" | ")} |`);
+        const bodyLines = rows.map((r) => `| ${cols.map((c) => mdCell(r[c])).join(" | ")} |`);
         return new Response([header, sep, ...bodyLines].join("\n"), {
           status: 200,
           headers: { "Content-Type": "text/markdown; charset=utf-8" },

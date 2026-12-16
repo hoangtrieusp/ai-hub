@@ -190,6 +190,7 @@ def run_resilient_job(
     cursor = FeistelDataCursor(dataset_len=dataset_len, seed=cursor_seed, start_idx=cursor_idx)
     zclip = ZClipGuard()
 
+    state_lock = threading.Lock()
     state: dict[str, Any] = {
         "step": start_step,
         "loss": None,
@@ -207,8 +208,9 @@ def run_resilient_job(
     is_main = threading.current_thread() is threading.main_thread()
 
     def _handle_signal(signum: int, _frame: Any) -> None:
-        state["preempt"] = True
-        state["preempt_reason"] = f"signal_{signum}"
+        with state_lock:
+            state["preempt"] = True
+            state["preempt_reason"] = f"signal_{signum}"
 
     if is_main:
         prev_sigterm = signal.getsignal(signal.SIGTERM)
@@ -221,6 +223,10 @@ def run_resilient_job(
             now = time.time()
             elapsed = int(now - last_hb_ts[0])
             last_hb_ts[0] = now
+            with state_lock:
+                cur_step = state["step"]
+                cur_loss = state["loss"]
+                cur_gnorm = state["gnorm"]
             try:
                 resp = hub.post(
                     "/jobs/heartbeat",
@@ -228,25 +234,27 @@ def run_resilient_job(
                         "job_id": job_id,
                         "backend": backend,
                         "worker_instance_id": worker_instance_id,
-                        "step": state["step"],
+                        "step": cur_step,
                         "elapsed_sec": elapsed,
                         "cost_cents": estimate_cost_cents(backend, elapsed),
-                        "loss": state["loss"],
-                        "grad_norm": state["gnorm"],
+                        "loss": cur_loss,
+                        "grad_norm": cur_gnorm,
                         "lr": config.get("lr"),
                     },
                 )
                 action = resp.get("action", "continue")
                 if action != "continue":
-                    state["remote_action"] = action
-                    state["preempt"] = True
-                    state["preempt_reason"] = f"remote_{action}"
+                    with state_lock:
+                        state["remote_action"] = action
+                        state["preempt"] = True
+                        state["preempt_reason"] = f"remote_{action}"
             except urllib.error.HTTPError as he:
                 if he.code == 409:
-                    state["remote_action"] = "abort"
-                    state["reaped"] = True
-                    state["preempt"] = True
-                    state["preempt_reason"] = "reaped_409"
+                    with state_lock:
+                        state["remote_action"] = "abort"
+                        state["reaped"] = True
+                        state["preempt"] = True
+                        state["preempt_reason"] = "reaped_409"
             except Exception:
                 pass
 

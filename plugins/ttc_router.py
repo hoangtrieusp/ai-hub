@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from engines.data_factory import _openai_chat, generate_with_free_cascade, verify_math
+from engines.data_factory import _openai_chat, generate_with_free_cascade, verify_code, verify_math
 
 
 def s1_budget_forcing(
@@ -49,7 +49,7 @@ def first_finish_search(
                 continue
         return fallback
     except concurrent.futures.TimeoutError:
-        return ""
+        return fallback
     finally:
         pool.shutdown(wait=False, cancel_futures=True)
 
@@ -102,7 +102,11 @@ def eval_benchmark(input_jsonl: Path, mode: str = "moa") -> dict[str, Any]:
                 ans = s1_budget_forcing(row["prompt"], lambda p: generate_with_free_cascade(p)[0])
             else:
                 ans = symbolic_moa_solve(row["prompt"])["answer"]
-            if verify_math(ans, str(row.get("gold", ""))):
+            if row.get("task", "math") == "code":
+                ok = verify_code(ans, str(row.get("test_code", "")))
+            else:
+                ok = verify_math(ans, str(row.get("gold", "")))
+            if ok:
                 passed += 1
         except Exception:
             errors += 1
@@ -120,13 +124,14 @@ def eval_benchmark(input_jsonl: Path, mode: str = "moa") -> dict[str, Any]:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Test-Time Compute & Symbolic MoA CLI")
     parser.add_argument("--mode", choices=["moa", "s1", "eval"], default="moa")
+    parser.add_argument("--eval-mode", choices=["moa", "s1"], default="moa")
     parser.add_argument("--prompt", default="")
     parser.add_argument("--input-jsonl", type=Path, default=None)
     args = parser.parse_args()
     if args.mode == "eval":
         if not args.input_jsonl:
             raise SystemExit("--input-jsonl required for --mode eval")
-        print(json.dumps(eval_benchmark(args.input_jsonl), indent=2, ensure_ascii=False))
+        print(json.dumps(eval_benchmark(args.input_jsonl, mode=args.eval_mode), indent=2, ensure_ascii=False))
     elif args.mode == "s1":
         print(s1_budget_forcing(args.prompt, lambda p: generate_with_free_cascade(p)[0]))
     else:

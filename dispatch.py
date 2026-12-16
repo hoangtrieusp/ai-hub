@@ -200,17 +200,21 @@ def dispatch_once(hub_url: str, admin_token: str, cloud_only: bool = False) -> N
             continue
 
         dispatched = False
-        if backend in ("kaggle_t4", "kaggle_tpu"):
-            dispatched = trigger_kaggle(backend)
-        elif backend in ("modal_l4", "modal_a100"):
-            dispatched = trigger_modal(backend)
-        elif backend == "gh_actions":
-            dispatched = trigger_gh_actions(job["job_id"], job["stage"])
-        elif backend == "local_4060":
-            if cloud_only:
-                print(f"[DISPATCH] Skip {job['job_id']}: local_4060 skipped in --cloud-only mode.")
-                continue
-            dispatched = trigger_local_4060()
+        try:
+            if backend in ("kaggle_t4", "kaggle_tpu"):
+                dispatched = trigger_kaggle(backend)
+            elif backend in ("modal_l4", "modal_a100"):
+                dispatched = trigger_modal(backend)
+            elif backend == "gh_actions":
+                dispatched = trigger_gh_actions(job["job_id"], job["stage"])
+            elif backend == "local_4060":
+                if cloud_only:
+                    print(f"[DISPATCH] Skip {job['job_id']}: local_4060 skipped in --cloud-only mode.")
+                    continue
+                dispatched = trigger_local_4060()
+        except Exception as exc:
+            print(f"[DISPATCH] Failed {job['job_id']} on {backend}: {exc}")
+            continue
 
         if dispatched:
             q["active_sessions"] = q.get("active_sessions", 0) + 1
@@ -221,8 +225,8 @@ def filter_jobs_by_mode(jobs: list[dict[str, Any]], mode: str) -> list[dict[str,
         return jobs
     out = []
     for j in jobs:
-        proj = str(j.get("project", "")).lower()
-        st = str(j.get("stage", "")).lower()
+        proj = str(j.get("project") or "").lower()
+        st = str(j.get("stage") or "").lower()
         if mode == "research":
             if proj.startswith(("nckh", "research")) or st == "proxy_search":
                 out.append(j)

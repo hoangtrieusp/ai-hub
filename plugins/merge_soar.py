@@ -15,6 +15,8 @@ def orthogonal_merge_safetensors(
 
     if not adapter_paths:
         raise ValueError("adapter_paths must not be empty")
+    if not (0.0 <= trim_density <= 1.0):
+        raise ValueError("trim_density must be in [0.0, 1.0]")
     w = weights if weights is not None else [1.0 / len(adapter_paths)] * len(adapter_paths)
     if len(w) != len(adapter_paths):
         raise ValueError(f"weights length ({len(w)}) must match adapter_paths ({len(adapter_paths)})")
@@ -34,7 +36,7 @@ def orthogonal_merge_safetensors(
     merged: dict[str, torch.Tensor] = {}
 
     for k in keys:
-        if not loaded[0][k].is_floating_point():
+        if not loaded[0][k].is_floating_point() or loaded[0][k].numel() == 0:
             merged[k] = loaded[0][k].clone().contiguous()
             continue
 

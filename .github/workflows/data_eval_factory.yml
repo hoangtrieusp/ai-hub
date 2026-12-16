@@ -33,18 +33,21 @@ jobs:
           HF_CKPT_REPO: ${{ secrets.HF_CKPT_REPO }}
           GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          JOB_ID: ${{ inputs.job_id }}
+          STAGE: ${{ inputs.stage }}
+          INPUT_JSONL: ${{ inputs.input_jsonl }}
         run: |
-          OUT_FILE="curated_${{ inputs.job_id }}.jsonl"
-          if [ -n "${{ inputs.input_jsonl }}" ] && [ -f "${{ inputs.input_jsonl }}" ]; then
-            if [ "${{ inputs.stage }}" = "eval" ]; then
-              python plugins/ttc_router.py --mode eval --input-jsonl "${{ inputs.input_jsonl }}"
+          export OUT_FILE="curated_${JOB_ID}.jsonl"
+          if [ -n "$INPUT_JSONL" ] && [ -f "$INPUT_JSONL" ]; then
+            if [ "$STAGE" = "eval" ]; then
+              python plugins/ttc_router.py --mode eval --input-jsonl "$INPUT_JSONL"
             else
-              python engines/data_factory.py --input-jsonl "${{ inputs.input_jsonl }}" --output-jsonl "$OUT_FILE" --workers 4
+              python engines/data_factory.py --input-jsonl "$INPUT_JSONL" --output-jsonl "$OUT_FILE" --workers 4
               if [ -s "$OUT_FILE" ] && [ -n "$HF_TOKEN" ] && [ -n "$HF_CKPT_REPO" ]; then
-                python -c "import os; from huggingface_hub import HfApi; HfApi(token=os.environ['HF_TOKEN']).upload_file(path_or_fileobj='$OUT_FILE', path_in_repo='datasets/$OUT_FILE', repo_id=os.environ['HF_CKPT_REPO'], repo_type='model')"
+                python -c "import os; from huggingface_hub import HfApi; HfApi(token=os.environ['HF_TOKEN']).upload_file(path_or_fileobj=os.environ['OUT_FILE'], path_in_repo='datasets/' + os.environ['OUT_FILE'], repo_id=os.environ['HF_CKPT_REPO'], repo_type='model')"
               fi
             fi
           else
             python -m py_compile engines/data_factory.py plugins/ttc_router.py
-            echo "Factory ready for stage=${{ inputs.stage }} job=${{ inputs.job_id }}"
+            echo "Factory ready for stage=$STAGE job=$JOB_ID"
           fi

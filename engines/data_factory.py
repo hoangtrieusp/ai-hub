@@ -104,14 +104,18 @@ def verify_code(solution_code: str, test_code: str, timeout_s: int = 5) -> bool:
         (p / "test_solution.py").write_text(test_code, encoding="utf-8")
         safe_env = {
             "PATH": os.environ.get("PATH", ""),
+            "PYTHONPATH": tmp,
             "PYTHONDONTWRITEBYTECODE": "1",
             "TMPDIR": tmp,
             "TEMP": tmp,
             "TMP": tmp,
         }
+        for os_key in ("SYSTEMROOT", "WINDIR", "USERPROFILE", "LOCALAPPDATA"):
+            if os_key in os.environ:
+                safe_env[os_key] = os.environ[os_key]
         try:
             res = subprocess.run(
-                [sys.executable, "-m", "pytest", "-q", str(p / "test_solution.py")],
+                [sys.executable, "-m", "pytest", "-q", "--noconftest", "--rootdir", tmp, str(p / "test_solution.py")],
                 cwd=tmp,
                 env=safe_env,
                 capture_output=True,
@@ -188,13 +192,15 @@ def curate_s1k_batch(
         pool = concurrent.futures.ThreadPoolExecutor(max_workers=min(max_workers, len(unique_items)))
         try:
             futs = [pool.submit(_curate_one, item, rollouts_per_item) for item in unique_items]
-            for fut in futs:
+            for fut in concurrent.futures.as_completed(futs, timeout=180 * len(futs)):
                 try:
-                    res = fut.result(timeout=180)
+                    res = fut.result()
                     if res is not None:
                         curated.append(res)
                 except Exception:
                     continue
+        except concurrent.futures.TimeoutError:
+            pass
         finally:
             pool.shutdown(wait=False, cancel_futures=True)
 
