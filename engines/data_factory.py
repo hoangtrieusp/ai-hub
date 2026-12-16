@@ -60,8 +60,30 @@ def generate_with_free_cascade(prompt: str) -> tuple[str, str]:
 
 
 def extract_boxed(text: str) -> str:
-    m = re.findall(r"\\boxed\{([^{}]+)\}", text)
-    return m[-1].strip() if m else text.strip().splitlines()[-1].strip()
+    if not text or not text.strip():
+        return ""
+    marker = r"\boxed{"
+    idx = text.rfind(marker)
+    if idx != -1:
+        i = idx + len(marker)
+        depth = 1
+        out: list[str] = []
+        while i < len(text) and depth > 0:
+            ch = text[i]
+            if ch == "\\" and i + 1 < len(text) and text[i + 1] in "{}":
+                out.append(text[i : i + 2])
+                i += 2
+                continue
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    return "".join(out).strip()
+            out.append(ch)
+            i += 1
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    return lines[-1] if lines else ""
 
 
 def verify_math(prediction: str, gold: str) -> bool:
@@ -81,7 +103,7 @@ def verify_code(solution_code: str, test_code: str, timeout_s: int = 5) -> bool:
         try:
             res = subprocess.run(["pytest", "-q", str(p / "test_solution.py")], cwd=tmp, capture_output=True, timeout=timeout_s)
             return res.returncode == 0
-        except subprocess.TimeoutExpired:
+        except (subprocess.TimeoutExpired, FileNotFoundError):
             return False
 
 
@@ -92,6 +114,8 @@ def deduplicate_prompts(items: list[dict[str, Any]], jaccard_thresh: float = 0.8
 
     for item in items:
         norm = re.sub(r"\s+", " ", item["prompt"].strip().lower())
+        if not norm:
+            continue
         h = hashlib.sha256(norm.encode()).hexdigest()
         if h in seen_sha:
             continue
@@ -135,3 +159,14 @@ def curate_s1k_batch(raw_items: list[dict[str, Any]], rollouts_per_item: int = 3
 
     output_jsonl.write_text("\n".join(json.dumps(x, ensure_ascii=False) for x in curated), encoding="utf-8")
     return {"input": len(raw_items), "deduped": len(unique_items), "curated": len(curated), "path": str(output_jsonl)}
+
+
+if __name__ == "__main__":
+    import argparse
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--input-jsonl", type=Path, required=True)
+    parser.add_argument("--output-jsonl", type=Path, default=Path("curated_s1k.jsonl"))
+    parser.add_argument("--rollouts", type=int, default=3)
+    args = parser.parse_args()
+    items = [json.loads(ln) for ln in args.input_jsonl.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    print(json.dumps(curate_s1k_batch(items, rollouts_per_item=args.rollouts, output_jsonl=args.output_jsonl), ensure_ascii=False))

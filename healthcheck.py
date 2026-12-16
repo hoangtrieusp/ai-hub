@@ -30,7 +30,13 @@ def main() -> None:
         print(f"  {k:22s}: {'OK' if v else 'EMPTY'}")
 
     print("\n=== 2. PY_COMPILE CHECK ===")
-    py_files = [str(p) for p in Path(".").rglob("*.py")]
+    excl = {".venv", "venv", "node_modules", ".git", "__pycache__"}
+    py_files = []
+    for r, dirs, files in os.walk("."):
+        dirs[:] = [d for d in dirs if d not in excl]
+        for f in files:
+            if f.endswith(".py"):
+                py_files.append(str(Path(r) / f))
     subprocess.run([sys.executable, "-m", "py_compile", *py_files], check=True)
     print(f"  Compiled {len(py_files)} Python files OK")
 

@@ -31,7 +31,8 @@ def first_finish_search(
     verifier_fn: Callable[[str], bool] | None = None,
     n_parallel: int = 4,
 ) -> str:
-    with concurrent.futures.ThreadPoolExecutor(max_workers=n_parallel) as pool:
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=n_parallel)
+    try:
         futures = [pool.submit(generate_fn, prompt) for _ in range(n_parallel)]
         fallback = ""
         for fut in concurrent.futures.as_completed(futures):
@@ -39,12 +40,12 @@ def first_finish_search(
                 ans = fut.result()
                 fallback = fallback or ans
                 if verifier_fn is None or verifier_fn(ans):
-                    for f in futures:
-                        f.cancel()
                     return ans
             except Exception:
                 continue
         return fallback
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
 
 
 def symbolic_moa_solve(prompt: str) -> dict[str, str]:

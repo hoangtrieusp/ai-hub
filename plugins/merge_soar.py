@@ -28,7 +28,11 @@ def orthogonal_merge_safetensors(
             t = loaded[idx][k].float()
 
             if 0.0 < trim_density < 1.0:
-                thresh = torch.quantile(t.abs().reshape(-1), 1.0 - trim_density)
+                flat_abs = t.abs().reshape(-1)
+                if flat_abs.numel() > 1_000_000:
+                    step_s = max(1, flat_abs.numel() // 1_000_000)
+                    flat_abs = flat_abs[::step_s]
+                thresh = torch.quantile(flat_abs, 1.0 - trim_density)
                 t = torch.where(t.abs() >= thresh, t, torch.zeros_like(t))
 
             vec = t.reshape(-1).clone()

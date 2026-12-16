@@ -97,6 +97,9 @@ def trigger_kaggle(backend: str) -> None:
         "machine_shape": prof["machine_shape"],
     }
     (kdir / "kernel-metadata.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+    import shutil
+    if Path("worker_wrapper.py").exists():
+        shutil.copy2("worker_wrapper.py", kdir / "worker_wrapper.py")
     print(f"[DISPATCH] Pushing {prof['id']} ({prof['machine_shape']})...")
     subprocess.run(["kaggle", "kernels", "push", "-p", str(kdir)], env=clean_subprocess_env(), check=True)
 
@@ -117,16 +120,35 @@ def trigger_gh_actions(job_id: str, stage: str) -> None:
     )
 
 
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        handle = ctypes.windll.kernel32.OpenProcess(0x1000, False, pid)
+        if not handle:
+            return False
+        code = ctypes.c_ulong()
+        ok = ctypes.windll.kernel32.GetExitCodeProcess(handle, ctypes.byref(code))
+        ctypes.windll.kernel32.CloseHandle(handle)
+        return bool(ok and code.value == 259)
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
 def trigger_local_4060() -> None:
     lock_file = Path(".local_4060.pid")
     if lock_file.exists():
         try:
             pid = int(lock_file.read_text().strip())
-            os.kill(pid, 0)
-            print(f"[DISPATCH] Local RTX 4060 already busy (PID {pid}).")
-            return
+            if _pid_alive(pid):
+                print(f"[DISPATCH] Local RTX 4060 already busy (PID {pid}).")
+                return
         except Exception:
-            lock_file.unlink(missing_ok=True)
+            pass
+        lock_file.unlink(missing_ok=True)
     print("[DISPATCH] Starting local RTX 4060 worker subprocess...")
     proc = subprocess.Popen([sys.executable, "train_local.py"], env=clean_subprocess_env())
     lock_file.write_text(str(proc.pid), encoding="utf-8")
@@ -140,14 +162,10 @@ def dispatch_once(hub_url: str, admin_token: str, cloud_only: bool = False) -> N
         print("[DISPATCH] Queue empty.")
         return
 
-    dispatched_backends: set[str] = set()
     for job in runnable:
         backend = job["target_backend"]
         if job["status"] == "preempted" and job.get("fallback_backend"):
             backend = job["fallback_backend"]
-
-        if backend in dispatched_backends:
-            continue
 
         q = quotas.get(backend, {})
         if q.get("active_sessions", 0) >= q.get("max_concurrent", 1):
@@ -169,7 +187,6 @@ def dispatch_once(hub_url: str, admin_token: str, cloud_only: bool = False) -> N
                 continue
             trigger_local_4060()
 
-        dispatched_backends.add(backend)
         q["active_sessions"] = q.get("active_sessions", 0) + 1
 
 

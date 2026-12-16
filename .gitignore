@@ -26,3 +26,4 @@ logs/
 Thumbs.db
 .vscode/
 .idea/
+kaggle_*/worker_wrapper.py

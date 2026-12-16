@@ -27,6 +27,7 @@ class UnslothQLoRATrainer:
         self.optimizer: Any = None
         self.dataset: list[dict[str, str]] = []
         self.device = "cuda"
+        self._pending_ckpt: Path | None = None
 
     def _setup(self, config: dict[str, Any]) -> None:
         if self.initialized:
@@ -39,7 +40,7 @@ class UnslothQLoRATrainer:
         lora_r = int(config.get("lora_r", 16))
         lr = float(config.get("lr", 2e-4))
 
-        mup_mult = float(config.get("mup_width_mult", 1.0))
+        mup_mult = 1.0 if config.get("mup_lr_prescaled") else float(config.get("mup_width_mult", 1.0))
         effective_lr = lr / max(mup_mult, 1e-6)
 
 
@@ -84,6 +85,11 @@ class UnslothQLoRATrainer:
         trainable = [p for p in self.model.parameters() if p.requires_grad]
         self.optimizer = torch.optim.AdamW(trainable, lr=effective_lr, weight_decay=float(config.get("weight_decay", 0.01)))
         self._load_dataset(config)
+        if self._pending_ckpt is not None and self._pending_ckpt.exists():
+            from safetensors.torch import load_file
+            self.model.load_state_dict(load_file(str(self._pending_ckpt)), strict=False)
+            self._pending_ckpt.unlink(missing_ok=True)
+            self._pending_ckpt = None
         self.initialized = True
 
     def _load_dataset(self, config: dict[str, Any]) -> None:
@@ -120,7 +126,10 @@ class UnslothQLoRATrainer:
                 truncation=True,
                 max_length=max_seq_len,
             ).to(self.device)
-            enc["labels"] = enc["input_ids"].clone()
+            labels = enc["input_ids"].clone()
+            if "attention_mask" in enc:
+                labels[enc["attention_mask"] == 0] = -100
+            enc["labels"] = labels
             out = self.model(**enc)
             loss = out.loss / grad_accum
             loss.backward()
@@ -147,10 +156,13 @@ class UnslothQLoRATrainer:
         downloaded = Path(hf_hub_download(repo_id=repo_id, filename=rel, repo_type="model", token=os.environ["HF_TOKEN"]))
         if sha256_file(downloaded) != expected_sha:
             raise RuntimeError(f"SHA-256 mismatch on {uri}")
-        dst.write_bytes(downloaded.read_bytes())
         if self.initialized:
             state = load_file(str(dst))
             self.model.load_state_dict(state, strict=False)
+        else:
+            resume_copy = dst.with_suffix(".pending.safetensors")
+            resume_copy.write_bytes(downloaded.read_bytes())
+            self._pending_ckpt = resume_copy
 
 
 def run_qlora_worker(backend: str = "local_4060", max_wall_seconds: int = 34200) -> None:

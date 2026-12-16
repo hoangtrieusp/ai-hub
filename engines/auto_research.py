@@ -35,6 +35,7 @@ def mup_transfer_config(proxy_config: dict[str, Any], base_width: int, target_wi
     promoted["mup_target_width"] = target_width
     promoted["mup_width_mult"] = round(width_mult, 4)
     promoted["lr"] = round(float(proxy_config.get("lr", 2e-4)) / width_mult, 8)
+    promoted["mup_lr_prescaled"] = True
     return promoted
 
 

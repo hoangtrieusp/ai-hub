@@ -382,7 +382,7 @@ export default {
           .bind(jobId)
           .all<{ ckpt_id: string; storage_uri: string }>();
         for (const row of oldR2.results ?? []) {
-          const key = row.storage_uri.replace(/^r2:\/\/[^/]+\
+          const key = row.storage_uri.replace(/^r2:\/\/[^/]+\//, "");
           await env.BUCKET.delete(key);
           await env.DB.prepare(`UPDATE checkpoints SET tier = 'deleted' WHERE ckpt_id = ?`)
             .bind(row.ckpt_id)

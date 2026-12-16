@@ -9,6 +9,7 @@ import shutil
 import signal
 import threading
 import time
+import urllib.error
 import urllib.request
 from collections import deque
 from pathlib import Path
@@ -45,6 +46,8 @@ class FeistelDataCursor:
         return (left << self.half_bits) | right
 
     def sample_index(self, cursor_pos: int) -> int:
+        if self.n == 1:
+            return 0
         x = cursor_pos % self.n
         while True:
             x = self._permute(x)
@@ -224,6 +227,11 @@ def run_resilient_job(
                     state["remote_action"] = action
                     state["preempt"] = True
                     state["preempt_reason"] = f"remote_{action}"
+            except urllib.error.HTTPError as he:
+                if he.code == 409:
+                    state["remote_action"] = "abort"
+                    state["preempt"] = True
+                    state["preempt_reason"] = "reaped_409"
             except Exception:
                 pass
 
