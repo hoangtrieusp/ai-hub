@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import argparse
 from pathlib import Path
 
 
@@ -14,12 +15,29 @@ def orthogonal_merge_safetensors(
 
     if not adapter_paths:
         raise ValueError("adapter_paths must not be empty")
-    w = weights or [1.0 / len(adapter_paths)] * len(adapter_paths)
+    w = weights if weights is not None else [1.0 / len(adapter_paths)] * len(adapter_paths)
+    if len(w) != len(adapter_paths):
+        raise ValueError(f"weights length ({len(w)}) must match adapter_paths ({len(adapter_paths)})")
+    if abs(sum(w)) < 1e-12:
+        raise ValueError("sum of weights must be non-zero")
+
     loaded = [load_file(str(p)) for p in adapter_paths]
     keys = list(loaded[0].keys())
+    key_set = set(keys)
+    for idx, sd in enumerate(loaded[1:], start=1):
+        if set(sd.keys()) != key_set:
+            raise ValueError(f"Adapter {adapter_paths[idx]} keys do not match {adapter_paths[0]}")
+        for k in keys:
+            if sd[k].shape != loaded[0][k].shape:
+                raise ValueError(f"Shape mismatch on key {k}: {sd[k].shape} != {loaded[0][k].shape}")
+
     merged: dict[str, torch.Tensor] = {}
 
     for k in keys:
+        if not loaded[0][k].is_floating_point():
+            merged[k] = loaded[0][k].clone().contiguous()
+            continue
+
         base_t = loaded[0][k].float()
         acc = base_t * w[0]
         flat_basis = [base_t.reshape(-1)]
@@ -48,3 +66,14 @@ def orthogonal_merge_safetensors(
     output_path.parent.mkdir(parents=True, exist_ok=True)
     save_file(merged, str(output_path))
     return output_path
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Orthogonal SOAR adapter merge")
+    parser.add_argument("--adapters", nargs="+", type=Path, required=True)
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--weights", nargs="*", type=float, default=None)
+    parser.add_argument("--trim-density", type=float, default=0.8)
+    args = parser.parse_args()
+    out = orthogonal_merge_safetensors(args.adapters, args.output, weights=args.weights, trim_density=args.trim_density)
+    print(str(out))

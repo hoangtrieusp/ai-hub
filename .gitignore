@@ -16,6 +16,7 @@ build/
 ckpts/
 data/
 logs/
+curated_*.jsonl
 *.safetensors
 *.pt
 *.pth
@@ -27,3 +28,4 @@ Thumbs.db
 .vscode/
 .idea/
 kaggle_*/worker_wrapper.py
+kaggle_*/engines/

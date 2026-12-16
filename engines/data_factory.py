@@ -6,6 +6,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 import tempfile
 import urllib.error
 import urllib.request
@@ -101,8 +102,21 @@ def verify_code(solution_code: str, test_code: str, timeout_s: int = 5) -> bool:
         p = Path(tmp)
         (p / "solution.py").write_text(solution_code, encoding="utf-8")
         (p / "test_solution.py").write_text(test_code, encoding="utf-8")
+        safe_env = {
+            "PATH": os.environ.get("PATH", ""),
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "TMPDIR": tmp,
+            "TEMP": tmp,
+            "TMP": tmp,
+        }
         try:
-            res = subprocess.run(["pytest", "-q", str(p / "test_solution.py")], cwd=tmp, capture_output=True, timeout=timeout_s)
+            res = subprocess.run(
+                [sys.executable, "-m", "pytest", "-q", str(p / "test_solution.py")],
+                cwd=tmp,
+                env=safe_env,
+                capture_output=True,
+                timeout=timeout_s,
+            )
             return res.returncode == 0
         except (subprocess.TimeoutExpired, FileNotFoundError):
             return False
@@ -144,7 +158,8 @@ def _curate_one(item: dict[str, Any], rollouts_per_item: int) -> dict[str, Any] 
         if ok:
             passed_traces.append(trace)
     pass_rate = len(passed_traces) / max(1, rollouts_per_item)
-    if 0.0 < pass_rate < 1.0:
+    keep = pass_rate > 0.0 if rollouts_per_item <= 1 else (0.0 < pass_rate < 1.0)
+    if keep:
         best_trace = max(passed_traces, key=len)
         return {
             "prompt": item["prompt"],
@@ -175,7 +190,7 @@ def curate_s1k_batch(
             futs = [pool.submit(_curate_one, item, rollouts_per_item) for item in unique_items]
             for fut in futs:
                 try:
-                    res = fut.result()
+                    res = fut.result(timeout=180)
                     if res is not None:
                         curated.append(res)
                 except Exception:

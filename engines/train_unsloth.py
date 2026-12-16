@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import socket
 import sys
@@ -22,6 +23,8 @@ class UnslothQLoRATrainer:
 
     def __init__(self) -> None:
         self.initialized = False
+        self.is_smoke = False
+        self.using_peft_fallback = False
         self.model: Any = None
         self.tokenizer: Any = None
         self.optimizer: Any = None
@@ -29,9 +32,21 @@ class UnslothQLoRATrainer:
         self.device = "cuda"
         self._pending_ckpt: Path | None = None
 
+    def prepare(self, config: dict[str, Any]) -> int:
+        if config.get("model_id") == "smoke-test":
+            self.is_smoke = True
+            return 100
+        self._load_dataset(config)
+        return len(self.dataset)
+
     def _setup(self, config: dict[str, Any]) -> None:
         if self.initialized:
             return
+        if config.get("model_id") == "smoke-test":
+            self.is_smoke = True
+            self.initialized = True
+            return
+
         import torch
 
         self.device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -42,7 +57,6 @@ class UnslothQLoRATrainer:
 
         mup_mult = 1.0 if config.get("mup_lr_prescaled") else float(config.get("mup_width_mult", 1.0))
         effective_lr = lr / max(mup_mult, 1e-6)
-
 
         try:
             from liger_kernel.transformers import apply_liger_kernel_to_qwen2
@@ -73,8 +87,12 @@ class UnslothQLoRATrainer:
             from peft import LoraConfig, get_peft_model
             from transformers import AutoModelForCausalLM, AutoTokenizer
 
+            self.using_peft_fallback = True
             self.tokenizer = AutoTokenizer.from_pretrained(model_id)
-            base = AutoModelForCausalLM.from_pretrained(model_id, torch_dtype=torch.bfloat16 if self.device == "cuda" else torch.float32)
+            base = AutoModelForCausalLM.from_pretrained(
+                model_id,
+                torch_dtype=torch.bfloat16 if self.device == "cuda" else torch.float32,
+            )
             base.to(self.device)
             peft_cfg = LoraConfig(r=lora_r, lora_alpha=lora_r * 2, target_modules=["q_proj", "v_proj"])
             self.model = get_peft_model(base, peft_cfg)
@@ -83,35 +101,54 @@ class UnslothQLoRATrainer:
             self.tokenizer.pad_token = self.tokenizer.eos_token
 
         trainable = [p for p in self.model.parameters() if p.requires_grad]
-        self.optimizer = torch.optim.AdamW(trainable, lr=effective_lr, weight_decay=float(config.get("weight_decay", 0.01)))
-        self._load_dataset(config)
+        self.optimizer = torch.optim.AdamW(
+            trainable,
+            lr=effective_lr,
+            weight_decay=float(config.get("weight_decay", 0.01)),
+        )
+        if not self.dataset:
+            self._load_dataset(config)
         if self._pending_ckpt is not None and self._pending_ckpt.exists():
             from safetensors.torch import load_file
             self.model.load_state_dict(load_file(str(self._pending_ckpt)), strict=False)
+            opt_path = self._pending_ckpt.with_suffix(".opt.pt")
+            if opt_path.exists():
+                self.optimizer.load_state_dict(torch.load(str(opt_path), map_location=self.device))
+                opt_path.unlink(missing_ok=True)
             self._pending_ckpt.unlink(missing_ok=True)
             self._pending_ckpt = None
         self.initialized = True
 
     def _load_dataset(self, config: dict[str, Any]) -> None:
-        import json
-
         ds_path = config.get("dataset_path")
-        if ds_path and Path(ds_path).exists():
-            self.dataset = [json.loads(line) for line in Path(ds_path).read_text(encoding="utf-8").splitlines() if line.strip()]
-        else:
+        if ds_path:
+            p = Path(ds_path)
+            if not p.exists():
+                if not config.get("allow_dummy"):
+                    raise FileNotFoundError(f"dataset_path not found: {ds_path}")
+            else:
+                rows = [json.loads(line) for line in p.read_text(encoding="utf-8").splitlines() if line.strip()]
+                if not rows:
+                    raise ValueError(f"dataset_path is empty: {ds_path}")
+                self.dataset = rows
+                return
 
-            self.dataset = [
-                {"text": f"Question: Solve x + {i} = {i * 2}. Answer: x = {i}."} for i in range(1, 1001)
-            ]
+        self.dataset = [
+            {"text": f"Question: Solve x + {i} = {i * 2}. Answer: x = {i}."} for i in range(1, 1001)
+        ]
 
     def train_step(self, config: dict[str, Any], step: int, batch_indices: list[int]) -> tuple[float, float]:
+        if config.get("model_id") == "smoke-test":
+            self.is_smoke = True
+            return 1.0 / (step + 1), 0.5
+
         import torch
 
         self._setup(config)
         self.model.train()
         max_seq_len = int(config.get("seq_len", 1024))
         micro_bs = max(1, int(config.get("micro_batch_size", 1)))
-        grad_accum = max(1, len(batch_indices) // micro_bs)
+        grad_accum = max(1, (len(batch_indices) + micro_bs - 1) // micro_bs)
 
         self.optimizer.zero_grad(set_to_none=True)
         total_loss = 0.0
@@ -130,8 +167,13 @@ class UnslothQLoRATrainer:
             if "attention_mask" in enc:
                 labels[enc["attention_mask"] == 0] = -100
             enc["labels"] = labels
-            out = self.model(**enc)
-            loss = out.loss / grad_accum
+            if self.using_peft_fallback and self.device == "cuda":
+                with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                    out = self.model(**enc)
+                    loss = out.loss / grad_accum
+            else:
+                out = self.model(**enc)
+                loss = out.loss / grad_accum
             loss.backward()
             total_loss += float(loss.detach().cpu())
 
@@ -140,15 +182,18 @@ class UnslothQLoRATrainer:
         return total_loss, gnorm
 
     def save_ckpt(self, local_path: Path, step: int) -> None:
+        if self.is_smoke or not self.initialized:
+            local_path.write_bytes(f"smoke-step-{step}".encode("utf-8"))
+            return
         from safetensors.torch import save_file
 
-        if not self.initialized:
-            local_path.write_bytes(b"")
-            return
         lora_state = {k: v.detach().cpu().contiguous() for k, v in self.model.state_dict().items() if "lora_" in k}
-        save_file(lora_state, str(local_path))
+        meta = {"step": str(step), "dataset_len": str(len(self.dataset))}
+        save_file(lora_state, str(local_path), metadata=meta)
 
     def load_ckpt(self, uri: str, expected_sha: str, dst: Path) -> None:
+        if self.is_smoke:
+            return
         from safetensors.torch import load_file
 
         repo_id = os.environ["HF_CKPT_REPO"]
@@ -157,7 +202,7 @@ class UnslothQLoRATrainer:
         if sha256_file(downloaded) != expected_sha:
             raise RuntimeError(f"SHA-256 mismatch on {uri}")
         if self.initialized:
-            state = load_file(str(dst))
+            state = load_file(str(downloaded))
             self.model.load_state_dict(state, strict=False)
         else:
             resume_copy = dst.with_suffix(".pending.safetensors")
@@ -181,6 +226,7 @@ def run_qlora_worker(backend: str = "local_4060", max_wall_seconds: int = 34200)
         save_ckpt_fn=trainer.save_ckpt,
         upload_ckpt_fn=upload_ckpt,
         load_ckpt_fn=trainer.load_ckpt,
+        init_fn=trainer.prepare,
         max_wall_seconds=max_wall_seconds,
     )
 

@@ -1,6 +1,7 @@
 import os
 import socket
 from pathlib import Path
+from typing import Any
 
 from kaggle_secrets import UserSecretsClient
 
@@ -11,8 +12,8 @@ for key in ("AI_HUB_URL", "AI_HUB_WORKER_TOKEN", "HF_TOKEN", "HF_CKPT_REPO"):
 os.environ.setdefault("CKPT_TMP_DIR", "/kaggle/working/ai_hub_ckpts")
 os.environ.setdefault("JAX_COMPILATION_CACHE_DIR", "/kaggle/working/jax_cache")
 
-from huggingface_hub import HfApi
-from worker_wrapper import run_resilient_job
+from huggingface_hub import HfApi, hf_hub_download
+from worker_wrapper import run_resilient_job, sha256_file
 
 api = HfApi(token=os.environ["HF_TOKEN"])
 repo_id = os.environ["HF_CKPT_REPO"]
@@ -23,9 +24,18 @@ def upload_ckpt(local_path: Path, remote_key: str) -> str:
     return f"hf://{repo_id}/ckpts/{remote_key}"
 
 
-def train_step(cfg, step, batch_idx):
+def load_ckpt(uri: str, expected_sha: str, dst: Path) -> None:
+    rel = uri.split(f"hf://{repo_id}/", 1)[1]
+    downloaded = Path(hf_hub_download(repo_id=repo_id, filename=rel, repo_type="model", token=os.environ["HF_TOKEN"]))
+    if sha256_file(downloaded) != expected_sha:
+        raise RuntimeError(f"SHA-256 mismatch on {uri}")
+    dst.write_bytes(downloaded.read_bytes())
 
-    return 1.0 / (step + 1), 0.5
+
+def train_step(cfg: dict[str, Any], step: int, batch_idx: list[int]) -> tuple[float, float]:
+    if cfg.get("model_id") == "smoke-test":
+        return 1.0 / (step + 1), 0.5
+    raise RuntimeError("kaggle_tpu requires XLA/JAX training loop; route CUDA Unsloth jobs to kaggle_t4 or modal_l4/a100")
 
 
 def save_ckpt(path: Path, step: int) -> None:
@@ -39,5 +49,6 @@ if __name__ == "__main__":
         train_step_fn=train_step,
         save_ckpt_fn=save_ckpt,
         upload_ckpt_fn=upload_ckpt,
+        load_ckpt_fn=load_ckpt,
         max_wall_seconds=30600,
     )

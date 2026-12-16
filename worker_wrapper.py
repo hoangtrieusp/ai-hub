@@ -125,7 +125,6 @@ def check_local_vram_gb(min_free_gb: float = 5.5) -> None:
 
 
 def estimate_cost_cents(backend: str, elapsed_sec: float) -> int:
-
     rates_per_sec = {
         "modal_l4": 0.00022,
         "modal_a100": 0.00064,
@@ -141,10 +140,13 @@ def run_resilient_job(
     save_ckpt_fn: Callable[[Path, int], None],
     upload_ckpt_fn: Callable[[Path, str], str],
     load_ckpt_fn: Callable[[str, str, Path], None] | None = None,
+    init_fn: Callable[[dict[str, Any]], int] | None = None,
+    eval_fn: Callable[[dict[str, Any]], float | None] | None = None,
     dataset_len: int = 1000,
     dataset_sha256: str = "",
     max_wall_seconds: int = 39600,
     ckpt_every_steps: int = 200,
+    upload_timeout_s: float = 300.0,
 ) -> None:
     is_master = os.environ.get("RANK", "0") == "0"
     if backend == "local_4060":
@@ -164,6 +166,11 @@ def run_resilient_job(
     config = json.loads(job["config_json"])
     latest_ckpt = claim.get("latest_checkpoint")
 
+    if init_fn is not None:
+        resolved_len = int(init_fn(config))
+        if resolved_len > 0:
+            dataset_len = resolved_len
+
     start_step = int(latest_ckpt["step"]) if latest_ckpt else 0
     cursor_seed = int(latest_ckpt["data_cursor_seed"]) if latest_ckpt else int(config.get("seed", 42))
 
@@ -175,7 +182,6 @@ def run_resilient_job(
     ckpt_dir = Path(os.environ.get("CKPT_TMP_DIR", "/tmp/ai_hub_ckpts")) / job_id
     ckpt_dir.mkdir(parents=True, exist_ok=True)
 
-
     if latest_ckpt and load_ckpt_fn is not None:
         resume_path = ckpt_dir / f"resume_{start_step}.safetensors"
         load_ckpt_fn(latest_ckpt["storage_uri"], latest_ckpt["sha256"], resume_path)
@@ -184,23 +190,31 @@ def run_resilient_job(
     cursor = FeistelDataCursor(dataset_len=dataset_len, seed=cursor_seed, start_idx=cursor_idx)
     zclip = ZClipGuard()
 
-    state = {
+    state: dict[str, Any] = {
         "step": start_step,
         "loss": None,
         "gnorm": None,
         "remote_action": "continue",
         "preempt": False,
+        "reaped": False,
         "preempt_reason": "",
     }
     stop_hb = threading.Event()
     last_hb_ts = [time.time()]
 
+    prev_sigterm = None
+    prev_sigint = None
+    is_main = threading.current_thread() is threading.main_thread()
+
     def _handle_signal(signum: int, _frame: Any) -> None:
         state["preempt"] = True
         state["preempt_reason"] = f"signal_{signum}"
 
-    signal.signal(signal.SIGTERM, _handle_signal)
-    signal.signal(signal.SIGINT, _handle_signal)
+    if is_main:
+        prev_sigterm = signal.getsignal(signal.SIGTERM)
+        prev_sigint = signal.getsignal(signal.SIGINT)
+        signal.signal(signal.SIGTERM, _handle_signal)
+        signal.signal(signal.SIGINT, _handle_signal)
 
     def _hb_loop() -> None:
         while not stop_hb.wait(60):
@@ -230,6 +244,7 @@ def run_resilient_job(
             except urllib.error.HTTPError as he:
                 if he.code == 409:
                     state["remote_action"] = "abort"
+                    state["reaped"] = True
                     state["preempt"] = True
                     state["preempt_reason"] = "reaped_409"
             except Exception:
@@ -271,14 +286,19 @@ def run_resilient_job(
     start_time = time.time()
     max_steps = int(job["max_steps"])
     batch_size = int(config.get("global_batch_size", 16))
+    clean_exit = False
 
     try:
         while state["step"] < max_steps:
+            if state["reaped"]:
+                print(f"[AI-HUB] Worker reaped (409) for {job_id}, aborting without overwrite.")
+                return
+
             if state["preempt"] or (time.time() - start_time) >= max_wall_seconds:
                 reason = state["preempt_reason"] or "wall_clock_cap"
                 if pending_future:
-                    pending_future.result(timeout=20)
-                if state["step"] > last_committed_step:
+                    pending_future.result(timeout=upload_timeout_s)
+                if state["step"] > last_committed_step and not state["reaped"]:
                     p = ckpt_dir / f"step_{state['step']}.safetensors"
                     save_ckpt_fn(p, state["step"])
                     _upload_and_commit(p, state["step"], state["loss"], state["gnorm"], cursor.idx)
@@ -297,6 +317,7 @@ def run_resilient_job(
                         "error": reason,
                     },
                 )
+                clean_exit = True
                 return
 
             batch_indices = cursor.next_batch_indices(batch_size)
@@ -311,49 +332,60 @@ def run_resilient_job(
 
             if state["step"] % ckpt_every_steps == 0 and state["step"] > last_committed_step:
                 if pending_future:
-                    pending_future.result()
+                    pending_future.result(timeout=upload_timeout_s)
                 p = ckpt_dir / f"step_{state['step']}.safetensors"
                 save_ckpt_fn(p, state["step"])
                 pending_future = uploader.submit(_upload_and_commit, p, state["step"], loss, gnorm, cursor.idx)
                 last_committed_step = state["step"]
 
         if pending_future:
-            pending_future.result()
-        if state["step"] > last_committed_step:
+            pending_future.result(timeout=upload_timeout_s)
+        if state["step"] > last_committed_step and not state["reaped"]:
             p = ckpt_dir / f"step_{state['step']}.safetensors"
             save_ckpt_fn(p, state["step"])
             _upload_and_commit(p, state["step"], state["loss"], state["gnorm"], cursor.idx)
 
+        eval_score = eval_fn(config) if eval_fn is not None else None
         final_elapsed = int(time.time() - last_hb_ts[0])
-        hub.post(
-            "/jobs/finish",
-            {
-                "job_id": job_id,
-                "backend": backend,
-                "worker_instance_id": worker_instance_id,
-                "outcome": "completed",
-                "elapsed_sec": final_elapsed,
-                "cost_cents": estimate_cost_cents(backend, final_elapsed),
-            },
-        )
+        finish_payload: dict[str, Any] = {
+            "job_id": job_id,
+            "backend": backend,
+            "worker_instance_id": worker_instance_id,
+            "outcome": "completed",
+            "elapsed_sec": final_elapsed,
+            "cost_cents": estimate_cost_cents(backend, final_elapsed),
+        }
+        if eval_score is not None and math.isfinite(eval_score):
+            finish_payload["eval_score"] = eval_score
+        hub.post("/jobs/finish", finish_payload)
+        clean_exit = True
     except Exception as exc:
-        final_elapsed = int(time.time() - last_hb_ts[0])
-        hub.post(
-            "/jobs/finish",
-            {
-                "job_id": job_id,
-                "backend": backend,
-                "worker_instance_id": worker_instance_id,
-                "outcome": "failed",
-                "elapsed_sec": final_elapsed,
-                "cost_cents": estimate_cost_cents(backend, final_elapsed),
-                "error": str(exc),
-                "model_family": str(config.get("model_id", "unknown")),
-                "config_signature": f"bs={batch_size},lr={config.get('lr', 'na')},seq={config.get('seq_len', 'na')}",
-            },
-        )
+        if not state["reaped"]:
+            final_elapsed = int(time.time() - last_hb_ts[0])
+            try:
+                hub.post(
+                    "/jobs/finish",
+                    {
+                        "job_id": job_id,
+                        "backend": backend,
+                        "worker_instance_id": worker_instance_id,
+                        "outcome": "failed",
+                        "elapsed_sec": final_elapsed,
+                        "cost_cents": estimate_cost_cents(backend, final_elapsed),
+                        "error": str(exc),
+                        "model_family": str(config.get("model_id", "unknown")),
+                        "config_signature": f"bs={batch_size},lr={config.get('lr', 'na')},seq={config.get('seq_len', 'na')}",
+                    },
+                )
+            except Exception:
+                pass
         raise
     finally:
         stop_hb.set()
-        uploader.shutdown(wait=False)
+        if is_main:
+            if prev_sigterm is not None:
+                signal.signal(signal.SIGTERM, prev_sigterm)
+            if prev_sigint is not None:
+                signal.signal(signal.SIGINT, prev_sigint)
+        uploader.shutdown(wait=clean_exit)
         shutil.rmtree(ckpt_dir, ignore_errors=True)

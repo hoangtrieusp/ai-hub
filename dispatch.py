@@ -4,9 +4,12 @@ import argparse
 import ctypes
 import json
 import os
+import re
+import shutil
 import subprocess
 import sys
 import time
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any
@@ -45,11 +48,11 @@ def set_windows_keep_awake(enable: bool) -> None:
         ctypes.windll.kernel32.SetThreadExecutionState(flags)
 
 
-def get_hub_status(hub_url: str, token: str) -> dict[str, Any]:
+def _hub_get(hub_url: str, token: str, path: str) -> bytes:
     if not (hub_url.startswith("https://") or hub_url.startswith("http://127.0.0.1")):
         raise ValueError("AI_HUB_URL must use https://")
     req = urllib.request.Request(
-        f"{hub_url.rstrip('/')}/status",
+        f"{hub_url.rstrip('/')}{path}",
         headers={
             "Authorization": f"Bearer {token}",
             "User-Agent": "AI-Hub-Dispatcher/2.0",
@@ -57,11 +60,22 @@ def get_hub_status(hub_url: str, token: str) -> dict[str, Any]:
         method="GET",
     )
     with urllib.request.urlopen(req, timeout=20) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+        return resp.read()
+
+
+def get_hub_status(hub_url: str, token: str) -> dict[str, Any]:
+    return json.loads(_hub_get(hub_url, token, "/status").decode("utf-8"))
+
+
+def export_research_report(hub_url: str, token: str, project: str = "", fmt: str = "md") -> str:
+    params = {"format": fmt}
+    if project:
+        params["project"] = project
+    qs = urllib.parse.urlencode(params)
+    return _hub_get(hub_url, token, f"/export?{qs}").decode("utf-8")
 
 
 def clean_subprocess_env() -> dict[str, str]:
-
     return {k: v for k, v in os.environ.items() if k != "AI_HUB_ADMIN_TOKEN"}
 
 
@@ -77,11 +91,11 @@ def kaggle_kernel_is_idle(slug: str) -> bool:
     return not any(s in out for s in ("QUEUED", "RUNNING", "CANCELREQUESTED"))
 
 
-def trigger_kaggle(backend: str) -> None:
+def trigger_kaggle(backend: str) -> bool:
     prof = KAGGLE_PROFILES[backend]
     if not kaggle_kernel_is_idle(prof["id"]):
         print(f"[DISPATCH] Skip {backend}: kernel {prof['id']} already QUEUED/RUNNING.")
-        return
+        return False
     kdir = Path(prof["dir"])
     kdir.mkdir(parents=True, exist_ok=True)
     meta = {
@@ -97,27 +111,36 @@ def trigger_kaggle(backend: str) -> None:
         "machine_shape": prof["machine_shape"],
     }
     (kdir / "kernel-metadata.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
-    import shutil
     if Path("worker_wrapper.py").exists():
         shutil.copy2("worker_wrapper.py", kdir / "worker_wrapper.py")
+    if backend == "kaggle_t4" and Path("engines/train_unsloth.py").exists():
+        eng_dir = kdir / "engines"
+        eng_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copy2("engines/train_unsloth.py", eng_dir / "train_unsloth.py")
+        (eng_dir / "__init__.py").write_text("", encoding="utf-8")
     print(f"[DISPATCH] Pushing {prof['id']} ({prof['machine_shape']})...")
     subprocess.run(["kaggle", "kernels", "push", "-p", str(kdir)], env=clean_subprocess_env(), check=True)
+    return True
 
 
-def trigger_modal(backend: str) -> None:
+def trigger_modal(backend: str) -> bool:
     fn = "run_a100" if backend == "modal_a100" else "run_l4"
     print(f"[DISPATCH] Launching Modal detached worker modal_worker.py::{fn}...")
     subprocess.run(["modal", "run", "--detach", f"modal_worker.py::{fn}"], env=clean_subprocess_env(), check=True)
+    return True
 
 
-def trigger_gh_actions(job_id: str, stage: str) -> None:
-    repo = os.environ.get("GH_REPO", "hoangtrieusp/ai-hub")
+def trigger_gh_actions(job_id: str, stage: str) -> bool:
+    repo = os.environ.get("GH_REPO", "").strip()
+    if not repo or repo == "your-gh-user/ai-hub" or not re.match(r"^[\w.-]+/[\w.-]+$", repo):
+        raise ValueError("GH_REPO environment variable must be set to owner/repo")
     print(f"[DISPATCH] Triggering GitHub Actions for {job_id} ({stage})...")
     subprocess.run(
         ["gh", "workflow", "run", "data_eval_factory.yml", "--repo", repo, "-f", f"job_id={job_id}", "-f", f"stage={stage}"],
         env=clean_subprocess_env(),
         check=True,
     )
+    return True
 
 
 def _pid_alive(pid: int) -> bool:
@@ -138,20 +161,21 @@ def _pid_alive(pid: int) -> bool:
         return False
 
 
-def trigger_local_4060() -> None:
+def trigger_local_4060() -> bool:
     lock_file = Path(".local_4060.pid")
     if lock_file.exists():
         try:
             pid = int(lock_file.read_text().strip())
             if _pid_alive(pid):
                 print(f"[DISPATCH] Local RTX 4060 already busy (PID {pid}).")
-                return
+                return False
         except Exception:
             pass
         lock_file.unlink(missing_ok=True)
     print("[DISPATCH] Starting local RTX 4060 worker subprocess...")
     proc = subprocess.Popen([sys.executable, "train_local.py"], env=clean_subprocess_env())
     lock_file.write_text(str(proc.pid), encoding="utf-8")
+    return True
 
 
 def dispatch_once(hub_url: str, admin_token: str, cloud_only: bool = False) -> None:
@@ -175,19 +199,21 @@ def dispatch_once(hub_url: str, admin_token: str, cloud_only: bool = False) -> N
             print(f"[DISPATCH] Skip {job['job_id']}: {backend} hit monthly budget cap.")
             continue
 
+        dispatched = False
         if backend in ("kaggle_t4", "kaggle_tpu"):
-            trigger_kaggle(backend)
+            dispatched = trigger_kaggle(backend)
         elif backend in ("modal_l4", "modal_a100"):
-            trigger_modal(backend)
+            dispatched = trigger_modal(backend)
         elif backend == "gh_actions":
-            trigger_gh_actions(job["job_id"], job["stage"])
+            dispatched = trigger_gh_actions(job["job_id"], job["stage"])
         elif backend == "local_4060":
             if cloud_only:
                 print(f"[DISPATCH] Skip {job['job_id']}: local_4060 skipped in --cloud-only mode.")
                 continue
-            trigger_local_4060()
+            dispatched = trigger_local_4060()
 
-        q["active_sessions"] = q.get("active_sessions", 0) + 1
+        if dispatched:
+            q["active_sessions"] = q.get("active_sessions", 0) + 1
 
 
 def filter_jobs_by_mode(jobs: list[dict[str, Any]], mode: str) -> list[dict[str, Any]]:
@@ -220,7 +246,10 @@ def watch_loop(hub_url: str, admin_token: str, interval: int = 10, mode: str = "
         jobs = filter_jobs_by_mode(state.get("recent_jobs", []), mode)
         print(f"\n[JOBS - {mode.upper()} ({len(jobs)})]")
         for j in jobs[:12]:
-            print(f"  {j['job_id']:20s} | {j.get('project',''):14s} | {j['stage']:12s} | {j['status']:9s} | {j['target_backend']:10s} | step={j['current_step']}/{j['max_steps']} | loss={j['best_val_loss']}")
+            print(
+                f"  {j['job_id']:20s} | {j.get('project',''):14s} | {j['stage']:12s} | {j['status']:9s} | "
+                f"{j['target_backend']:10s} | step={j['current_step']}/{j['max_steps']} | loss={j['best_val_loss']} | eval={j.get('eval_score')}"
+            )
         time.sleep(interval)
 
 
@@ -230,10 +259,16 @@ def main() -> None:
     parser.add_argument("--watch", action="store_true", help="Live dashboard view")
     parser.add_argument("--cloud-only", action="store_true", help="Skip local_4060 (for GitHub Actions cloud cron)")
     parser.add_argument("--mode", choices=["all", "research", "eval", "train"], default="all", help="Filter watch view by research / eval / train")
+    parser.add_argument("--export", nargs="?", const="", default=None, help="Export non-smoke jobs for a project (optional project name)")
+    parser.add_argument("--format", choices=["md", "csv", "json"], default="md", help="Export format")
     args = parser.parse_args()
 
     hub_url = os.environ["AI_HUB_URL"]
     admin_token = os.environ["AI_HUB_ADMIN_TOKEN"]
+
+    if args.export is not None:
+        print(export_research_report(hub_url, admin_token, project=args.export, fmt=args.format))
+        return
 
     if args.watch:
         watch_loop(hub_url, admin_token, mode=args.mode)
