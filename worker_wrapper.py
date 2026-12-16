@@ -187,7 +187,27 @@ def run_resilient_job(
 
     job_id = job["job_id"]
     stage = str(job.get("stage", "train"))
-    config = json.loads(job["config_json"])
+    try:
+        config = json.loads(job["config_json"])
+        if not isinstance(config, dict):
+            raise ValueError("config_json must decode to an object")
+    except Exception as cfg_exc:
+        try:
+            hub.post(
+                "/jobs/finish",
+                {
+                    "job_id": job_id,
+                    "backend": backend,
+                    "worker_instance_id": worker_instance_id,
+                    "outcome": "failed",
+                    "elapsed_sec": 0,
+                    "cost_cents": 0,
+                    "error": f"Invalid config_json: {cfg_exc}",
+                },
+            )
+        except Exception:
+            pass
+        raise
     latest_ckpt = claim.get("latest_checkpoint")
     start_step = int(latest_ckpt["step"]) if latest_ckpt else 0
 
@@ -290,10 +310,14 @@ def run_resilient_job(
     ckpt_dir = Path(os.environ.get("CKPT_TMP_DIR", "/tmp/ai_hub_ckpts")) / job_id
     ckpt_dir.mkdir(parents=True, exist_ok=True)
 
+    def _state_flag(key: str) -> Any:
+        with state_lock:
+            return state[key]
+
     if stage_handlers and stage in stage_handlers:
         try:
             stage_score = stage_handlers[stage](config)
-            if not state["reaped"]:
+            if not _state_flag("reaped"):
                 final_elapsed = _elapsed_since_hb()
                 fp: dict[str, Any] = {
                     "job_id": job_id,
@@ -307,7 +331,7 @@ def run_resilient_job(
                     fp["eval_score"] = stage_score
                 hub.post("/jobs/finish", fp)
         except Exception as exc:
-            if not state["reaped"]:
+            if not _state_flag("reaped"):
                 final_elapsed = _elapsed_since_hb()
                 try:
                     hub.post(
@@ -337,6 +361,8 @@ def run_resilient_job(
         return
 
     try:
+        if stage not in ("train", "proxy_search"):
+            raise ValueError(f"Unsupported stage for training worker: {stage}")
         if init_fn is not None:
             resolved_len = int(init_fn(config))
             if resolved_len > 0:
@@ -360,7 +386,7 @@ def run_resilient_job(
                 signal.signal(signal.SIGTERM, prev_sigterm)
             if prev_sigint is not None:
                 signal.signal(signal.SIGINT, prev_sigint)
-        if not state["reaped"]:
+        if not _state_flag("reaped"):
             try:
                 hub.post(
                     "/jobs/finish",
@@ -411,6 +437,15 @@ def run_resilient_job(
                     "backend_used": backend,
                 },
             )
+        except urllib.error.HTTPError as he:
+            if he.code == 409:
+                with state_lock:
+                    state["remote_action"] = "abort"
+                    state["reaped"] = True
+                    state["preempt"] = True
+                    state["preempt_reason"] = "reaped_409"
+                return
+            raise
         finally:
             local_path.unlink(missing_ok=True)
             local_path.with_suffix(".opt.pt").unlink(missing_ok=True)
@@ -422,25 +457,35 @@ def run_resilient_job(
     clean_exit = False
 
     try:
-        while state["step"] < max_steps:
-            if state["reaped"]:
+        while _state_flag("step") < max_steps:
+            if _state_flag("reaped"):
                 print(f"[AI-HUB] Worker reaped (409) for {job_id}, aborting without overwrite.")
                 return
 
-            if state["preempt"] or (time.monotonic() - start_time) >= max_wall_seconds:
-                reason = state["preempt_reason"] or "wall_clock_cap"
-                if pending_future:
-                    pending_future.result(timeout=upload_timeout_s)
-                    if in_flight_step is not None:
-                        last_committed_step = in_flight_step
-                    pending_future = None
-                    in_flight_step = None
-                if state["step"] > last_committed_step and not state["reaped"]:
-                    p = ckpt_dir / f"step_{state['step']}.safetensors"
-                    save_ckpt_fn(p, state["step"])
-                    _upload_and_commit(p, state["step"], state["loss"], state["gnorm"], cursor.idx)
-                    last_committed_step = state["step"]
-                remote_act = state["remote_action"]
+            if _state_flag("preempt") or (time.monotonic() - start_time) >= max_wall_seconds:
+                with state_lock:
+                    reason = state["preempt_reason"] or "wall_clock_cap"
+                    remote_act = state["remote_action"]
+                    cur_s = state["step"]
+                    cur_l = state["loss"]
+                    cur_g = state["gnorm"]
+                if remote_act not in ("cancelled", "pruned"):
+                    try:
+                        if pending_future:
+                            pending_future.result(timeout=upload_timeout_s)
+                            if in_flight_step is not None:
+                                last_committed_step = in_flight_step
+                            pending_future = None
+                            in_flight_step = None
+                        if cur_s > last_committed_step and not _state_flag("reaped"):
+                            p = ckpt_dir / f"step_{cur_s}.safetensors"
+                            save_ckpt_fn(p, cur_s)
+                            _upload_and_commit(p, cur_s, cur_l, cur_g, cursor.idx)
+                            last_committed_step = cur_s
+                    except Exception as pre_exc:
+                        reason = f"{reason}; ckpt_save_err={pre_exc}"
+                if _state_flag("reaped"):
+                    return
                 outcome = remote_act if remote_act in ("cancelled", "paused", "pruned") else "preempted"
                 final_elapsed = _elapsed_since_hb()
                 hub.post(
@@ -485,17 +530,17 @@ def run_resilient_job(
             pending_future.result(timeout=upload_timeout_s)
             if in_flight_step is not None:
                 last_committed_step = in_flight_step
-        if state["step"] > last_committed_step and not state["reaped"]:
-            p = ckpt_dir / f"step_{state['step']}.safetensors"
-            save_ckpt_fn(p, state["step"])
-            _upload_and_commit(p, state["step"], state["loss"], state["gnorm"], cursor.idx)
+        if _state_flag("step") > last_committed_step and not _state_flag("reaped"):
+            p = ckpt_dir / f"step_{_state_flag('step')}.safetensors"
+            save_ckpt_fn(p, _state_flag("step"))
+            _upload_and_commit(p, _state_flag("step"), _state_flag("loss"), _state_flag("gnorm"), cursor.idx)
 
-        if state["reaped"]:
+        if _state_flag("reaped"):
             print(f"[AI-HUB] Worker reaped (409) before eval for {job_id}, aborting.")
             return
 
         eval_score = eval_fn(config) if eval_fn is not None else None
-        if state["reaped"]:
+        if _state_flag("reaped"):
             print(f"[AI-HUB] Worker reaped (409) during eval for {job_id}, aborting.")
             return
 
@@ -513,7 +558,7 @@ def run_resilient_job(
         hub.post("/jobs/finish", finish_payload)
         clean_exit = True
     except Exception as exc:
-        if not state["reaped"]:
+        if not _state_flag("reaped"):
             final_elapsed = _elapsed_since_hb()
             try:
                 hub.post(

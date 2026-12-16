@@ -34,4 +34,4 @@ jobs:
       - name: Run unit tests
         run: |
           pip install -q pytest
-          pytest -q tests
+          python -m pytest -q tests

@@ -25,11 +25,23 @@ except ImportError:
     pass
 
 _FORBIDDEN_IMPORTS = frozenset({
-    "os", "sys", "subprocess", "socket", "urllib", "http", "shutil", "pathlib",
-    "ctypes", "importlib", "builtins", "multiprocessing", "signal", "pty",
+    "os", "posix", "nt", "sys", "subprocess", "socket", "urllib", "http", "shutil", "pathlib",
+    "io", "codecs", "tempfile", "sqlite3", "zipfile", "tarfile", "pickle", "marshal", "shelve",
+    "glob", "fnmatch", "linecache", "inspect", "traceback", "gc", "code", "codeop", "runpy",
+    "pkgutil", "zipimport", "platform", "getpass", "shlex", "threading", "asyncio", "concurrent",
+    "selectors", "mmap", "ctypes", "importlib", "builtins", "multiprocessing", "signal", "pty",
     "fcntl", "resource", "webbrowser", "ftplib", "smtplib", "ssl", "requests", "httpx",
 })
-_FORBIDDEN_CALLS = frozenset({"open", "exec", "eval", "compile", "__import__", "breakpoint", "input"})
+_FORBIDDEN_CALLS = frozenset({
+    "open", "exec", "eval", "compile", "__import__", "breakpoint", "input",
+    "getattr", "setattr", "delattr", "globals", "locals", "vars", "dir", "memoryview",
+})
+_FORBIDDEN_DUNDERS = frozenset({
+    "__class__", "__base__", "__bases__", "__mro__", "__subclasses__", "__globals__",
+    "__builtins__", "__import__", "__loader__", "__spec__", "__code__", "__closure__",
+    "__dict__", "__getattribute__", "__setattr__", "__delattr__", "__reduce__",
+    "__reduce_ex__", "__init_subclass__",
+})
 
 
 def _is_safe_python_source(code: str) -> bool:
@@ -53,9 +65,8 @@ def _is_safe_python_source(code: str) -> bool:
                 return False
             if isinstance(node.func, ast.Attribute) and node.func.attr in ("system", "popen", "remove", "unlink", "rmdir"):
                 return False
-        elif isinstance(node, ast.Attribute) and node.attr.startswith("__") and node.attr.endswith("__"):
-            if node.attr in ("__subclasses__", "__globals__", "__builtins__", "__import__", "__loader__", "__spec__"):
-                return False
+        elif isinstance(node, ast.Attribute) and node.attr in _FORBIDDEN_DUNDERS:
+            return False
     return True
 
 

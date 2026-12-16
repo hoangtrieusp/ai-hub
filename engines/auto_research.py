@@ -6,6 +6,7 @@ import math
 import os
 import random
 import re
+import time
 import urllib.error
 import urllib.request
 import zlib
@@ -110,18 +111,22 @@ def spawn_proxy_sweep(
 ) -> list[dict[str, Any]]:
     status = _hub_req("/status")
     ace = status.get("ace_memory", [])
-    quotas = status.get("quotas", [])
+    quotas = [dict(q) for q in status.get("quotas", [])]
     capped_trials = max(1, min(num_trials, max_trials))
     seed_list = seeds or [42]
     created: list[dict[str, Any]] = []
 
     for i in range(capped_trials):
-        trial_seed = zlib.crc32(f"{study_id}:{i}".encode("utf-8")) & 0xFFFFFFFF
+        trial_seed = zlib.crc32(f"{study_id}:{i}".encode("utf-8")) & 0x7FFFFFFF
         mutated = mutate_hyperparams(base_config, ace, seed=trial_seed)
         if backends:
             target_be = backends[i % len(backends)]
         else:
             target_be = choose_optimal_backend("proxy_search", str(base_config.get("model_id", "")), quotas, cloud_only=cloud_only)
+            for q in quotas:
+                if q.get("backend") == target_be:
+                    q["active_sessions"] = q.get("active_sessions", 0) + 1
+                    break
         fb_be = "modal_l4" if target_be == fallback_backend else fallback_backend
         for s in seed_list:
             cfg = dict(mutated)
@@ -161,8 +166,11 @@ def promote_best_trial_to_cloud(
     jid = f"{study_id}-promoted"
     try:
         existing = _hub_req(f"/jobs/{jid}")
-        if existing.get("job"):
-            return {"status": "already_promoted", "job_id": jid, "job": existing["job"]}
+        ex_job = existing.get("job")
+        if ex_job:
+            if ex_job.get("status") not in ("failed", "cancelled", "pruned"):
+                return {"status": "already_promoted", "job_id": jid, "job": ex_job}
+            jid = f"{study_id}-promoted-{int(time.time())}"
     except urllib.error.HTTPError as he:
         if he.code != 404:
             raise
@@ -184,9 +192,25 @@ def promote_best_trial_to_cloud(
     )
 
 
+def _finite_float(val: Any) -> float | None:
+    if val is None:
+        return None
+    try:
+        f = float(val)
+        return f if math.isfinite(f) else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _row_rank_key(x: dict[str, Any]) -> tuple[int, float, float]:
+    ev = _finite_float(x.get("eval_score"))
+    ls = _finite_float(x.get("best_val_loss"))
+    return (0 if ev is not None else 1, -ev if ev is not None else 0.0, ls if ls is not None else float("inf"))
+
+
 def _trial_rank_key(group: list[dict[str, Any]]) -> tuple[int, float, float]:
-    evals = [float(x["eval_score"]) for x in group if x.get("eval_score") is not None]
-    losses = [float(x["best_val_loss"]) for x in group if x.get("best_val_loss") is not None]
+    evals = [v for v in (_finite_float(x.get("eval_score")) for x in group) if v is not None]
+    losses = [v for v in (_finite_float(x.get("best_val_loss")) for x in group) if v is not None]
     has_eval_rank = 0 if evals else 1
     mean_eval = -(sum(evals) / len(evals)) if evals else 0.0
     mean_loss = (sum(losses) / len(losses)) if losses else float("inf")
@@ -235,17 +259,11 @@ def auto_promote_from_status(
         by_trial.setdefault(trial_key, []).append(j)
 
     max_group = max(len(g) for g in by_trial.values())
-    eligible_groups = [g for g in by_trial.values() if len(g) >= max_group] or list(by_trial.values())
+    min_seeds = max(1, (max_group + 1) // 2)
+    eligible_groups = [g for g in by_trial.values() if len(g) >= min_seeds] or list(by_trial.values())
 
     best_group = min(eligible_groups, key=_trial_rank_key)
-    best = min(
-        best_group,
-        key=lambda x: (
-            0 if x.get("eval_score") is not None else 1,
-            -float(x["eval_score"]) if x.get("eval_score") is not None else 0.0,
-            float(x["best_val_loss"]) if x.get("best_val_loss") is not None else float("inf"),
-        ),
-    )
+    best = min(best_group, key=_row_rank_key)
     raw_cfg = best.get("config_json")
     if isinstance(raw_cfg, str) and raw_cfg.strip():
         winner_cfg = json.loads(raw_cfg)

@@ -8,6 +8,7 @@ image = (
     modal.Image.debian_slim(python_version="3.11")
     .apt_install("git", "build-essential")
     .pip_install(
+        "setuptools", "wheel", "packaging", "ninja",
         "torch", "transformers", "safetensors", "huggingface_hub", "hf_transfer", "python-dotenv",
         "trl", "datasets", "peft", "accelerate", "bitsandbytes",
     )

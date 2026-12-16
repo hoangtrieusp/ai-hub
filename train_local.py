@@ -19,4 +19,9 @@ if __name__ == "__main__":
     try:
         run_qlora_worker(backend="local_4060", max_wall_seconds=max(60, args.max_wall_seconds), job_id=args.job_id)
     finally:
-        Path(".local_4060.pid").unlink(missing_ok=True)
+        pid_file = Path(".local_4060.pid")
+        try:
+            if pid_file.exists() and pid_file.read_text(encoding="utf-8").strip() == str(os.getpid()):
+                pid_file.unlink(missing_ok=True)
+        except Exception:
+            pass

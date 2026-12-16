@@ -5,7 +5,10 @@ from pathlib import Path
 
 import pytest
 
-from dispatch import _resolve_gate_eval_score, filter_jobs_by_mode
+import subprocess
+from unittest.mock import patch
+
+from dispatch import _resolve_gate_eval_score, filter_jobs_by_mode, kaggle_kernel_is_idle
 from engines.auto_research import _trial_rank_key, choose_optimal_backend, mup_transfer_config, mutate_hyperparams
 from engines.data_factory import deduplicate_prompts, extract_boxed, verify_code, verify_math
 from worker_wrapper import FeistelDataCursor, ZClipGuard
@@ -41,6 +44,8 @@ def test_verify_code_sandbox() -> None:
     assert verify_code("def add(a, b):\n    return a + b\n", "from solution import add\ndef test_a():\n    assert add(2, 3) == 5\n")
     assert not verify_code("import os\ndef add(a, b): return os.getpid()", "from solution import add\ndef test_a(): assert add(1, 2)")
     assert not verify_code("def leak(): return open('.env').read()", "from solution import leak\ndef test_l(): assert leak()")
+    assert not verify_code("import posix\ndef f(): return posix.listdir('.')", "from solution import f\ndef test_f(): assert f()")
+    assert not verify_code("def f(): return getattr((), '__class__')", "from solution import f\ndef test_f(): assert f()")
 
 
 def test_deduplicate_prompts() -> None:
@@ -68,7 +73,10 @@ def test_auto_research_helpers() -> None:
     assert choose_optimal_backend("train", "qwen-14b", quotas) == "modal_a100"
     g_eval = [{"eval_score": 0.8, "best_val_loss": 1.2}]
     g_no_eval = [{"eval_score": None, "best_val_loss": 0.5}]
+    g_nan = [{"eval_score": float("nan"), "best_val_loss": float("nan")}]
     assert _trial_rank_key(g_eval) < _trial_rank_key(g_no_eval)
+    assert _trial_rank_key(g_eval) < _trial_rank_key(g_nan)
+    assert _trial_rank_key(g_no_eval) < _trial_rank_key(g_nan)
 
 
 def test_dispatch_helpers() -> None:
@@ -82,6 +90,18 @@ def test_dispatch_helpers() -> None:
     assert [j["job_id"] for j in filter_jobs_by_mode(jobs, "train")] == ["j3"]
     assert _resolve_gate_eval_score({"eval_score": None, "parent_eval_score": 0.72}, {}) == 0.72
     assert _resolve_gate_eval_score({"eval_score": None}, {"winner_eval_score": 0.65}) == 0.65
+
+    def _mk_proc(rc: int, out: str, err: str = "") -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(["kaggle"], rc, out, err)
+
+    with patch("dispatch.subprocess.run", return_value=_mk_proc(1, "", "404 - Not Found")):
+        assert kaggle_kernel_is_idle("user/new-kernel") is True
+    with patch("dispatch.subprocess.run", return_value=_mk_proc(0, 'user/k has status "error"')):
+        assert kaggle_kernel_is_idle("user/k") is True
+    with patch("dispatch.subprocess.run", return_value=_mk_proc(0, 'user/k has status "running"')):
+        assert kaggle_kernel_is_idle("user/k") is False
+    with patch("dispatch.subprocess.run", return_value=_mk_proc(1, "", "401 - Unauthorized")):
+        assert kaggle_kernel_is_idle("user/k") is False
 
 
 def test_merge_soar_validation_and_lora(tmp_path: Path) -> None:
@@ -114,3 +134,27 @@ def test_merge_soar_validation_and_lora(tmp_path: Path) -> None:
     u, s, vh = torch.linalg.svd(expected, full_matrices=False)
     rank2_expected = (u[:, :2] * s[:2]) @ vh[:2, :]
     assert torch.allclose(delta1, rank2_expected, atol=1e-4)
+
+    orthogonal_merge_safetensors([p1, p2], out, weights=[0.0, 1.0], trim_density=1.0)
+    m2 = safetensors_torch.load_file(str(out))
+    delta2 = m2["layer.lora_B.weight"] @ m2["layer.lora_A.weight"]
+    assert torch.allclose(delta2, b2 @ a2, atol=1e-4)
+
+
+def test_eval_benchmark_non_oracle_s1(tmp_path: Path) -> None:
+    from plugins.ttc_router import eval_benchmark
+
+    ds = tmp_path / "bench.jsonl"
+    ds.write_text('{"prompt": "1+1?", "gold": "2", "task": "math"}\n', encoding="utf-8")
+    verify_calls = [0]
+
+    def _spy_verify(pred: str, gold: str) -> bool:
+        verify_calls[0] += 1
+        return "2" in pred
+
+    with patch("plugins.ttc_router.generate_with_free_cascade", return_value=(r"\boxed{2}", "mock")), patch(
+        "plugins.ttc_router.verify_math", side_effect=_spy_verify
+    ):
+        res = eval_benchmark(ds, mode="s1", k_samples=3)
+    assert res["passed"] == 1
+    assert verify_calls[0] == 1

@@ -40,7 +40,9 @@ KAGGLE_PROFILES = {
 }
 
 _LAST_KAGGLE_PUSH: dict[str, float] = {}
+_LAST_TRIGGER_TS: dict[str, float] = {}
 KAGGLE_PUSH_COOLDOWN_SEC = 90.0
+TRIGGER_COOLDOWN_SEC = 90.0
 
 
 def set_windows_keep_awake(enable: bool) -> None:
@@ -94,10 +96,12 @@ def kaggle_kernel_is_idle(slug: str) -> bool:
         )
     except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
         return False
+    out = (res.stdout + res.stderr).upper()
+    if "404" in out or "NOT FOUND" in out:
+        return True
     if res.returncode != 0:
         return False
-    out = (res.stdout + res.stderr).upper()
-    if any(err in out for err in ("401", "403", "404", "UNAUTHORIZED", "ERROR", "EXCEPTION")):
+    if any(err in out for err in ("401", "403", "UNAUTHORIZED", "FORBIDDEN", "EXCEPTION", "TIMED OUT")):
         return False
     return not any(s in out for s in ("QUEUED", "RUNNING", "CANCELREQUESTED"))
 
@@ -140,13 +144,23 @@ def trigger_kaggle(backend: str) -> bool:
 
 
 def trigger_modal(backend: str) -> bool:
+    last_ts = _LAST_TRIGGER_TS.get(backend, 0.0)
+    if (time.monotonic() - last_ts) < TRIGGER_COOLDOWN_SEC:
+        print(f"[DISPATCH] Skip {backend}: within launch cooldown window.")
+        return False
     fn = "run_a100" if backend == "modal_a100" else "run_l4"
     print(f"[DISPATCH] Launching Modal detached worker modal_worker.py::{fn}...")
     subprocess.run(["modal", "run", "--detach", f"modal_worker.py::{fn}"], env=clean_subprocess_env(), check=True)
+    _LAST_TRIGGER_TS[backend] = time.monotonic()
     return True
 
 
 def trigger_gh_actions(job_id: str, stage: str, input_jsonl: str = "") -> bool:
+    cd_key = f"gh_actions:{job_id}"
+    last_ts = _LAST_TRIGGER_TS.get(cd_key, 0.0)
+    if (time.monotonic() - last_ts) < TRIGGER_COOLDOWN_SEC:
+        print(f"[DISPATCH] Skip gh_actions {job_id}: within launch cooldown window.")
+        return False
     repo = os.environ.get("GH_REPO", "").strip()
     if not repo or repo == "your-gh-user/ai-hub" or not re.match(r"^[\w.-]+/[\w.-]+$", repo):
         raise ValueError("GH_REPO environment variable must be set to owner/repo")
@@ -160,6 +174,7 @@ def trigger_gh_actions(job_id: str, stage: str, input_jsonl: str = "") -> bool:
         cmd.extend(["-f", f"input_jsonl={input_jsonl}"])
     print(f"[DISPATCH] Triggering GitHub Actions for {job_id} ({stage})...")
     subprocess.run(cmd, env=clean_subprocess_env(), check=True)
+    _LAST_TRIGGER_TS[cd_key] = time.monotonic()
     return True
 
 

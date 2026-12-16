@@ -57,7 +57,47 @@ def first_finish_search(
         pool.shutdown(wait=False, cancel_futures=True)
 
 
-def symbolic_moa_solve(prompt: str, timeout_s: float = 50.0, k_samples: int = 1) -> dict[str, str]:
+def _clip_draft(text: str, limit: int = 2500) -> str:
+    if len(text) <= limit:
+        return text
+    half = limit // 2 - 4
+    return text[:half] + "\n...\n" + text[-half:]
+
+
+def _s1_parallel_solve(prompt: str, task_type: str = "math", k_samples: int = 1, timeout_s: float = 90.0) -> str:
+    if k_samples <= 1:
+        return s1_budget_forcing(prompt, lambda q: generate_with_free_cascade(q)[0])
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=min(8, k_samples))
+    futs = [pool.submit(s1_budget_forcing, prompt, lambda q: generate_with_free_cascade(q)[0]) for _ in range(k_samples)]
+    samples: list[str] = []
+    try:
+        for fut in concurrent.futures.as_completed(futs, timeout=timeout_s):
+            try:
+                ans = fut.result()
+                if ans and ans.strip():
+                    samples.append(ans)
+            except Exception:
+                continue
+    except concurrent.futures.TimeoutError:
+        pass
+    finally:
+        for f in futs:
+            f.cancel()
+        pool.shutdown(wait=False, cancel_futures=True)
+    if not samples:
+        return ""
+    if task_type == "math":
+        extracted = [extract_boxed(s) for s in samples]
+        votes = Counter(a.replace(" ", "").lower() for a in extracted if a)
+        if votes:
+            top_norm, _ = votes.most_common(1)[0]
+            for s, ex in zip(samples, extracted):
+                if ex.replace(" ", "").lower() == top_norm:
+                    return s
+    return samples[0]
+
+
+def symbolic_moa_solve(prompt: str, timeout_s: float = 50.0, k_samples: int = 1, task_type: str = "math") -> dict[str, str]:
     groq_model = os.environ.get("GROQ_MODEL", "openai/gpt-oss-20b")
     or_model = os.environ.get("OPENROUTER_MODEL", "qwen/qwen3-32b:free")
     proposers: list[tuple[str, str, str, str]] = []
@@ -88,9 +128,10 @@ def symbolic_moa_solve(prompt: str, timeout_s: float = 50.0, k_samples: int = 1)
         ans, src = generate_with_free_cascade(prompt)
         return {"answer": ans, "num_proposers": "0", "aggregator": src}
 
-    extracted = [extract_boxed(d) for d in drafts]
+    has_boxed = task_type == "math" and any(r"\boxed{" in d for d in drafts)
+    extracted = [extract_boxed(d) for d in drafts] if task_type == "math" else []
     votes = Counter(a.replace(" ", "").lower() for a in extracted if a)
-    if k_samples > 1 and votes:
+    if task_type == "math" and has_boxed and k_samples > 1 and votes:
         top_norm, top_count = votes.most_common(1)[0]
         if top_count > len(drafts) / 2:
             for d, ex in zip(drafts, extracted):
@@ -104,7 +145,7 @@ def symbolic_moa_solve(prompt: str, timeout_s: float = 50.0, k_samples: int = 1)
         f"Extracted Answer Vote Tally ({len(drafts)} samples): {vote_summary}\n\n"
         "Below are representative candidate solutions. "
         "Critically verify each step, resolve disagreements, and produce one concise, accurate final answer:\n\n"
-        + "\n---\n".join(f"Expert {i + 1}:\n{d[:2500]}" for i, d in enumerate(selected_drafts))
+        + "\n---\n".join(f"Expert {i + 1}:\n{_clip_draft(d, 2500)}" for i, d in enumerate(selected_drafts))
     )
     final_ans, agg_src = generate_with_free_cascade(agg_prompt)
     return {"answer": final_ans, "num_proposers": str(len(drafts)), "aggregator": agg_src}
@@ -122,18 +163,9 @@ def eval_benchmark(input_jsonl: Path, mode: str = "moa", k_samples: int = 1) -> 
             if task_type not in ("math", "code"):
                 raise ValueError(f"Unsupported eval task: {task_type}")
             if mode == "s1":
-                if k_samples > 1:
-                    verifier = (lambda a: verify_code(a, str(row.get("test_code", "")))) if task_type == "code" else (lambda a: verify_math(a, str(row.get("gold", ""))))
-                    ans = first_finish_search(
-                        row["prompt"],
-                        lambda p: s1_budget_forcing(p, lambda q: generate_with_free_cascade(q)[0]),
-                        verifier_fn=verifier,
-                        n_parallel=k_samples,
-                    )
-                else:
-                    ans = s1_budget_forcing(row["prompt"], lambda p: generate_with_free_cascade(p)[0])
+                ans = _s1_parallel_solve(row["prompt"], task_type=task_type, k_samples=k_samples)
             else:
-                ans = symbolic_moa_solve(row["prompt"], k_samples=k_samples)["answer"]
+                ans = symbolic_moa_solve(row["prompt"], k_samples=k_samples, task_type=task_type)["answer"]
             if task_type == "code":
                 ok = verify_code(ans, str(row.get("test_code", "")))
             else:

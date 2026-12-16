@@ -65,14 +65,14 @@ function pollCommands() {
     if (hubUrl.indexOf("https://") !== 0 || !adminToken || !cmdSecret) return;
 
     var allowed = { pause: true, cancel: true, retry: true };
-    var threads = GmailApp.search('in:inbox subject:"[AI-HUB]" -subject:"[AI-HUB-ACK]" is:unread', 0, 10);
+    var threads = GmailApp.search('in:inbox "[AI-HUB-CMD]" -subject:"[AI-HUB-ACK]" is:unread', 0, 10);
 
     for (var t = 0; t < threads.length; t++) {
       var msgs = threads[t].getMessages();
       for (var m = 0; m < msgs.length; m++) {
         var msg = msgs[m];
         if (!msg.isUnread()) continue;
-        if (String(msg.getSubject() || "").indexOf("[AI-HUB-ACK]") === 0) {
+        if (String(msg.getSubject() || "").indexOf("[AI-HUB-ACK]") !== -1) {
           msg.markRead();
           continue;
         }

@@ -8,30 +8,61 @@ from pathlib import Path
 def _trim_and_orthogonalize(tensors: list, weights: list[float], trim_density: float):
     import torch
 
-    base_t = tensors[0].float()
-    acc = base_t * weights[0]
-    flat_basis = [base_t.reshape(-1)]
+    acc = torch.zeros_like(tensors[0].float())
+    flat_basis: list = []
 
-    for idx in range(1, len(tensors)):
+    for idx in range(len(tensors)):
+        if abs(weights[idx]) < 1e-12:
+            continue
         t = tensors[idx].float()
-        if trim_density == 0.0:
-            t = torch.zeros_like(t)
-        elif trim_density < 1.0:
-            flat_abs = t.abs().reshape(-1)
-            if flat_abs.numel() > 1_000_000:
-                step_s = max(1, flat_abs.numel() // 1_000_000)
-                flat_abs = flat_abs[::step_s]
-            thresh = torch.quantile(flat_abs, 1.0 - trim_density)
-            t = torch.where(t.abs() >= thresh, t, torch.zeros_like(t))
+        if flat_basis:
+            if trim_density == 0.0:
+                t = torch.zeros_like(t)
+            elif trim_density < 1.0:
+                flat_abs = t.abs().reshape(-1)
+                if flat_abs.numel() > 1_000_000:
+                    step_s = max(1, flat_abs.numel() // 1_000_000)
+                    flat_abs = flat_abs[::step_s]
+                thresh = torch.quantile(flat_abs, 1.0 - trim_density)
+                t = torch.where(t.abs() >= thresh, t, torch.zeros_like(t))
 
         vec = t.reshape(-1).clone()
         for b in flat_basis:
             denom = torch.dot(b, b)
             if denom > 1e-8:
                 vec = vec - (torch.dot(vec, b) / denom) * b
-        flat_basis.append(vec)
+        if torch.dot(vec, vec) > 1e-12:
+            flat_basis.append(vec)
         acc = acc + vec.reshape(t.shape) * weights[idx]
     return acc
+
+
+def _lora_b_key(k: str) -> str | None:
+    for a_tok, b_tok in (
+        (".lora_A.", ".lora_B."),
+        (".lora_embedding_A.", ".lora_embedding_B."),
+    ):
+        if a_tok in k:
+            return k.replace(a_tok, b_tok, 1)
+    if k.startswith("lora_A."):
+        return "lora_B." + k[len("lora_A."):]
+    if k.startswith("lora_embedding_A."):
+        return "lora_embedding_B." + k[len("lora_embedding_A."):]
+    return None
+
+
+def _lora_a_key(k: str) -> str | None:
+    for b_tok, a_tok in (
+        (".lora_B.", ".lora_A."),
+        (".lora_embedding_B.", ".lora_embedding_A."),
+    ):
+        if b_tok in k:
+            return k.replace(b_tok, a_tok, 1)
+    if k.startswith("lora_B."):
+        return "lora_A." + k[len("lora_B."):]
+    if k.startswith("lora_embedding_B."):
+        return "lora_embedding_A." + k[len("lora_embedding_B."):]
+    return None
 
 
 def orthogonal_merge_safetensors(
@@ -71,26 +102,26 @@ def orthogonal_merge_safetensors(
     for k in keys:
         if k in handled:
             continue
-        if ".lora_A." in k:
-            b_key = k.replace(".lora_A.", ".lora_B.")
-            if b_key in key_set and loaded[0][k].ndim == 2 and loaded[0][b_key].ndim == 2:
-                rank = loaded[0][k].shape[0]
-                deltas = [sd[b_key].float() @ sd[k].float() for sd in loaded]
-                merged_delta = _trim_and_orthogonalize(deltas, w, trim_density)
-                u, s, vh = torch.linalg.svd(merged_delta, full_matrices=False)
-                r_eff = min(rank, s.shape[0])
-                sqrt_s = torch.sqrt(torch.clamp(s[:r_eff], min=0.0))
-                b_new = torch.zeros_like(loaded[0][b_key], dtype=torch.float32)
-                a_new = torch.zeros_like(loaded[0][k], dtype=torch.float32)
-                b_new[:, :r_eff] = u[:, :r_eff] * sqrt_s.unsqueeze(0)
-                a_new[:r_eff, :] = sqrt_s.unsqueeze(1) * vh[:r_eff, :]
-                merged[b_key] = b_new.to(loaded[0][b_key].dtype).contiguous()
-                merged[k] = a_new.to(loaded[0][k].dtype).contiguous()
-                handled.add(k)
-                handled.add(b_key)
-                continue
+        b_key = _lora_b_key(k)
+        if b_key and b_key in key_set and loaded[0][k].ndim == 2 and loaded[0][b_key].ndim == 2 and loaded[0][b_key].shape[1] == loaded[0][k].shape[0]:
+            rank = loaded[0][k].shape[0]
+            deltas = [sd[b_key].float() @ sd[k].float() for sd in loaded]
+            merged_delta = _trim_and_orthogonalize(deltas, w, trim_density)
+            u, s, vh = torch.linalg.svd(merged_delta, full_matrices=False)
+            r_eff = min(rank, s.shape[0])
+            sqrt_s = torch.sqrt(torch.clamp(s[:r_eff], min=0.0))
+            b_new = torch.zeros_like(loaded[0][b_key], dtype=torch.float32)
+            a_new = torch.zeros_like(loaded[0][k], dtype=torch.float32)
+            b_new[:, :r_eff] = u[:, :r_eff] * sqrt_s.unsqueeze(0)
+            a_new[:r_eff, :] = sqrt_s.unsqueeze(1) * vh[:r_eff, :]
+            merged[b_key] = b_new.to(loaded[0][b_key].dtype).contiguous()
+            merged[k] = a_new.to(loaded[0][k].dtype).contiguous()
+            handled.add(k)
+            handled.add(b_key)
+            continue
 
-        if ".lora_B." in k and k.replace(".lora_B.", ".lora_A.") in key_set:
+        a_key = _lora_a_key(k)
+        if a_key and a_key in key_set and loaded[0][k].ndim == 2 and loaded[0][a_key].ndim == 2 and loaded[0][k].shape[1] == loaded[0][a_key].shape[0]:
             continue
 
         if not loaded[0][k].is_floating_point() or loaded[0][k].numel() == 0:

@@ -13,6 +13,7 @@ from huggingface_hub import HfApi
 
 def main() -> None:
     load_dotenv(".env")
+    failures: list[str] = []
     print("=== 1. ENV CHECK ===")
     for k in (
         "AI_HUB_URL",
@@ -57,6 +58,7 @@ def main() -> None:
             timeout=10,
         )
         print("  AUTH_GUARD: FAIL (accepted wrong token!)")
+        failures.append("AUTH_GUARD accepted wrong token")
     except urllib.error.HTTPError as e:
         print(f"  AUTH_GUARD: OK (rejected wrong token with HTTP {e.code})")
 
@@ -93,6 +95,7 @@ def main() -> None:
     print("  TRAIN_LOCAL_EXIT:", res.returncode)
     if res.returncode != 0:
         print("  STDERR:", res.stderr[-500:])
+        failures.append(f"train_local.py exited with {res.returncode}")
 
     st2 = json.loads(
         urllib.request.urlopen(urllib.request.Request(f"{url}/status", headers=admin_hdr), timeout=15)
@@ -101,6 +104,8 @@ def main() -> None:
     )
     match = [j for j in st2.get("recent_jobs", []) if j["job_id"] == job_id]
     print("  FINAL_JOB_STATE:", match[0] if match else "NOT_FOUND")
+    if not match or match[0].get("status") != "completed":
+        failures.append(f"smoke job status={match[0].get('status') if match else 'NOT_FOUND'}")
 
     exp = json.loads(
         urllib.request.urlopen(urllib.request.Request(f"{url}/export?project=healthcheck&format=json", headers=admin_hdr), timeout=15)
@@ -109,6 +114,8 @@ def main() -> None:
     )
     leaked = [r for r in exp.get("rows", []) if str(r.get("job_id", "")).startswith("smoke")]
     print(f"  EXPORT_SMOKE_FILTER: {'OK' if not leaked else f'FAIL ({len(leaked)} leaked)'}")
+    if leaked:
+        failures.append(f"export leaked {len(leaked)} smoke rows")
 
     print("\n=== 5. HF REPO CHECK & CLEANUP ===")
     api = HfApi(token=os.environ["HF_TOKEN"])
@@ -120,6 +127,11 @@ def main() -> None:
             api.delete_file(path_in_repo=f, repo_id=repo_id, repo_type="model")
         except Exception as exc:
             print(f"  HF_CLEANUP_WARN ({f}): {exc}")
+
+    if failures:
+        print("\nHEALTHCHECK FAILED:", "; ".join(failures))
+        sys.exit(1)
+    print("\nHEALTHCHECK PASSED")
 
 
 if __name__ == "__main__":

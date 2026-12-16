@@ -32,6 +32,7 @@ class UnslothQLoRATrainer:
         self.tokenizer: Any = None
         self.optimizer: Any = None
         self.scaler: Any = None
+        self._scaler_overflows = 0
         self.zclip = ZClipGuard()
         self.dataset: list[dict[str, str]] = []
         self.device = "cuda"
@@ -56,6 +57,11 @@ class UnslothQLoRATrainer:
         state_blob = self._torch_load_cpu(opt_path)
         if isinstance(state_blob, dict) and "optimizer" in state_blob:
             self.optimizer.load_state_dict(state_blob["optimizer"])
+            if "scaler" in state_blob and self.scaler is not None and self.scaler.is_enabled():
+                try:
+                    self.scaler.load_state_dict(state_blob["scaler"])
+                except Exception:
+                    pass
             if "rng_cpu" in state_blob:
                 try:
                     torch.set_rng_state(state_blob["rng_cpu"])
@@ -120,7 +126,8 @@ class UnslothQLoRATrainer:
             self.using_peft_fallback = True
             try:
                 from liger_kernel.transformers import apply_liger_kernel_to_qwen2
-                if "qwen" in model_id.lower():
+                low_mid = model_id.lower()
+                if "qwen2" in low_mid and "vl" not in low_mid and "qwen3" not in low_mid:
                     apply_liger_kernel_to_qwen2()
             except Exception:
                 pass
@@ -131,7 +138,7 @@ class UnslothQLoRATrainer:
             base = AutoModelForCausalLM.from_pretrained(
                 model_id,
                 torch_dtype=fallback_dtype,
-                device_map="auto" if self.device == "cuda" else None,
+                device_map={"": self.device} if self.device == "cuda" else None,
             )
             is_kbit = bool(getattr(base, "is_loaded_in_4bit", False) or getattr(base, "is_loaded_in_8bit", False))
             if is_kbit:
@@ -234,14 +241,26 @@ class UnslothQLoRATrainer:
             self.scaler.unscale_(self.optimizer)
 
         gnorm = float(torch.nn.utils.clip_grad_norm_(self.model.parameters(), 1.0))
+        scaler_active = bool(self.scaler is not None and self.scaler.is_enabled())
+        if scaler_active and math.isfinite(total_loss) and not math.isfinite(gnorm):
+            self._scaler_overflows += 1
+            if self._scaler_overflows > 20:
+                self.optimizer.zero_grad(set_to_none=True)
+                self.scaler.update()
+                raise RuntimeError(f"Repeated FP16 GradScaler overflow at step {step}: loss={total_loss}")
+            self.scaler.step(self.optimizer)
+            self.scaler.update()
+            return total_loss, 0.0
+
+        self._scaler_overflows = 0
         ok, z_score = self.zclip.check(gnorm)
         if not ok or not math.isfinite(total_loss):
             self.optimizer.zero_grad(set_to_none=True)
-            if self.scaler is not None and self.scaler.is_enabled():
+            if scaler_active:
                 self.scaler.update()
             raise RuntimeError(f"Pre-step ZClip guardrail trip at step {step}: loss={total_loss}, gnorm={gnorm}, z={z_score:.2f}")
 
-        if self.scaler is not None and self.scaler.is_enabled():
+        if scaler_active:
             self.scaler.step(self.optimizer)
             self.scaler.update()
         else:
@@ -265,6 +284,8 @@ class UnslothQLoRATrainer:
             }
             if torch.cuda.is_available():
                 blob["rng_cuda"] = torch.cuda.get_rng_state()
+            if self.scaler is not None and self.scaler.is_enabled():
+                blob["scaler"] = self.scaler.state_dict()
             torch.save(blob, str(opt_path))
             meta["opt_sha256"] = sha256_file(opt_path)
 

@@ -88,10 +88,12 @@ npx wrangler login
 
 1. Mở [script.google.com](https://script.google.com) → **New project**.
 2. Xóa code mặc định, dán toàn bộ nội dung file `apps_script_bridge.gs` vào.
-3. Vào **Project Settings (bánh răng) → Script Properties → Add script property**, thêm 3 biến:
+3. Vào **Project Settings (bánh răng) → Script Properties → Add script property**, thêm 4 biến:
    - `WEBHOOK_SECRET`: trùng với `ALERT_WEBHOOK_SECRET` ở Bước 3.
+   - `CMD_SECRET`: bí mật xác thực lệnh email (có thể đặt trùng hoặc riêng với `WEBHOOK_SECRET`).
    - `AI_HUB_URL`: URL Cloudflare Worker ở Bước 3.
    - `AI_HUB_ADMIN_TOKEN`: trùng với `HUB_ADMIN_TOKEN` ở Bước 3.
+   Khi gửi lệnh điều khiển qua Gmail tới chính bạn, chèn `[AI-HUB-CMD] {"action":"pause","job_id":"...","secret":"<CMD_SECRET>"}` vào nội dung email.
 4. Nhấn **Deploy → New deployment → Web app**:
    - **Execute as:** `Me`
    - **Who has access:** `Anyone`
@@ -171,7 +173,7 @@ Lệnh này sẽ tự động kiểm tra: đủ 10 biến `.env`, biên dịch t
    - `KAGGLE_API_TOKEN` (nội dung file `access_token` của Kaggle)
    - `MODAL_TOKEN_ID` (lấy trong `~/.modal.toml`)
    - `MODAL_TOKEN_SECRET` (lấy trong `~/.modal.toml`)
-3. Vào tab **Actions → AI-Hub Cloud Auto-Dispatcher → Run workflow** để chạy thử. Khi báo xanh (`success`), hệ thống sẽ tự động quét và điều phối job mỗi 30 phút 24/7.
+3. Chạy điều phối cloud bằng `python dispatch.py --cloud-only` (hoặc tạo scheduled workflow cron 30 phút gọi lệnh này trong `.github/workflows/`).
 
 ---
 
