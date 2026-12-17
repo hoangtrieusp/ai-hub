@@ -181,7 +181,8 @@ def run_resilient_job(
 ) -> None:
     is_master = os.environ.get("RANK", "0") == "0"
     if backend == "local_4060":
-        check_local_vram_gb(5.5)
+        min_vram = float(os.environ.get("LOCAL_MIN_VRAM_GB") or "5.5")
+        check_local_vram_gb(min_vram)
 
     hub = HubClient(os.environ["AI_HUB_URL"], os.environ["AI_HUB_WORKER_TOKEN"])
     if not is_master:

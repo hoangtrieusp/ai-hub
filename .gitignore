@@ -29,3 +29,4 @@ Thumbs.db
 .idea/
 kaggle_*/worker_wrapper.py
 kaggle_*/engines/
+kaggle_*/bundled_run.py

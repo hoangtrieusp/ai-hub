@@ -1,6 +1,6 @@
 # AI-Hub
 
-Hệ thống điều phối huấn luyện AI, tạo dữ liệu và nghiên cứu tự động đa nền tảng với chi phí **$0/tháng** (100% Free-Tier). Hệ thống kết hợp GPU cục bộ (RTX 4060) với hạ tầng cloud miễn phí (Cloudflare Worker/D1, Hugging Face Hub Xet, Kaggle T4/TPU, Modal L4/A100, GitHub Actions và Gmail `[AI-HUB]`), tự động lưu checkpoint và chuyển máy khi bị ngắt — **hoạt động 24/7 ngay cả khi tắt máy tính cá nhân**.
+Hệ thống điều phối huấn luyện AI, tạo dữ liệu và nghiên cứu tự động đa nền tảng với chi phí **$0/tháng** (100% Free-Tier). Hệ thống kết hợp GPU cục bộ (GPU cục bộ 8GB+ VRAM) với hạ tầng cloud miễn phí (Cloudflare Worker/D1, Hugging Face Hub Xet, Kaggle T4/TPU, Modal L4/A100, GitHub Actions và Gmail `[AI-HUB]`), tự động lưu checkpoint và chuyển máy khi bị ngắt — **hoạt động 24/7 ngay cả khi tắt máy tính cá nhân**.
 
 ---
 
@@ -182,7 +182,7 @@ Lệnh này sẽ tự động kiểm tra: đủ 10 biến `.env`, biên dịch t
 ### Điều phối & theo dõi
 
 ```bash
-# Chạy điều phối trên PC (tận dụng RTX 4060 + cloud, tự giữ máy không sleep)
+# Chạy điều phối trên PC (tận dụng GPU cục bộ 8GB+ VRAM + cloud, tự giữ máy không sleep)
 python dispatch.py --loop 60
 
 # Chặn job train nếu điểm eval dưới ngưỡng
@@ -229,3 +229,8 @@ python engines/auto_research.py promote --project nckh-demo --study st1 --target
 - **HTTP 403 khi gọi `*.workers.dev`:** Cloudflare WAF chặn `User-Agent` mặc định của Python `urllib`. Tất cả script trong repo đã gắn sẵn header `User-Agent: AI-Hub-.../2.0`.
 - **PowerShell báo lỗi với `&&`:** Windows PowerShell 5.1 không hỗ trợ `&&`, hãy dùng `;` hoặc chạy từng lệnh riêng.
 - **Kaggle báo kernel đang `RUNNING` hoặc kẹt:** Chờ phiên cũ kết thúc hoặc hủy thủ công trên Kaggle Kernels; `dispatch.py` tự bỏ qua để tránh đẩy trùng.
+
+## Cấu hình GPU cục bộ & Cộng tác
+- Backend cục bộ dùng mã định danh `local_4060` để tương thích D1, hỗ trợ mọi card NVIDIA **8GB+ VRAM** (hoặc tùy chỉnh ngưỡng trống qua `LOCAL_MIN_VRAM_GB` trong `.env`, mặc định `5.5`).
+- Cộng tác viên chỉ cần đặt `KAGGLE_T4_SLUG` / `KAGGLE_TPU_SLUG` trong `.env` riêng, không cần sửa trực tiếp `dispatch.py`.
+- Xem quy trình tạo nhánh, kiểm thử và gửi Pull Request tại [`CONTRIBUTING.md`](CONTRIBUTING.md).

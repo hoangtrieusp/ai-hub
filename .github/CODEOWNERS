@@ -1,0 +1,4 @@
+# Mọi Pull Request vào main (đặc biệt workflows và cloudflare) cần chủ repo duyệt
+* @hoangtrieusp
+/.github/ @hoangtrieusp
+/cloudflare/ @hoangtrieusp

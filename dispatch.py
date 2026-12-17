@@ -28,7 +28,7 @@ except ImportError:
 KAGGLE_PROFILES = {
     "kaggle_t4": {
         "dir": "kaggle_t4",
-        "id": "tyonesp/ai-hub-worker-t4",
+        "id": os.environ.get("KAGGLE_T4_SLUG", "tyonesp/ai-hub-worker-t4"),
         "title": "ai-hub-worker-t4",
         "enable_gpu": True,
         "enable_tpu": False,
@@ -36,7 +36,7 @@ KAGGLE_PROFILES = {
     },
     "kaggle_tpu": {
         "dir": "kaggle_tpu",
-        "id": "tyonesp/ai-hub-worker-tpu",
+        "id": os.environ.get("KAGGLE_TPU_SLUG", "tyonesp/ai-hub-worker-tpu"),
         "title": "ai-hub-worker-tpu",
         "enable_gpu": False,
         "enable_tpu": True,
@@ -249,7 +249,7 @@ def trigger_local_4060(job_id: str | None = None) -> bool:
         try:
             pid = int(lock_file.read_text(encoding="utf-8").strip())
             if _pid_alive(pid):
-                print(f"[DISPATCH] Local RTX 4060 already busy (PID {pid}).")
+                print(f"[DISPATCH] Local GPU (8GB+ VRAM) already busy (PID {pid}).")
                 return False
         except Exception:
             pass
@@ -257,7 +257,7 @@ def trigger_local_4060(job_id: str | None = None) -> bool:
     try:
         fd = os.open(str(lock_file), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
     except FileExistsError:
-        print("[DISPATCH] Local RTX 4060 lock already held.")
+        print("[DISPATCH] Local GPU (8GB+ VRAM) lock already held.")
         return False
     log_dir = REPO_ROOT / "logs"
     log_dir.mkdir(parents=True, exist_ok=True)
@@ -265,7 +265,7 @@ def trigger_local_4060(job_id: str | None = None) -> bool:
     cmd = [sys.executable, str(REPO_ROOT / "train_local.py")]
     if job_id:
         cmd.extend(["--job-id", job_id])
-    print(f"[DISPATCH] Starting local RTX 4060 worker subprocess (log: {log_path})...")
+    print(f"[DISPATCH] Starting local GPU (8GB+ VRAM) worker subprocess (log: {log_path})...")
     popen_kwargs: dict[str, Any] = {"cwd": REPO_ROOT, "env": clean_subprocess_env(), "stdin": subprocess.DEVNULL}
     if os.name == "nt":
         popen_kwargs["creationflags"] = 0x00000200
