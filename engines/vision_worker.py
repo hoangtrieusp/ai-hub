@@ -24,7 +24,11 @@ try:
 except ImportError:
     pass
 
-from huggingface_hub import HfApi, hf_hub_download
+try:
+    from huggingface_hub import HfApi, hf_hub_download
+except ImportError:
+    HfApi = None  # type: ignore[assignment]
+    hf_hub_download = None  # type: ignore[assignment]
 from worker_wrapper import run_resilient_job
 
 

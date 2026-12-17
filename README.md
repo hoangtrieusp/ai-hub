@@ -258,6 +258,44 @@ python engines/auto_research.py promote --project nckh-demo --study st1 --target
 - Cộng tác viên chỉ cần đặt `KAGGLE_T4_SLUG` / `KAGGLE_TPU_SLUG` trong `.env` riêng, không cần sửa trực tiếp `dispatch.py`.
 - Xem quy trình tạo nhánh, kiểm thử và gửi Pull Request tại [`CONTRIBUTING.md`](CONTRIBUTING.md).
 
+## Kết nối & Trao đổi với Chatbot / AI Agents (Gemini, ChatGPT, Claude...)
+
+AI-Hub được thiết kế để các chatbot và AI agent (Gemini, ChatGPT, Claude, Cursor, Windsurf, n8n, LangChain...) có thể tự động gửi job train/eval, đọc kết quả, phân tích metric và điều phối nghiên cứu. **Không bắt buộc phải có MCP** — bạn có thể chọn 1 trong 3 cách kết nối sau tùy nền tảng:
+
+| Nhu cầu / Nền tảng | Cách kết nối | Có cần MCP không? |
+|---|---|---|
+| **ChatGPT (Custom GPT Actions), Gemini Function Calling, Claude Tool Use, n8n, LangChain** | Gọi trực tiếp **HTTP REST API** của Cloudflare Worker | **Không cần MCP** |
+| **Gemini kết nối Gmail / Điều khiển từ xa qua điện thoại** | Qua **Gmail Bridge** (`apps_script_bridge.gs`) | **Không cần MCP** |
+| **Claude Desktop, Cursor, Gemini CLI, Desktop Commander** (muốn AI tự đọc/sửa code, chạy CLI local, theo dõi log) | Chạy trực tiếp **CLI / MCP** trên máy cá nhân | **Tùy chọn (khuyên dùng nếu muốn AI thao tác sâu trên repo)** |
+
+### Cách 1: Gọi HTTP REST API trực tiếp (Không cần MCP)
+Mọi agent hỗ trợ gọi HTTP/OpenAPI chỉ cần dùng `AI_HUB_URL` và header `Authorization: Bearer <AI_HUB_ADMIN_TOKEN>`:
+- `POST /jobs` — tạo job mới (`train`, `eval`, `data_prep`, `proxy_search`, `merge`) kèm `config`
+- `GET /status` — kiểm tra trạng thái hàng đợi, tiến độ job và hạn mức quota của từng backend
+- `POST /command` — điều khiển job (`pause`, `resume`, `cancel`, `retry`, `status`)
+- `GET /export?format=json|md|csv|tex` — trích xuất bảng kết quả thực nghiệm (JSON/Markdown/CSV/LaTeX) để chatbot phân tích và đề xuất bước tiếp theo
+
+```bash
+curl -H "Authorization: Bearer $AI_HUB_ADMIN_TOKEN" "$AI_HUB_URL/status"
+curl -H "Authorization: Bearer $AI_HUB_ADMIN_TOKEN" "$AI_HUB_URL/export?format=md"
+```
+
+### Cách 2: Trao đổi qua Gmail Bridge (Không cần MCP)
+Phù hợp cho các chatbot có quyền đọc/gửi Gmail (ví dụ Gemini kết nối Google Workspace) hoặc khi bạn muốn điều khiển từ xa mà không cần mở terminal:
+- **Nhận kết quả tự động:** Worker gửi báo cáo tiến độ, cảnh báo lỗi và kết quả đánh giá về Gmail với tiêu đề `[AI-HUB-NOTIFY] ...` để chatbot đọc và tóm tắt/đánh giá.
+- **Gửi lệnh điều khiển:** Gửi email từ chính tài khoản chủ sở hữu với nội dung chứa khối lệnh:
+  ```text
+  [AI-HUB-CMD] {"action": "status", "secret": "<CMD_SECRET>"}
+  ```
+  *(Hỗ trợ các action: `status`, `pause`, `resume`, `cancel`, `retry`; kèm `"job_id"` nếu tác động lên một job cụ thể.)*
+
+### Cách 3: Tích hợp qua CLI / MCP Agent (Tùy chọn)
+Khi kết nối AI agent có quyền chạy terminal/MCP (như Desktop Commander, Claude Desktop, Cursor, Gemini CLI), agent có thể vận hành trọn vòng lặp nghiên cứu trực tiếp trên repo:
+- Điều phối job: `python dispatch.py --once` hoặc `python dispatch.py --watch`
+- Gửi job Vision: `python submit_vision.py ...`
+- Chạy vòng lặp tự động tìm siêu tham số & đánh giá: `python engines/auto_research.py ...`
+- Đọc log, sửa code, chạy `python -m pytest -q tests` và mở Pull Request theo quy trình chuẩn.
+
 ## Bản quyền, Ghi nguồn & Chống đạo văn (License, Attribution & Citation)
 
 - **Bản quyền (Copyright):** © 2026 [Hoàng Triều (@hoangtrieusp)](https://github.com/hoangtrieusp). Phát hành theo giấy phép **Apache License 2.0** (`SPDX-License-Identifier: Apache-2.0`). Xem đầy đủ tại [`LICENSE`](LICENSE) và [`NOTICE`](NOTICE).

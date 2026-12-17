@@ -15,7 +15,11 @@ try:
     from dotenv import load_dotenv
 except ImportError:
     def load_dotenv(*_a, **_kw): return False
-from huggingface_hub import HfApi, snapshot_download
+try:
+    from huggingface_hub import HfApi, snapshot_download
+except ImportError:
+    HfApi = None  # type: ignore[assignment]
+    snapshot_download = None  # type: ignore[assignment]
 
 REPO_ROOT = Path(__file__).resolve().parent
 load_dotenv(REPO_ROOT / ".env")
