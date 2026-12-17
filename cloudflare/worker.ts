@@ -11,7 +11,39 @@ const SAFE_ID_RE = /^[a-zA-Z0-9._-]{1,64}$/;
 const VALID_CKPT_TYPES = new Set(["lora_only", "full_state", "dataset", "merged", "gguf", "control_vector", "eval"]);
 
 function isSafeId(val: string): boolean {
-  return SAFE_ID_RE.test(val) && !val.includes("..");
+  return SAFE_ID_RE.test(val) && val !== "." && !val.includes("..");
+}
+
+function safeFiniteReal(val: unknown): number | null {
+  if (val === null || val === undefined || typeof val === "boolean" || Array.isArray(val) || (typeof val === "string" && val.trim() === "")) {
+    return null;
+  }
+  const n = Number(val);
+  return Number.isFinite(n) ? n : null;
+}
+
+function extractSafeR2Key(uri: string, jobId: string): string | null {
+  const m = /^r2:\/\/[^/]+\/(.+)$/.exec(uri);
+  if (!m) return null;
+  const key = m[1];
+  if (!key.startsWith(`${jobId}/`) || key.includes("..") || key.includes("\\")) return null;
+  return key;
+}
+
+function texEsc(v: unknown): string {
+  const map: Record<string, string> = {
+    "\\": "\\textbackslash{}",
+    "{": "\\{",
+    "}": "\\}",
+    "^": "\\textasciicircum{}",
+    "~": "\\textasciitilde{}",
+    "_": "\\_",
+    "%": "\\%",
+    "&": "\\&",
+    "#": "\\#",
+    "$": "\\$",
+  };
+  return String(v ?? "-").replace(/[\\{}^~_%&#$]/g, (c) => map[c] ?? c);
 }
 const SHA256_RE = /^[a-f0-9]{64}$/i;
 const VALID_STAGES = new Set(["data_prep", "proxy_search", "train", "eval", "merge", "steer"]);
@@ -180,15 +212,16 @@ export default {
       const project = String(body.project ?? "");
       const stage = String(body.stage ?? "train");
       const targetBackend = String(body.target_backend ?? "");
-      const fallbackBackend = body.fallback_backend != null ? String(body.fallback_backend) : null;
+      const rawFallback = body.fallback_backend != null ? String(body.fallback_backend).trim() : "";
+      const fallbackBackend = rawFallback !== "" ? rawFallback : null;
 
-      if (!SAFE_ID_RE.test(jobId) || !SAFE_ID_RE.test(project)) {
+      if (!isSafeId(jobId) || !isSafeId(project)) {
         return json({ error: "Invalid job_id or project" }, 400);
       }
-      if (body.study_id != null && (typeof body.study_id !== "string" || !SAFE_ID_RE.test(body.study_id))) {
+      if (body.study_id != null && (typeof body.study_id !== "string" || !isSafeId(body.study_id))) {
         return json({ error: "Invalid study_id" }, 400);
       }
-      if (body.parent_job_id != null && (typeof body.parent_job_id !== "string" || !SAFE_ID_RE.test(body.parent_job_id))) {
+      if (body.parent_job_id != null && (typeof body.parent_job_id !== "string" || !isSafeId(body.parent_job_id))) {
         return json({ error: "Invalid parent_job_id" }, 400);
       }
       if (body.parent_job_id === jobId) {
@@ -198,7 +231,7 @@ export default {
         if (
           !Array.isArray(body.parent_job_ids) ||
           body.parent_job_ids.length > 50 ||
-          !body.parent_job_ids.every((id: unknown) => typeof id === "string" && SAFE_ID_RE.test(id) && id !== jobId)
+          !body.parent_job_ids.every((id: unknown) => typeof id === "string" && isSafeId(id) && id !== jobId)
         ) {
           return json({ error: "Invalid parent_job_ids" }, 400);
         }
@@ -299,7 +332,18 @@ export default {
           );
         }
       }
-      await env.DB.batch(stmts);
+      try {
+        await env.DB.batch(stmts);
+      } catch (err: unknown) {
+        const msg = String(err ?? "");
+        if (/UNIQUE|PRIMARY KEY/i.test(msg)) {
+          return json({ error: "job_id_already_exists" }, 409);
+        }
+        if (/FOREIGN KEY|CHECK constraint/i.test(msg)) {
+          return json({ error: "constraint_violation" }, 400);
+        }
+        throw err;
+      }
       return json({ status: "queued", job_id: jobId, ace_warnings: lessons.results });
     }
 
@@ -310,7 +354,7 @@ export default {
       if (!VALID_BACKENDS.has(backend) || !workerId) {
         return json({ error: "Invalid backend or worker_instance_id" }, 400);
       }
-      if (requestedJobId !== null && !SAFE_ID_RE.test(requestedJobId)) {
+      if (requestedJobId !== null && !isSafeId(requestedJobId)) {
         return json({ error: "Invalid job_id" }, 400);
       }
       await refreshExpiredQuotas(env.DB);
@@ -437,20 +481,18 @@ export default {
         ).bind(elapsed, costCents, usedBackend, jobId, workerId),
       ];
 
-      if (body.loss != null || body.grad_norm != null || body.lr != null || body.vram_mb != null || body.tokens_per_sec != null) {
+      const tLoss = safeFiniteReal(body.loss);
+      const tGrad = safeFiniteReal(body.grad_norm);
+      const tLr = safeFiniteReal(body.lr);
+      const tVram = body.vram_mb != null ? safeInt(body.vram_mb, -1, 0, 1048576) : null;
+      const tVramClean = tVram !== null && tVram >= 0 ? tVram : null;
+      const tTps = safeFiniteReal(body.tokens_per_sec);
+      if (tLoss !== null || tGrad !== null || tLr !== null || tVramClean !== null || tTps !== null) {
         stmts.push(
           env.DB.prepare(
             `INSERT INTO telemetry (job_id, step, loss, grad_norm, lr, vram_mb, tokens_per_sec)
              VALUES (?, ?, ?, ?, ?, ?, ?)`
-          ).bind(
-            jobId,
-            step,
-            body.loss ?? null,
-            body.grad_norm ?? null,
-            body.lr ?? null,
-            body.vram_mb ?? null,
-            body.tokens_per_sec ?? null
-          )
+          ).bind(jobId, step, tLoss, tGrad, tLr, tVramClean, tTps)
         );
       }
       await env.DB.batch(stmts);
@@ -484,14 +526,22 @@ export default {
       if (!SHA256_RE.test(sha) || !(uri.startsWith("hf://") || uri.startsWith("r2://") || uri.startsWith("kaggle://"))) {
         return json({ error: "Invalid sha256 or storage_uri" }, 400);
       }
-      if (uri.startsWith("r2://") && !/^r2:\/\/[^/]+\//.test(uri)) {
-        return json({ error: "Invalid r2 storage_uri" }, 400);
-      }
-      if (uri.startsWith("r2://") && !uri.replace(/^r2:\/\/[^/]+\//, "").startsWith(`${jobId}/`)) {
-        return json({ error: "r2 storage_uri must be scoped under job_id/" }, 400);
+      if (uri.startsWith("r2://") && extractSafeR2Key(uri, jobId) === null) {
+        return json({ error: "Invalid or out-of-scope r2 storage_uri" }, 400);
       }
       if (!workerId) {
         return json({ error: "Missing worker_instance_id" }, 400);
+      }
+      let datasetLen: number | null = null;
+      if (body.dataset_len != null) {
+        datasetLen = safeInt(body.dataset_len, -1, 0, 1000000000000);
+        if (datasetLen < 0) return json({ error: "Invalid dataset_len" }, 400);
+      }
+      let datasetSha: string | null = null;
+      if (body.dataset_sha256 != null && String(body.dataset_sha256).trim() !== "") {
+        const ds = String(body.dataset_sha256).trim();
+        if (!SHA256_RE.test(ds)) return json({ error: "Invalid dataset_sha256" }, 400);
+        datasetSha = ds;
       }
 
       const jobRow = await env.DB.prepare(
@@ -500,18 +550,20 @@ export default {
         .bind(jobId)
         .first<{ status: string; worker_instance_id: string | null; running_backend: string | null }>();
 
-      if (!jobRow || jobRow.worker_instance_id !== workerId || jobRow.status !== "running") {
+      const ckptAllowedStatuses = new Set(["running", "paused", "cancelled", "pruned"]);
+      if (!jobRow || jobRow.worker_instance_id !== workerId || !ckptAllowedStatuses.has(jobRow.status)) {
         return json({ ok: false, error: "stale_or_reaped_worker" }, 409);
       }
       const tier = uri.startsWith("r2://") ? "r2" : uri.startsWith("kaggle://") ? "kaggle" : "hf_xet";
-      const valLoss = typeof body.val_loss === "number" && Number.isFinite(body.val_loss) ? body.val_loss : null;
+      const valLoss = safeFiniteReal(body.val_loss);
+      const gradNorm = safeFiniteReal(body.grad_norm);
 
       const ckptStmts: D1PreparedStatement[] = [
         env.DB.prepare(
           `INSERT OR IGNORE INTO checkpoints
              (ckpt_id, job_id, step, ckpt_type, tier, storage_uri, sha256, size_bytes, data_cursor_seed, data_cursor_idx, dataset_len, dataset_sha256, val_loss, grad_norm, is_best, metrics_json, backend_used)
            SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?
-           WHERE EXISTS (SELECT 1 FROM jobs WHERE job_id = ? AND worker_instance_id = ? AND status = 'running')`
+           WHERE EXISTS (SELECT 1 FROM jobs WHERE job_id = ? AND worker_instance_id = ? AND status IN ('running', 'paused', 'cancelled', 'pruned'))`
         ).bind(
           ckptId,
           jobId,
@@ -523,10 +575,10 @@ export default {
           safeInt(body.size_bytes, 0, 0, 1099511627776),
           safeInt(body.data_cursor_seed, 42, 0, 2147483647),
           safeInt(body.data_cursor_idx, 0, 0, 2147483647),
-          body.dataset_len ?? null,
-          body.dataset_sha256 ?? null,
+          datasetLen,
+          datasetSha,
           valLoss,
-          typeof body.grad_norm === "number" && Number.isFinite(body.grad_norm) ? body.grad_norm : null,
+          gradNorm,
           body.metrics_json ? JSON.stringify(body.metrics_json) : null,
           jobRow.running_backend ?? String(body.backend_used ?? "unknown"),
           jobId,
@@ -535,22 +587,35 @@ export default {
         env.DB.prepare(
           `UPDATE checkpoints
            SET is_best = CASE
-             WHEN val_loss IS NOT NULL AND val_loss = (SELECT MIN(c2.val_loss) FROM checkpoints c2 WHERE c2.job_id = ? AND c2.val_loss IS NOT NULL) THEN 1
+             WHEN ckpt_id = (
+               SELECT c2.ckpt_id FROM checkpoints c2
+               WHERE c2.job_id = ? AND c2.tier != 'deleted' AND c2.val_loss IS NOT NULL
+               ORDER BY c2.val_loss ASC, c2.step DESC, c2.ckpt_id DESC
+               LIMIT 1
+             ) THEN 1
              ELSE 0
            END
-           WHERE job_id = ? AND EXISTS (SELECT 1 FROM jobs WHERE job_id = ? AND worker_instance_id = ? AND status = 'running')`
+           WHERE job_id = ? AND EXISTS (SELECT 1 FROM jobs WHERE job_id = ? AND worker_instance_id = ? AND status IN ('running', 'paused', 'cancelled', 'pruned'))`
         ).bind(jobId, jobId, jobId, workerId),
         env.DB.prepare(
           `UPDATE jobs
            SET current_step = MAX(current_step, ?),
-               best_val_loss = (SELECT MIN(c.val_loss) FROM checkpoints c WHERE c.job_id = ? AND c.val_loss IS NOT NULL),
+               best_val_loss = (SELECT MIN(c.val_loss) FROM checkpoints c WHERE c.job_id = ? AND c.tier != 'deleted' AND c.val_loss IS NOT NULL),
                updated_at = unixepoch()
-           WHERE job_id = ? AND worker_instance_id = ? AND status = 'running'`
+           WHERE job_id = ? AND worker_instance_id = ? AND status IN ('running', 'paused', 'cancelled', 'pruned')`
         ).bind(step, jobId, jobId, workerId),
       ];
       const ckptBatchRes = await env.DB.batch(ckptStmts);
       const insertedRows = Number(ckptBatchRes[0]?.meta?.changes ?? 0);
       if (insertedRows === 0) {
+        const existing = await env.DB.prepare(
+          `SELECT sha256, is_best FROM checkpoints WHERE job_id = ? AND ckpt_id = ?`
+        )
+          .bind(jobId, ckptId)
+          .first<{ sha256: string; is_best: number }>();
+        if (existing && existing.sha256 === sha) {
+          return json({ committed: true, idempotent: true, ckpt_id: ckptId, is_best: existing.is_best === 1 });
+        }
         return json({ committed: false, error: "checkpoint_conflict_or_stale_worker" }, 409);
       }
       const bestRow = await env.DB.prepare(
@@ -567,7 +632,8 @@ export default {
           .bind(jobId)
           .all<{ ckpt_id: string; storage_uri: string }>();
         for (const row of oldR2.results ?? []) {
-          const key = row.storage_uri.replace(/^r2:\/\/[^/]+\//, "");
+          const key = extractSafeR2Key(row.storage_uri, jobId);
+          if (!key) continue;
           await env.BUCKET.delete(key);
           await env.DB.prepare(`UPDATE checkpoints SET tier = 'deleted' WHERE ckpt_id = ?`)
             .bind(row.ckpt_id)
@@ -666,11 +732,11 @@ export default {
             ? "nan_spike"
             : "regression";
           await env.DB.prepare(
-            `INSERT INTO ace_memory (lesson_id, model_family, backend, outcome, config_signature, lesson_summary)
+            `INSERT OR IGNORE INTO ace_memory (lesson_id, model_family, backend, outcome, config_signature, lesson_summary)
              VALUES (?, ?, ?, ?, ?, ?)`
           )
             .bind(
-              `${jobId}-${Date.now()}`,
+              `${jobId}-${crypto.randomUUID()}`,
               sanitizeUntrusted(body.model_family, 64),
               usedBackend,
               memOutcome,
@@ -761,7 +827,7 @@ export default {
       } catch {
         return json({ error: "Invalid job_id encoding" }, 400);
       }
-      if (!SAFE_ID_RE.test(jobId)) {
+      if (!isSafeId(jobId)) {
         return json({ error: "Invalid job_id" }, 400);
       }
       const job = await env.DB.prepare(`SELECT * FROM jobs WHERE job_id = ?`).bind(jobId).first();
@@ -828,8 +894,8 @@ export default {
         const aggRows = Array.from(groups.entries())
           .slice(0, 200)
           .map(([trial_id, grp]) => {
-            const losses = grp.map((x) => x.best_val_loss).filter((v): v is number => typeof v === "number");
-            const evals = grp.map((x) => x.eval_score).filter((v): v is number => typeof v === "number");
+            const losses = grp.map((x) => x.best_val_loss).filter((v): v is number => typeof v === "number" && Number.isFinite(v));
+            const evals = grp.map((x) => x.eval_score).filter((v): v is number => typeof v === "number" && Number.isFinite(v));
             const ls = meanStd(losses);
             const es = meanStd(evals);
             return {
@@ -847,7 +913,6 @@ export default {
             };
           });
         if (fmt === "tex") {
-          const texEsc = (v: unknown) => String(v ?? "-").replace(/([_%&#$])/g, "\\$1");
           const lines = [
             "\\begin{tabular}{lcccc}",
             "\\toprule",
@@ -887,7 +952,6 @@ export default {
       }
 
       if (fmt === "tex") {
-        const texEsc = (v: unknown) => String(v ?? "-").replace(/([_%&#$])/g, "\\$1");
         const lines = [
           "\\begin{tabular}{lccccc}",
           "\\toprule",
@@ -989,12 +1053,12 @@ export default {
              updated_at = unixepoch()
          WHERE status IN ('paused', 'pruned', 'cancelled')
            AND worker_instance_id IS NOT NULL
-           AND COALESCE(last_heartbeat_at, updated_at) < unixepoch() - 300`
+           AND MAX(COALESCE(last_heartbeat_at, 0), COALESCE(updated_at, 0)) < unixepoch() - 300`
       ),
       env.DB.prepare(
         `UPDATE backend_quotas
          SET active_sessions = (
-           SELECT COUNT(*) FROM jobs WHERE jobs.running_backend = backend_quotas.backend AND jobs.status = 'running' AND jobs.worker_instance_id IS NOT NULL
+           SELECT COUNT(*) FROM jobs WHERE jobs.running_backend = backend_quotas.backend AND jobs.worker_instance_id IS NOT NULL
          ),
          updated_at = unixepoch()`
       ),

@@ -12,15 +12,16 @@ import subprocess
 import sys
 import time
 import urllib.parse
-import urllib.parse
 import urllib.request
 import zipfile
 from pathlib import Path
 from typing import Any
 
+REPO_ROOT = Path(__file__).resolve().parent
+
 try:
     from dotenv import load_dotenv
-    load_dotenv()
+    load_dotenv(REPO_ROOT / ".env")
 except ImportError:
     pass
 
@@ -134,7 +135,15 @@ def _build_kaggle_bundle(kdir: Path, entry_script: Path, deps: list[tuple[Path, 
         "if str(_BUNDLE_DIR) not in sys.path:\n"
         "    sys.path.insert(0, str(_BUNDLE_DIR))\n\n"
     )
-    (kdir / bundle_name).write_text(bootstrap + entry_code, encoding="utf-8")
+    future_lines, body_lines = [], []
+    for ln in entry_code.splitlines(keepends=True):
+        if ln.startswith("from __future__ import ") and not body_lines:
+            future_lines.append(ln)
+        else:
+            body_lines.append(ln)
+    bundled_src = "".join(future_lines) + bootstrap + "".join(body_lines)
+    compile(bundled_src, bundle_name, "exec")
+    (kdir / bundle_name).write_text(bundled_src, encoding="utf-8")
     return bundle_name
 
 
@@ -180,7 +189,14 @@ def trigger_modal(backend: str) -> bool:
         return False
     fn = "run_a100" if backend == "modal_a100" else "run_l4"
     print(f"[DISPATCH] Launching Modal detached worker modal_worker.py::{fn}...")
-    subprocess.run(["modal", "run", "--detach", f"modal_worker.py::{fn}"], env=clean_subprocess_env(), check=True, timeout=120)
+    subprocess.run(
+        ["modal", "run", "--detach", f"modal_worker.py::{fn}"],
+        cwd=REPO_ROOT,
+        env=clean_subprocess_env(),
+        stdin=subprocess.DEVNULL,
+        check=True,
+        timeout=120,
+    )
     _LAST_TRIGGER_TS[backend] = time.monotonic()
     return True
 
@@ -203,7 +219,7 @@ def trigger_gh_actions(job_id: str, stage: str, input_jsonl: str = "") -> bool:
     if input_jsonl:
         cmd.extend(["-f", f"input_jsonl={input_jsonl}"])
     print(f"[DISPATCH] Triggering GitHub Actions for {job_id} ({stage})...")
-    subprocess.run(cmd, env=clean_subprocess_env(), check=True)
+    subprocess.run(cmd, cwd=REPO_ROOT, env=clean_subprocess_env(), stdin=subprocess.DEVNULL, timeout=60, check=True)
     _LAST_TRIGGER_TS[cd_key] = time.monotonic()
     return True
 
@@ -226,29 +242,46 @@ def _pid_alive(pid: int) -> bool:
         return False
 
 
-def trigger_local_4060() -> bool:
-    lock_file = Path(".local_4060.pid")
+def trigger_local_4060(job_id: str | None = None) -> bool:
+    lock_file = REPO_ROOT / ".local_4060.pid"
     if lock_file.exists():
         try:
-            pid = int(lock_file.read_text().strip())
+            pid = int(lock_file.read_text(encoding="utf-8").strip())
             if _pid_alive(pid):
                 print(f"[DISPATCH] Local RTX 4060 already busy (PID {pid}).")
                 return False
         except Exception:
             pass
         lock_file.unlink(missing_ok=True)
-    log_dir = Path("logs")
+    try:
+        fd = os.open(str(lock_file), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    except FileExistsError:
+        print("[DISPATCH] Local RTX 4060 lock already held.")
+        return False
+    log_dir = REPO_ROOT / "logs"
     log_dir.mkdir(parents=True, exist_ok=True)
     log_path = log_dir / f"local_4060_{time.strftime('%Y%m%d_%H%M%S')}.log"
+    cmd = [sys.executable, str(REPO_ROOT / "train_local.py")]
+    if job_id:
+        cmd.extend(["--job-id", job_id])
     print(f"[DISPATCH] Starting local RTX 4060 worker subprocess (log: {log_path})...")
-    popen_kwargs: dict[str, Any] = {"env": clean_subprocess_env()}
+    popen_kwargs: dict[str, Any] = {"cwd": REPO_ROOT, "env": clean_subprocess_env(), "stdin": subprocess.DEVNULL}
     if os.name == "nt":
         popen_kwargs["creationflags"] = 0x00000200
     else:
         popen_kwargs["start_new_session"] = True
-    with log_path.open("a", encoding="utf-8") as lf:
-        proc = subprocess.Popen([sys.executable, "train_local.py"], stdout=lf, stderr=subprocess.STDOUT, **popen_kwargs)
-    lock_file.write_text(str(proc.pid), encoding="utf-8")
+    try:
+        with log_path.open("a", encoding="utf-8") as lf:
+            proc = subprocess.Popen(cmd, stdout=lf, stderr=subprocess.STDOUT, **popen_kwargs)
+        os.write(fd, str(proc.pid).encode("utf-8"))
+        os.close(fd)
+    except Exception:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        lock_file.unlink(missing_ok=True)
+        raise
     return True
 
 
@@ -292,30 +325,39 @@ def dispatch_once(hub_url: str, admin_token: str, cloud_only: bool = False, min_
                 print(f"[DISPATCH] Skip {job['job_id']}: gate eval_score {ev} < {min_eval_score}.")
                 continue
 
+        def _has_quota(be: str) -> tuple[bool, str]:
+            qb = quotas.get(be, {})
+            raw_mc = qb.get("max_concurrent")
+            mc = 1 if raw_mc is None else int(raw_mc)
+            if mc <= 0 or qb.get("active_sessions", 0) >= mc:
+                return False, "at concurrency cap"
+            if qb.get("weekly_limit_sec") is not None and qb.get("used_sec", 0) >= qb["weekly_limit_sec"] - 600:
+                return False, "hit weekly time cap"
+            if qb.get("monthly_limit_sec") is not None and qb.get("used_sec", 0) >= qb["monthly_limit_sec"] - 300:
+                return False, "hit monthly time cap"
+            if qb.get("monthly_limit_cents") is not None:
+                pool = qb.get("budget_pool")
+                pool_cents = sum(v.get("used_cents", 0) for v in quotas.values() if v.get("budget_pool") == pool) if pool else qb.get("used_cents", 0)
+                if pool_cents >= qb["monthly_limit_cents"]:
+                    return False, "hit monthly budget cap"
+            return True, ""
+
         backend = job["target_backend"]
-        if job["status"] == "preempted" and job.get("fallback_backend"):
-            backend = job["fallback_backend"]
+        fb = job.get("fallback_backend")
+        if job["status"] == "preempted" and fb:
+            fb_ok, _ = _has_quota(fb)
+            if fb_ok and fb not in pushed_kaggle:
+                backend = fb
 
         if backend in pushed_kaggle:
             print(f"[DISPATCH] Skip {job['job_id']}: {backend} already pushed in this tick.")
             continue
 
-        q = quotas.get(backend, {})
-        if q.get("active_sessions", 0) >= q.get("max_concurrent", 1):
-            print(f"[DISPATCH] Skip {job['job_id']}: {backend} at concurrency cap.")
+        q = quotas.setdefault(backend, {"active_sessions": 0, "max_concurrent": 1})
+        ok_q, reason_q = _has_quota(backend)
+        if not ok_q:
+            print(f"[DISPATCH] Skip {job['job_id']}: {backend} {reason_q}.")
             continue
-        if q.get("weekly_limit_sec") is not None and q.get("used_sec", 0) >= q["weekly_limit_sec"] - 600:
-            print(f"[DISPATCH] Skip {job['job_id']}: {backend} hit weekly time cap.")
-            continue
-        if q.get("monthly_limit_sec") is not None and q.get("used_sec", 0) >= q["monthly_limit_sec"] - 300:
-            print(f"[DISPATCH] Skip {job['job_id']}: {backend} hit monthly time cap.")
-            continue
-        if q.get("monthly_limit_cents") is not None:
-            pool = q.get("budget_pool")
-            pool_cents = sum(v.get("used_cents", 0) for v in quotas.values() if v.get("budget_pool") == pool) if pool else q.get("used_cents", 0)
-            if pool_cents >= q["monthly_limit_cents"]:
-                print(f"[DISPATCH] Skip {job['job_id']}: {backend} hit monthly budget cap.")
-                continue
 
         dispatched = False
         try:
@@ -332,7 +374,7 @@ def dispatch_once(hub_url: str, admin_token: str, cloud_only: bool = False, min_
                 if cloud_only:
                     print(f"[DISPATCH] Skip {job['job_id']}: local_4060 skipped in --cloud-only mode.")
                     continue
-                dispatched = trigger_local_4060()
+                dispatched = trigger_local_4060(job["job_id"])
             else:
                 print(f"[DISPATCH] Skip {job['job_id']}: unsupported backend {backend}.")
         except Exception as exc:

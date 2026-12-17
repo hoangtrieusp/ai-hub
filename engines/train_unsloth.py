@@ -18,7 +18,7 @@ try:
 except ImportError:
     pass
 
-from huggingface_hub import CommitOperationAdd, HfApi, hf_hub_download
+from huggingface_hub import CommitOperationAdd, HfApi, HfFileSystem, hf_hub_download
 from worker_wrapper import ZClipGuard, run_resilient_job, sha256_file
 
 
@@ -141,13 +141,15 @@ class UnslothQLoRATrainer:
             }
             if self.device == "cuda":
                 try:
-                    from transformers import BitsAndBytesConfig
-                    load_kwargs["quantization_config"] = BitsAndBytesConfig(
-                        load_in_4bit=True,
-                        bnb_4bit_quant_type="nf4",
-                        bnb_4bit_use_double_quant=True,
-                        bnb_4bit_compute_dtype=fallback_dtype,
-                    )
+                    from transformers import AutoConfig, BitsAndBytesConfig
+                    base_cfg = AutoConfig.from_pretrained(model_id)
+                    if getattr(base_cfg, "quantization_config", None) is None:
+                        load_kwargs["quantization_config"] = BitsAndBytesConfig(
+                            load_in_4bit=True,
+                            bnb_4bit_quant_type="nf4",
+                            bnb_4bit_use_double_quant=True,
+                            bnb_4bit_compute_dtype=fallback_dtype,
+                        )
                 except Exception:
                     pass
             base = AutoModelForCausalLM.from_pretrained(model_id, **load_kwargs)
@@ -155,6 +157,8 @@ class UnslothQLoRATrainer:
             if is_kbit:
                 base = prepare_model_for_kbit_training(base)
             else:
+                if hasattr(base, "config"):
+                    base.config.use_cache = False
                 if hasattr(base, "gradient_checkpointing_enable"):
                     base.gradient_checkpointing_enable()
                 if hasattr(base, "enable_input_require_grads"):
@@ -171,13 +175,17 @@ class UnslothQLoRATrainer:
         if self.tokenizer.pad_token is None:
             self.tokenizer.pad_token = self.tokenizer.eos_token
 
+        use_fp16_scaler = bool(self.device == "cuda" and not torch.cuda.is_bf16_supported())
+        if use_fp16_scaler:
+            for p in self.model.parameters():
+                if p.requires_grad and p.dtype != torch.float32:
+                    p.data = p.data.float()
         trainable = [p for p in self.model.parameters() if p.requires_grad]
         self.optimizer = torch.optim.AdamW(
             trainable,
             lr=effective_lr,
             weight_decay=float(config.get("weight_decay", 0.01)),
         )
-        use_fp16_scaler = bool(self.device == "cuda" and not torch.cuda.is_bf16_supported())
         self.scaler = torch.amp.GradScaler("cuda", enabled=use_fp16_scaler) if self.device == "cuda" else None
 
         if not self.dataset:
@@ -193,10 +201,25 @@ class UnslothQLoRATrainer:
             self._pending_ckpt = None
         self.initialized = True
 
+    def _resolve_dataset_path(self, path_or_uri: str) -> Path:
+        if path_or_uri.startswith("hf://"):
+            tok = os.environ.get("HF_TOKEN") or None
+            resolved = HfFileSystem(token=tok).resolve_path(path_or_uri)
+            return Path(
+                hf_hub_download(
+                    repo_id=resolved.repo_id,
+                    filename=resolved.path_in_repo,
+                    repo_type=resolved.repo_type,
+                    revision=resolved.revision,
+                    token=tok,
+                )
+            )
+        return Path(path_or_uri)
+
     def _load_dataset(self, config: dict[str, Any]) -> None:
         ds_path = config.get("dataset_path")
         if ds_path:
-            p = Path(ds_path)
+            p = self._resolve_dataset_path(str(ds_path))
             if not p.exists():
                 if not config.get("allow_dummy"):
                     raise FileNotFoundError(f"dataset_path not found: {ds_path}")
@@ -224,6 +247,7 @@ class UnslothQLoRATrainer:
         micro_bs = max(1, int(config.get("micro_batch_size", 1)))
         total_items = max(1, len(batch_indices))
 
+        stepped = False
         for _ov_attempt in range(5):
             self.optimizer.zero_grad(set_to_none=True)
             total_loss = 0.0
@@ -243,22 +267,18 @@ class UnslothQLoRATrainer:
                 if "attention_mask" in enc:
                     labels[enc["attention_mask"] == 0] = -100
                 enc["labels"] = labels
-                if self.using_peft_fallback and self.device == "cuda":
+                if self.device == "cuda":
                     amp_dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
                     with torch.amp.autocast("cuda", dtype=amp_dtype):
                         out = self.model(**enc)
                         loss = out.loss * weight
-                    if self.scaler is not None and self.scaler.is_enabled():
-                        self.scaler.scale(loss).backward()
-                    else:
-                        loss.backward()
                 else:
                     out = self.model(**enc)
                     loss = out.loss * weight
-                    if self.scaler is not None and self.scaler.is_enabled():
-                        self.scaler.scale(loss).backward()
-                    else:
-                        loss.backward()
+                if self.scaler is not None and self.scaler.is_enabled():
+                    self.scaler.scale(loss).backward()
+                else:
+                    loss.backward()
                 total_loss += float(loss.detach().cpu())
 
             scaler_active = bool(self.scaler is not None and self.scaler.is_enabled())
@@ -269,13 +289,18 @@ class UnslothQLoRATrainer:
             if scaler_active and (not math.isfinite(total_loss) or not math.isfinite(gnorm)):
                 self._scaler_overflows += 1
                 self.optimizer.zero_grad(set_to_none=True)
-                self.scaler.update()
+                self.scaler.update(
+                    new_scale=max(1.0, self.scaler.get_scale() * self.scaler.get_backoff_factor())
+                )
                 if self._scaler_overflows <= 20 and _ov_attempt < 4:
                     continue
                 raise RuntimeError(f"Repeated FP16 GradScaler overflow at step {step}: loss={total_loss}")
 
             self._scaler_overflows = 0
+            stepped = True
             break
+        if not stepped:
+            raise RuntimeError(f"GradScaler overflow persisted after retries at step {step}")
         if not math.isfinite(total_loss) or not math.isfinite(gnorm):
             self.optimizer.zero_grad(set_to_none=True)
             raise RuntimeError(f"Non-finite step {step}: loss={total_loss}, gnorm={gnorm}")
@@ -316,6 +341,8 @@ class UnslothQLoRATrainer:
             meta["opt_sha256"] = sha256_file(opt_path)
 
         lora_state = {k: v.detach().cpu().contiguous() for k, v in self.model.state_dict().items() if "lora_" in k}
+        if not lora_state:
+            raise RuntimeError("No lora_ parameters found; refusing to save empty checkpoint")
         save_file(lora_state, str(local_path), metadata=meta)
 
     def load_ckpt(self, uri: str, expected_sha: str, dst: Path) -> None:
@@ -341,16 +368,15 @@ class UnslothQLoRATrainer:
             raise RuntimeError(f"Failed to read safetensors metadata for {uri}: {meta_exc}") from meta_exc
 
         opt_downloaded: Path | None = None
-        try:
-            opt_downloaded = Path(hf_hub_download(repo_id=repo_id, filename=f"{rel}.opt.pt", repo_type="model", token=os.environ["HF_TOKEN"]))
-            if expected_opt_sha and sha256_file(opt_downloaded) != expected_opt_sha:
-                raise RuntimeError(f"SHA-256 mismatch on {uri}.opt.pt")
-        except RuntimeError:
-            raise
-        except Exception as opt_exc:
-            if expected_opt_sha:
+        if expected_opt_sha:
+            try:
+                opt_downloaded = Path(hf_hub_download(repo_id=repo_id, filename=f"{rel}.opt.pt", repo_type="model", token=os.environ["HF_TOKEN"]))
+                if sha256_file(opt_downloaded) != expected_opt_sha:
+                    raise RuntimeError(f"SHA-256 mismatch on {uri}.opt.pt")
+            except RuntimeError:
+                raise
+            except Exception as opt_exc:
                 raise RuntimeError(f"Missing required opt sidecar {uri}.opt.pt: {opt_exc}") from opt_exc
-            opt_downloaded = None
 
         if self.initialized:
             state = load_file(str(downloaded))
@@ -370,11 +396,14 @@ class UnslothQLoRATrainer:
         if self.is_smoke or not self.initialized:
             return None
         val_path = config.get("val_dataset_path")
-        if not val_path or not Path(val_path).exists():
+        if not val_path:
+            return None
+        resolved_val = self._resolve_dataset_path(str(val_path))
+        if not resolved_val.exists():
             return None
         import torch
 
-        rows = [json.loads(ln) for ln in Path(val_path).read_text(encoding="utf-8").splitlines() if ln.strip()]
+        rows = [json.loads(ln) for ln in resolved_val.read_text(encoding="utf-8").splitlines() if ln.strip()]
         if not rows:
             return None
         max_seq_len = int(config.get("seq_len", 1024))
@@ -395,7 +424,7 @@ class UnslothQLoRATrainer:
                     if "attention_mask" in enc:
                         labels[enc["attention_mask"] == 0] = -100
                     enc["labels"] = labels
-                    if self.using_peft_fallback and self.device == "cuda":
+                    if self.device == "cuda":
                         with torch.amp.autocast("cuda", dtype=amp_dtype):
                             out = self.model(**enc)
                     else:
@@ -436,7 +465,7 @@ def run_qlora_worker(backend: str = "local_4060", max_wall_seconds: int = 34200,
 
     run_resilient_job(
         backend=backend,
-        worker_instance_id=f"{backend}-{socket.gethostname()}",
+        worker_instance_id=f"{backend}-{socket.gethostname()}-{os.getpid()}",
         train_step_fn=trainer.train_step,
         save_ckpt_fn=trainer.save_ckpt,
         upload_ckpt_fn=upload_ckpt,
