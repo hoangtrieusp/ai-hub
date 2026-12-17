@@ -28,7 +28,7 @@ except ImportError:
 KAGGLE_PROFILES = {
     "kaggle_t4": {
         "dir": "kaggle_t4",
-        "id": os.environ.get("KAGGLE_T4_SLUG", "tyonesp/ai-hub-worker-t4"),
+        "id": os.environ.get("KAGGLE_T4_SLUG", "your-kaggle-username/ai-hub-worker-t4"),
         "title": "ai-hub-worker-t4",
         "enable_gpu": True,
         "enable_tpu": False,
@@ -36,7 +36,7 @@ KAGGLE_PROFILES = {
     },
     "kaggle_tpu": {
         "dir": "kaggle_tpu",
-        "id": os.environ.get("KAGGLE_TPU_SLUG", "tyonesp/ai-hub-worker-tpu"),
+        "id": os.environ.get("KAGGLE_TPU_SLUG", "your-kaggle-username/ai-hub-worker-tpu"),
         "title": "ai-hub-worker-tpu",
         "enable_gpu": False,
         "enable_tpu": True,
