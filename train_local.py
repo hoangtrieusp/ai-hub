@@ -29,9 +29,10 @@ def main() -> None:
         run_qlora_worker(backend="local_4060", max_wall_seconds=wall_sec, target_job_id=args.job_id)
     finally:
         try:
-            if lock_file.exists() and lock_file.read_text(encoding="utf-8").strip() == str(os.getpid()):
-                lock_file.unlink()
-        except OSError:
+            pid_text = lock_file.read_text(encoding="utf-8").strip()
+            if pid_text == str(os.getpid()):
+                lock_file.unlink(missing_ok=True)
+        except (OSError, UnicodeDecodeError):
             pass
 
 

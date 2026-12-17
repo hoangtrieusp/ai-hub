@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import sys
+import time
 
 import modal
 
@@ -55,25 +56,44 @@ def prefetch_hf(
     import os
     from huggingface_hub import snapshot_download
 
-    try:
-        local_dir = snapshot_download(
-            repo_id=repo_id,
-            repo_type=repo_type,
-            revision=revision,
-            ignore_patterns=ignore_patterns,
-            token=os.environ.get("HF_TOKEN") or None,
-        )
-        return local_dir
-    finally:
+    if repo_type not in ("model", "dataset", "space"):
+        raise ValueError(f"Unsupported repo_type: {repo_type!r}")
+
+    last_exc: Exception | None = None
+    local_dir: str | None = None
+    for attempt in range(1, 4):
         try:
-            hf_cache.commit()
+            if attempt >= 2:
+                os.environ["HF_HUB_ENABLE_HF_TRANSFER"] = "0"
+            local_dir = snapshot_download(
+                repo_id=repo_id,
+                repo_type=repo_type,
+                revision=revision,
+                ignore_patterns=ignore_patterns,
+                token=os.environ.get("HF_TOKEN") or None,
+            )
+            last_exc = None
+            break
         except Exception as exc:
-            print(f"[modal_worker] hf_cache.commit failed: {exc}", file=sys.stderr)
+            last_exc = exc
+            if attempt < 3:
+                time.sleep(min(30, 2 ** attempt))
+
+    if last_exc is not None or local_dir is None:
+        raise RuntimeError(f"prefetch_hf failed for {repo_id}: {last_exc}") from last_exc
+
+    # Explicit commit on success path so callers never launch GPU against an uncommitted cache.
+    hf_cache.commit()
+    return local_dir
 
 
 def _run_backend(backend: str) -> None:
     if "/root" not in sys.path:
         sys.path.insert(0, "/root")
+    try:
+        hf_cache.reload()
+    except Exception as exc:
+        print(f"[modal_worker] hf_cache.reload warning: {exc}", file=sys.stderr)
     from worker_wrapper import parse_wall_seconds, validate_worker_env
     from engines.train_unsloth import run_qlora_worker
     try:

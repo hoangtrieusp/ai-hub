@@ -129,3 +129,10 @@ CREATE TABLE IF NOT EXISTS ace_memory (
     created_at INTEGER NOT NULL DEFAULT (unixepoch())
 );
 CREATE INDEX IF NOT EXISTS idx_ace_lookup ON ace_memory(model_family, backend, outcome);
+
+-- Hot-path stability & GC indexes
+CREATE INDEX IF NOT EXISTS idx_jobs_running_worker ON jobs(running_backend, worker_instance_id);
+CREATE INDEX IF NOT EXISTS idx_jobs_status_hb ON jobs(status, last_heartbeat_at);
+CREATE INDEX IF NOT EXISTS idx_jobs_updated_at ON jobs(updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_jobs_parent ON jobs(parent_job_id);
+CREATE INDEX IF NOT EXISTS idx_ckpt_gc ON checkpoints(job_id, tier, is_best, step DESC);

@@ -4,11 +4,13 @@
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import math
 import os
 import random
 import re
+import sys
 import time
 import urllib.error
 import urllib.parse
@@ -24,7 +26,10 @@ except ImportError:
 
 
 def _hub_req(path: str, method: str = "GET", payload: dict[str, Any] | None = None) -> dict[str, Any]:
-    base_url = os.environ["AI_HUB_URL"].rstrip("/")
+    raw_base_url = os.environ.get("AI_HUB_URL", "").strip()
+    if not raw_base_url:
+        raise RuntimeError("Missing required environment variable: AI_HUB_URL")
+    base_url = raw_base_url.rstrip("/")
     parsed = urllib.parse.urlparse(base_url)
     is_local = (
         parsed.scheme == "http"
@@ -35,8 +40,11 @@ def _hub_req(path: str, method: str = "GET", payload: dict[str, Any] | None = No
     if not (parsed.scheme == "https" or is_local):
         raise ValueError(f"AI_HUB_URL must use https:// (got {base_url!r})")
     url = base_url + path
+    admin_token = os.environ.get("AI_HUB_ADMIN_TOKEN", "").strip()
+    if not admin_token:
+        raise RuntimeError("Missing required environment variable: AI_HUB_ADMIN_TOKEN")
     headers = {
-        "Authorization": f"Bearer {os.environ['AI_HUB_ADMIN_TOKEN']}",
+        "Authorization": f"Bearer {admin_token}",
         "Content-Type": "application/json",
         "User-Agent": "AI-Hub-AutoResearch/2.0",
     }
@@ -51,7 +59,7 @@ def _hub_req(path: str, method: str = "GET", payload: dict[str, Any] | None = No
                 time.sleep((2 ** attempt) + random.uniform(0.1, 0.5))
                 continue
             raise
-        except (urllib.error.URLError, TimeoutError, ConnectionError):
+        except (urllib.error.URLError, TimeoutError, ConnectionError, http.client.IncompleteRead, json.JSONDecodeError):
             if attempt < 2:
                 time.sleep((2 ** attempt) + random.uniform(0.1, 0.5))
                 continue
@@ -120,7 +128,7 @@ def mup_transfer_config(proxy_config: dict[str, Any], base_width: int, target_wi
     promoted["mup_base_width"] = base_width
     promoted["mup_target_width"] = target_width
     promoted["mup_width_mult"] = round(width_mult, 4)
-    promoted["lr"] = round(float(proxy_config.get("lr", 2e-4)) / width_mult, 8)
+    promoted["lr"] = max(1e-10, round(float(proxy_config.get("lr", 2e-4)) / width_mult, 8))
     promoted["mup_lr_prescaled"] = True
     return promoted
 
@@ -132,7 +140,7 @@ def mutate_hyperparams(base_config: dict[str, Any], ace_lessons: list[dict[str, 
     for _ in range(20):
         cand = dict(base_config)
         lr_factor = math.exp(rng.uniform(-0.35, 0.35))
-        cand["lr"] = round(float(base_config.get("lr", 2e-4)) * lr_factor, 7)
+        cand["lr"] = max(1e-10, round(float(base_config.get("lr", 2e-4)) * lr_factor, 7))
         cand["weight_decay"] = rng.choice([0.0, 0.01, 0.05])
         cand["lora_r"] = rng.choice([8, 16, 32])
         sig = f"bs={cand.get('global_batch_size', 16)},lr={cand['lr']},seq={cand.get('seq_len', 1024)}"
@@ -170,14 +178,14 @@ def spawn_proxy_sweep(
             target_be = choose_optimal_backend("proxy_search", str(base_config.get("model_id", "")), quotas, cloud_only=cloud_only)
             for q in quotas:
                 if q.get("backend") == target_be:
-                    q["active_sessions"] = q.get("active_sessions", 0) + len(seed_list)
+                    q["active_sessions"] = (q.get("active_sessions") or 0) + len(seed_list)
                     break
         fb_candidates = [fallback_backend, "modal_l4", "kaggle_t4"] + ([] if cloud_only else ["local_4060"])
         fb_be = next((b for b in fb_candidates if b and b != target_be), None)
         for s in seed_list:
             cfg = dict(mutated)
             cfg["seed"] = s
-            jid = _bounded_job_id(study_id, f"t{i + 1}") if len(seed_list) == 1 else f"{study_id}-t{i + 1}-s{s}"
+            jid = _bounded_job_id(study_id, f"-t{i + 1}") if len(seed_list) == 1 else _bounded_job_id(study_id, f"-t{i + 1}-s{s}")
             _hub_req(
                 "/jobs",
                 method="POST",
@@ -285,6 +293,10 @@ def auto_promote_from_status(
     exp = _hub_req(f"/export?{urllib.parse.urlencode({'study_id': study_id, 'format': 'json'})}")
     rows = exp.get("rows", [])
     if not rows:
+        print(
+            f"Warning: /export returned no rows for study {study_id}; falling back to truncated /status recent_jobs",
+            file=sys.stderr,
+        )
         status = _hub_req("/status")
         rows = status.get("recent_jobs", [])
 
@@ -326,14 +338,20 @@ def auto_promote_from_status(
     if isinstance(raw_cfg, dict):
         winner_cfg = dict(raw_cfg)
     elif isinstance(raw_cfg, str) and raw_cfg.strip():
-        winner_cfg = json.loads(raw_cfg)
+        try:
+            winner_cfg = json.loads(raw_cfg)
+        except json.JSONDecodeError as exc:
+            raise RuntimeError(f"Invalid config_json for job {best['job_id']}: {exc}") from exc
     else:
         job_detail = _hub_req(f"/jobs/{urllib.parse.quote(str(best['job_id']), safe='')}").get("job") or {}
         det_cfg = job_detail.get("config_json")
         if isinstance(det_cfg, dict):
             winner_cfg = dict(det_cfg)
         elif isinstance(det_cfg, str) and det_cfg.strip():
-            winner_cfg = json.loads(det_cfg)
+            try:
+                winner_cfg = json.loads(det_cfg)
+            except json.JSONDecodeError as exc:
+                raise RuntimeError(f"Invalid config_json for job {best['job_id']}: {exc}") from exc
     if not isinstance(winner_cfg, dict):
         winner_cfg = {"lr": base_lr}
 

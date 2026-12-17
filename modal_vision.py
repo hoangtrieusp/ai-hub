@@ -3,12 +3,15 @@
 
 from __future__ import annotations
 
+import concurrent.futures
 import hashlib
 import os
+import random
 import sys
 import urllib.parse
 import zipfile
 from pathlib import Path
+from typing import Any
 
 import modal
 
@@ -47,12 +50,28 @@ prefetch_image = (
     .env({"PYTHONUNBUFFERED": "1"})
 )
 
+_RETRYABLE_STATUSES = {429, 502, 503, 504}
+
 
 def _validate_cache_path(base_dir: Path, rel_path: str) -> Path:
     root = base_dir.resolve()
-    target = (root / rel_path).resolve()
-    if target == root or not target.is_relative_to(root):
+    rel = Path(rel_path)
+    if rel.is_absolute() or ".." in rel.parts:
         raise ValueError(f"Path escapes cache root: {rel_path!r}")
+    def _norm(val: Path) -> str:
+        txt = os.path.normpath(os.path.realpath(str(val)))
+        prefix = chr(92)*2 + "?" + chr(92)
+        if os.name == "nt" and txt.startswith(prefix):
+            txt = txt[4:]
+        return os.path.normcase(txt)
+    target = (root / rel).resolve()
+    norm_root = _norm(root)
+    norm_target = _norm(target)
+    try:
+        if norm_target == norm_root or os.path.commonpath([norm_root, norm_target]) != norm_root:
+            raise ValueError(f"Path escapes cache root: {rel_path!r}")
+    except ValueError as exc:
+        raise ValueError(f"Path escapes cache root: {rel_path!r}") from exc
     return target
 
 
@@ -81,23 +100,43 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def _validate_https_url(url: str) -> None:
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password:
+        raise ValueError(f"Prefetch URL must be plain https:// without credentials: {url!r}")
+
+
+def _retry_sleep(attempt: int, retry_after: str | None = None) -> float:
+    if retry_after:
+        try:
+            wait = float(retry_after.strip())
+            if wait > 0:
+                return min(60.0, wait)
+        except ValueError:
+            pass
+    base = min(60.0, float(2 ** attempt))
+    return random.uniform(0.5, 1.5) * base
+
+
 def _resumable_download(
     url: str,
     dest_path: Path,
     expected_sha256: str | None = None,
     max_retries: int = 5,
     timeout_s: tuple[float, float] = (15.0, 60.0),
+    overwrite: bool = False,
 ) -> Path:
-    parsed = urllib.parse.urlparse(url)
-    if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password:
-        raise ValueError(f"Prefetch URL must be plain https:// without credentials: {url!r}")
+    _validate_https_url(url)
 
     import time
     import requests
 
     dest_path.parent.mkdir(parents=True, exist_ok=True)
-    if dest_path.exists() and expected_sha256:
-        if _sha256_file(dest_path).lower() == expected_sha256.strip().lower():
+    if dest_path.exists() and not overwrite:
+        if expected_sha256:
+            if _sha256_file(dest_path).lower() == expected_sha256.strip().lower():
+                return dest_path
+        elif dest_path.stat().st_size > 0:
             return dest_path
 
     part_path = dest_path.with_name(dest_path.name + ".part")
@@ -105,30 +144,78 @@ def _resumable_download(
     for attempt in range(1, max_retries + 1):
         existing = part_path.stat().st_size if part_path.exists() else 0
         headers = {"Range": f"bytes={existing}-"} if existing > 0 else {}
+        retry_after: str | None = None
         try:
-            with requests.get(url, headers=headers, stream=True, timeout=timeout_s) as resp:
+            with requests.get(
+                url,
+                headers=headers,
+                stream=True,
+                timeout=timeout_s,
+                allow_redirects=True,
+            ) as resp:
+                # Ensure redirects stayed on plain https:// without credentials
+                for hist in resp.history:
+                    if hist.url:
+                        _validate_https_url(hist.url)
+                if resp.url:
+                    _validate_https_url(resp.url)
+
                 if resp.status_code == 416 and existing > 0:
+                    if expected_sha256 and _sha256_file(part_path).lower() == expected_sha256.strip().lower():
+                        last_exc = None
+                        break
+                    # Cannot confirm stale .part file matches remote; restart from byte 0
+                    part_path.unlink(missing_ok=True)
+                    last_exc = RuntimeError(f"HTTP 416 on stale partial file ({existing} bytes); restarting")
+                    if attempt < max_retries:
+                        time.sleep(_retry_sleep(attempt))
+                        continue
                     break
+
+                if resp.status_code in _RETRYABLE_STATUSES:
+                    retry_after = resp.headers.get("Retry-After")
+                    raise requests.HTTPError(f"HTTP {resp.status_code} for {url}", response=resp)
+
                 resp.raise_for_status()
-                if existing > 0 and resp.status_code == 200:
-                    mode = "wb"
-                elif existing > 0 and resp.status_code == 206:
-                    mode = "ab"
+
+                if existing > 0 and resp.status_code == 206:
+                    content_range = resp.headers.get("Content-Range", "")
+                    if content_range.startswith(f"bytes {existing}-"):
+                        mode = "ab"
+                    else:
+                        # Server returned an unexpected range; restart cleanly
+                        part_path.unlink(missing_ok=True)
+                        last_exc = RuntimeError(f"Unexpected Content-Range {content_range!r} for offset {existing}")
+                        if attempt < max_retries:
+                            time.sleep(_retry_sleep(attempt))
+                            continue
+                        break
                 else:
                     mode = "wb"
+
                 with part_path.open(mode) as fh:
                     for chunk in resp.iter_content(chunk_size=1024 * 1024):
                         if chunk:
                             fh.write(chunk)
             last_exc = None
             break
-        except Exception as exc:
+        except requests.HTTPError as exc:
+            last_exc = exc
+            status = getattr(getattr(exc, "response", None), "status_code", None)
+            if status is not None and status not in _RETRYABLE_STATUSES:
+                break
+            if attempt < max_retries:
+                time.sleep(_retry_sleep(attempt, retry_after))
+        except requests.RequestException as exc:
             last_exc = exc
             if attempt < max_retries:
-                time.sleep(min(30, 2 ** attempt))
+                time.sleep(_retry_sleep(attempt, retry_after))
 
     if last_exc is not None:
         raise RuntimeError(f"Prefetch failed after {max_retries} attempts: {last_exc}") from last_exc
+
+    if not part_path.exists():
+        raise RuntimeError(f"Prefetch produced no output file for {url}")
 
     if expected_sha256:
         actual = _sha256_file(part_path).lower()
@@ -138,6 +225,87 @@ def _resumable_download(
 
     os.replace(part_path, dest_path)
     return dest_path
+
+
+def _reload_volume_safe(vol: Any, label: str = "vision_cache") -> None:
+    try:
+        vol.reload()
+    except Exception as exc:
+        print(f"[modal_vision] {label}.reload warning: {exc}", file=sys.stderr)
+
+
+def _commit_volume_safe(vol: Any, label: str = "vision_cache") -> None:
+    try:
+        vol.commit()
+    except Exception as exc:
+        print(f"[modal_vision] {label}.commit failed: {exc}", file=sys.stderr)
+
+
+def _prefetch_batch_local(
+    items: list[dict[str, Any]],
+    cache_root: Path = Path("/cache"),
+    max_workers: int = 8,
+    commit_every: int = 10,
+    commit_fn: Any = None,
+    max_retries: int = 5,
+    timeout_s: tuple[float, float] = (15.0, 60.0),
+) -> dict[str, Any]:
+    """Download many files in parallel with bounded workers and periodic volume commits."""
+    if not items:
+        return {"total": 0, "ok": 0, "failed": 0, "errors": []}
+
+    workers = max(1, min(int(max_workers), 32))
+    commit_step = max(1, int(commit_every))
+
+    def _one(entry: dict[str, Any]) -> str:
+        url = str(entry["url"])
+        dest_rel = str(entry["dest_rel"])
+        sha = entry.get("expected_sha256")
+        dest_path = _validate_cache_path(cache_root, dest_rel)
+        final_path = _resumable_download(
+            url,
+            dest_path,
+            expected_sha256=str(sha) if sha else None,
+            max_retries=max_retries,
+            timeout_s=timeout_s,
+            overwrite=bool(entry.get("overwrite", False)),
+        )
+        extract_to_rel = entry.get("extract_to_rel")
+        if extract_to_rel:
+            extract_dir = _validate_cache_path(cache_root, str(extract_to_rel))
+            marker = extract_dir / ".ai_hub_extracted"
+            if not marker.exists():
+                _safe_extract_zip(final_path, extract_dir)
+                marker.write_text("ok\n", encoding="utf-8")
+            return str(extract_dir)
+        return str(final_path)
+
+    ok = 0
+    errors: list[dict[str, str]] = []
+    since_commit = 0
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+        future_map = {pool.submit(_one, entry): entry for entry in items}
+        for fut in concurrent.futures.as_completed(future_map):
+            entry = future_map[fut]
+            try:
+                fut.result()
+                ok += 1
+                since_commit += 1
+                if commit_fn is not None and since_commit >= commit_step:
+                    commit_fn()
+                    since_commit = 0
+            except Exception as exc:
+                errors.append({"dest_rel": str(entry.get("dest_rel", "")), "error": str(exc)[:300]})
+
+    if commit_fn is not None and since_commit > 0:
+        commit_fn()
+
+    return {
+        "total": len(items),
+        "ok": ok,
+        "failed": len(errors),
+        "errors": errors,
+    }
 
 
 @app.function(
@@ -154,32 +322,61 @@ def prefetch_url(
     extract_to_rel: str | None = None,
 ) -> str:
     """CPU-only resumable prefetch into Modal persistent Volume (avoids idling GPU on network)."""
+    _reload_volume_safe(vision_cache)
     dest_path = _validate_cache_path(Path("/cache"), dest_rel)
     try:
         final_path = _resumable_download(url, dest_path, expected_sha256=expected_sha256)
         if extract_to_rel:
             extract_dir = _validate_cache_path(Path("/cache"), extract_to_rel)
-            _safe_extract_zip(final_path, extract_dir)
+            marker = extract_dir / ".ai_hub_extracted"
+            if not marker.exists():
+                _safe_extract_zip(final_path, extract_dir)
+                marker.write_text("ok\n", encoding="utf-8")
             return str(extract_dir)
         return str(final_path)
     finally:
-        try:
-            vision_cache.commit()
-        except Exception as exc:
-            print(f"[modal_vision] vision_cache.commit failed: {exc}", file=sys.stderr)
+        _commit_volume_safe(vision_cache)
+
+
+@app.function(
+    image=prefetch_image,
+    cpu=4.0,
+    memory=8192,
+    timeout=7200,
+    volumes={"/cache": vision_cache},
+)
+def prefetch_batch(
+    items: list[dict[str, Any]],
+    max_workers: int = 8,
+    commit_every: int = 10,
+) -> dict[str, Any]:
+    """CPU-only parallel batch prefetch into Modal persistent Volume with periodic commits."""
+    _reload_volume_safe(vision_cache)
+    try:
+        return _prefetch_batch_local(
+            items=items,
+            cache_root=Path("/cache"),
+            max_workers=max_workers,
+            commit_every=commit_every,
+            commit_fn=lambda: _commit_volume_safe(vision_cache),
+        )
+    finally:
+        _commit_volume_safe(vision_cache)
 
 
 def _run_backend(backend: str) -> None:
     if "/root" not in sys.path:
         sys.path.insert(0, "/root")
+    _reload_volume_safe(vision_cache)
     from engines.vision_worker import run_vision_worker
     try:
-        run_vision_worker(backend=backend, max_wall_seconds=42000)
+        run_vision_worker(
+            backend=backend,
+            max_wall_seconds=42000,
+            cache_commit_fn=lambda: _commit_volume_safe(vision_cache),
+        )
     finally:
-        try:
-            vision_cache.commit()
-        except Exception as exc:
-            print(f"[modal_vision] vision_cache.commit failed: {exc}", file=sys.stderr)
+        _commit_volume_safe(vision_cache)
 
 
 @app.function(

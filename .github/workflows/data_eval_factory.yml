@@ -93,7 +93,9 @@ jobs:
               while true; do
                 sleep 60
                 if python -c "import json, os, urllib.request; req=urllib.request.Request(os.environ['AI_HUB_URL'].rstrip('/')+'/jobs/heartbeat', data=json.dumps({'job_id':os.environ['JOB_ID'],'backend':'gh_actions','worker_instance_id':os.environ['WORKER_ID'],'step':0,'elapsed_sec':60,'cost_cents':0}).encode(), headers={'Authorization':'Bearer '+os.environ['AI_HUB_WORKER_TOKEN'],'Content-Type':'application/json','User-Agent':'AI-Hub-GHA/2.0'}, method='POST'); urllib.request.urlopen(req, timeout=20)"; then
-                  echo $(( $(cat /tmp/reported_sec 2>/dev/null || echo 0) + 60 )) > /tmp/reported_sec
+                  tmp_sec=$(mktemp /tmp/reported_sec.XXXXXX)
+                  echo $(( $(cat /tmp/reported_sec 2>/dev/null || echo 0) + 60 )) > "$tmp_sec"
+                  mv -f "$tmp_sec" /tmp/reported_sec
                 fi
               done
             ) &
@@ -144,5 +146,5 @@ jobs:
             REPORTED=$(cat /tmp/reported_sec 2>/dev/null || echo 0)
             ELAPSED_REM=$(( ELAPSED - REPORTED ))
             if [ "$ELAPSED_REM" -lt 0 ]; then ELAPSED_REM=0; fi
-            ELAPSED_SEC="$ELAPSED_REM" python -c "import json, os, urllib.request; st=os.environ['JOB_STATUS']; out='completed' if st=='success' else ('cancelled' if st=='cancelled' else 'failed'); p={'job_id':os.environ['JOB_ID'],'backend':'gh_actions','worker_instance_id':'gh-actions-'+os.environ['GITHUB_RUN_ID'],'outcome':out,'elapsed_sec':int(os.environ['ELAPSED_SEC']),'cost_cents':0}; ev=os.environ.get('EVAL_SCORE',''); (p.update({'eval_score':float(ev)}) if ev else None); req=urllib.request.Request(os.environ['AI_HUB_URL'].rstrip('/')+'/jobs/finish', data=json.dumps(p).encode(), headers={'Authorization':'Bearer '+os.environ['AI_HUB_WORKER_TOKEN'],'Content-Type':'application/json','User-Agent':'AI-Hub-GHA/2.0'}, method='POST'); urllib.request.urlopen(req, timeout=20)" || true
+            ELAPSED_SEC="$ELAPSED_REM" python -c "import json, os, time, urllib.request; st=os.environ['JOB_STATUS']; out='completed' if st=='success' else ('cancelled' if st=='cancelled' else 'failed'); p={'job_id':os.environ['JOB_ID'],'backend':'gh_actions','worker_instance_id':'gh-actions-'+os.environ['GITHUB_RUN_ID'],'outcome':out,'elapsed_sec':int(os.environ['ELAPSED_SEC']),'cost_cents':0}; ev=os.environ.get('EVAL_SCORE',''); (p.update({'eval_score':float(ev)}) if ev else None); req=urllib.request.Request(os.environ['AI_HUB_URL'].rstrip('/')+'/jobs/finish', data=json.dumps(p).encode(), headers={'Authorization':'Bearer '+os.environ['AI_HUB_WORKER_TOKEN'],'Content-Type':'application/json','User-Agent':'AI-Hub-GHA/2.0'}, method='POST'); exec('for attempt in range(3):\n try:\n  urllib.request.urlopen(req, timeout=20)\n  break\n except Exception:\n  if attempt == 2: raise\n  time.sleep(2 * (attempt + 1))')" || true
           fi

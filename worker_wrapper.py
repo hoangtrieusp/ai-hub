@@ -11,6 +11,7 @@ import math
 import os
 import random
 import shutil
+import sys
 import tempfile
 import signal
 import threading
@@ -97,11 +98,12 @@ class HubClient:
         parsed = urllib.parse.urlparse(base_url)
         is_local = (
             parsed.scheme == "http"
-            and parsed.hostname == "127.0.0.1"
+            and parsed.hostname in ("127.0.0.1", "localhost")
             and parsed.username is None
             and parsed.password is None
         )
-        if not (parsed.scheme == "https" or is_local):
+        is_https = parsed.scheme == "https" and bool(parsed.hostname) and parsed.username is None and parsed.password is None
+        if not (is_https or is_local):
             raise ValueError("AI_HUB_URL must use https://")
         self.base_url = base_url.rstrip("/")
         self.token = token
@@ -269,8 +271,8 @@ def run_resilient_job(
                     "error": f"Invalid config_json: {cfg_exc}",
                 },
             )
-        except Exception:
-            pass
+        except Exception as finish_exc:
+            print(f"[AI-HUB] /jobs/finish failed for {job_id}: {finish_exc}", file=sys.stderr)
         raise
     latest_ckpt = claim.get("latest_checkpoint")
     start_step = int(latest_ckpt["step"]) if latest_ckpt else 0
@@ -286,6 +288,7 @@ def run_resilient_job(
         "reaped": False,
         "preempt_reason": "",
         "last_hb_ts": time.monotonic(),
+        "started_ts": time.monotonic(),
     }
     stop_hb = threading.Event()
     last_hb_tokens = [0]
@@ -302,8 +305,11 @@ def run_resilient_job(
     if is_main:
         prev_sigterm = signal.getsignal(signal.SIGTERM)
         prev_sigint = signal.getsignal(signal.SIGINT)
+        prev_sigbreak = signal.getsignal(signal.SIGBREAK) if hasattr(signal, "SIGBREAK") else None
         signal.signal(signal.SIGTERM, _handle_signal)
         signal.signal(signal.SIGINT, _handle_signal)
+        if hasattr(signal, "SIGBREAK"):
+            signal.signal(signal.SIGBREAK, _handle_signal)
 
     def _sample_vram_mb() -> int | None:
         try:
@@ -326,13 +332,23 @@ def run_resilient_job(
             with state_lock:
                 now = time.monotonic()
                 elapsed = max(1, int(now - state["last_hb_ts"]))
-                state["last_hb_ts"] = now
+                started_ts = state["started_ts"]
                 cur_step = state["step"]
                 cur_loss = state["loss"]
                 cur_gnorm = state["gnorm"]
                 cur_tokens = state["tokens"]
             delta_tok = max(0, cur_tokens - last_hb_tokens[0])
-            last_hb_tokens[0] = cur_tokens
+            raw_zto = os.environ.get("ZERO_STEP_TIMEOUT_SEC", "0").strip()
+            try:
+                zto_sec = int(raw_zto) if raw_zto else 0
+            except ValueError:
+                zto_sec = 0
+            if (not stage_handlers) and _should_abort_zero_step(now - started_ts, cur_step, zto_sec):
+                with state_lock:
+                    state["preempt"] = True
+                    state["preempt_reason"] = f"zero_step_timeout_{zto_sec}s"
+                    state["remote_action"] = "abort"
+                sig_event.set()
             tps = round(delta_tok / elapsed, 2) if delta_tok > 0 else None
             try:
                 resp = hub.post(
@@ -352,6 +368,9 @@ def run_resilient_job(
                     },
                     max_retries=2,
                 )
+                with state_lock:
+                    state["last_hb_ts"] = now
+                    last_hb_tokens[0] = cur_tokens
                 action = resp.get("action", "continue")
                 if action != "continue":
                     with state_lock:
@@ -372,6 +391,8 @@ def run_resilient_job(
     ckpt_dir = (ckpt_root / job_id).resolve()
     if ckpt_dir == ckpt_root or not ckpt_dir.is_relative_to(ckpt_root):
         if is_main:
+            if hasattr(signal, "SIGBREAK") and prev_sigbreak is not None:
+                signal.signal(signal.SIGBREAK, prev_sigbreak)
             if prev_sigterm is not None:
                 signal.signal(signal.SIGTERM, prev_sigterm)
             if prev_sigint is not None:
@@ -389,8 +410,8 @@ def run_resilient_job(
                     "error": f"Invalid job_id path: {job_id}",
                 },
             )
-        except Exception:
-            pass
+        except Exception as finish_exc:
+            print(f"[AI-HUB] /jobs/finish failed for {job_id}: {finish_exc}", file=sys.stderr)
         raise ValueError(f"Invalid job_id path: {job_id}")
     ckpt_dir.mkdir(parents=True, exist_ok=True)
 
@@ -414,20 +435,21 @@ def run_resilient_job(
     if stage_handlers and stage in stage_handlers:
         try:
             stage_score = stage_handlers[stage](config)
+            stop_hb.set()
+            hb_thread.join(timeout=5.0)
             if not _state_flag("reaped"):
                 final_elapsed = _elapsed_since_hb()
+                stage_outcome = "preempted" if (sig_event.is_set() or _state_flag("preempt")) else "completed"
                 fp: dict[str, Any] = {
                     "job_id": job_id,
                     "backend": backend,
                     "worker_instance_id": worker_instance_id,
-                    "outcome": "completed",
+                    "outcome": stage_outcome,
                     "elapsed_sec": final_elapsed,
                     "cost_cents": estimate_cost_cents(backend, final_elapsed),
                 }
-                if stage_score is not None and math.isfinite(stage_score):
+                if stage_outcome == "completed" and stage_score is not None and math.isfinite(stage_score):
                     fp["eval_score"] = stage_score
-                stop_hb.set()
-                hb_thread.join(timeout=5.0)
                 _safe_finish(fp)
         except BaseException as exc:
             stop_hb.set()
@@ -447,8 +469,8 @@ def run_resilient_job(
                             "error": str(exc) or type(exc).__name__,
                         }
                     )
-                except Exception:
-                    pass
+                except Exception as finish_exc:
+                    print(f"[AI-HUB] /jobs/finish failed for {job_id}: {finish_exc}", file=sys.stderr)
             raise
         finally:
             stop_hb.set()
@@ -464,6 +486,9 @@ def run_resilient_job(
     try:
         if stage not in ("train", "proxy_search"):
             raise ValueError(f"Unsupported stage for training worker: {stage}")
+        max_steps = int(job["max_steps"])
+        batch_size = int(config.get("global_batch_size", 16))
+        seq_len = int(config.get("seq_len", 1024))
         if init_fn is not None:
             resolved_len = int(init_fn(config))
             if resolved_len > 0:
@@ -475,7 +500,9 @@ def run_resilient_job(
         else:
             cursor_idx = 0
 
-        if latest_ckpt and load_ckpt_fn is not None:
+        if latest_ckpt:
+            if load_ckpt_fn is None:
+                raise ValueError("latest_checkpoint present but load_ckpt_fn is None")
             resume_path = ckpt_dir / f"resume_{start_step}.safetensors"
             load_ckpt_fn(latest_ckpt["storage_uri"], latest_ckpt["sha256"], resume_path)
             resume_path.unlink(missing_ok=True)
@@ -483,6 +510,8 @@ def run_resilient_job(
         stop_hb.set()
         hb_thread.join(timeout=5.0)
         if is_main:
+            if hasattr(signal, "SIGBREAK") and prev_sigbreak is not None:
+                signal.signal(signal.SIGBREAK, prev_sigbreak)
             if prev_sigterm is not None:
                 signal.signal(signal.SIGTERM, prev_sigterm)
             if prev_sigint is not None:
@@ -502,8 +531,8 @@ def run_resilient_job(
                         "error": str(init_exc) or type(init_exc).__name__,
                     }
                 )
-            except Exception:
-                pass
+            except Exception as finish_exc:
+                print(f"[AI-HUB] /jobs/finish failed for {job_id}: {finish_exc}", file=sys.stderr)
         shutil.rmtree(ckpt_dir, ignore_errors=True)
         raise
 
@@ -553,32 +582,32 @@ def run_resilient_job(
             Path(f"{local_path}.opt.pt").unlink(missing_ok=True)
 
     start_time = time.monotonic()
-    max_steps = int(job["max_steps"])
-    batch_size = int(config.get("global_batch_size", 16))
-    seq_len = int(config.get("seq_len", 1024))
     if max_steps < 1 or batch_size < 1:
         stop_hb.set()
         hb_thread.join(timeout=5.0)
         if is_main:
+            if hasattr(signal, "SIGBREAK") and prev_sigbreak is not None:
+                signal.signal(signal.SIGBREAK, prev_sigbreak)
             if prev_sigterm is not None:
                 signal.signal(signal.SIGTERM, prev_sigterm)
             if prev_sigint is not None:
                 signal.signal(signal.SIGINT, prev_sigint)
         if not _state_flag("reaped"):
             try:
+                elapsed = _elapsed_since_hb()
                 _safe_finish(
                     {
                         "job_id": job_id,
                         "backend": backend,
                         "worker_instance_id": worker_instance_id,
                         "outcome": "failed",
-                        "elapsed_sec": _elapsed_since_hb(),
-                        "cost_cents": 0,
+                        "elapsed_sec": elapsed,
+                        "cost_cents": estimate_cost_cents(backend, elapsed),
                         "error": f"Invalid bounds: max_steps={max_steps}, batch_size={batch_size}",
                     }
                 )
-            except Exception:
-                pass
+            except Exception as finish_exc:
+                print(f"[AI-HUB] /jobs/finish failed for {job_id}: {finish_exc}", file=sys.stderr)
         shutil.rmtree(ckpt_dir, ignore_errors=True)
         raise ValueError(f"Invalid bounds: max_steps={max_steps}, batch_size={batch_size}")
     clean_exit = False
@@ -607,8 +636,6 @@ def run_resilient_job(
                                 min_next_step = max(min_next_step, in_flight_step)
                         except Exception as pend_exc:
                             timed_out_upload = True
-                            if in_flight_step is not None:
-                                min_next_step = max(min_next_step, in_flight_step)
                             reason = f"{reason}; prev_upload_err={pend_exc}"
                         finally:
                             pending_future = None
@@ -618,7 +645,8 @@ def run_resilient_job(
                             p = ckpt_dir / f"step_{cur_s}.safetensors"
                             save_ckpt_fn(p, cur_s)
                             _upload_and_commit(p, cur_s, cur_l, cur_g, cursor.idx)
-                            last_committed_step = cur_s
+                            if not _state_flag("reaped"):
+                                last_committed_step = cur_s
                         except Exception as pre_exc:
                             reason = f"{reason}; ckpt_save_err={pre_exc}"
                 if _state_flag("reaped"):
@@ -726,7 +754,7 @@ def run_resilient_job(
             "elapsed_sec": final_elapsed,
             "cost_cents": estimate_cost_cents(backend, final_elapsed),
         }
-        if eval_score is not None and math.isfinite(eval_score):
+        if outcome == "completed" and eval_score is not None and math.isfinite(eval_score):
             finish_payload["eval_score"] = eval_score
         _safe_finish(finish_payload)
         clean_exit = True
@@ -741,7 +769,7 @@ def run_resilient_job(
                         "job_id": job_id,
                         "backend": backend,
                         "worker_instance_id": worker_instance_id,
-                        "outcome": "failed",
+                        "outcome": "preempted" if (_state_flag("preempt") or isinstance(exc, (KeyboardInterrupt, SystemExit))) else "failed",
                         "elapsed_sec": final_elapsed,
                         "cost_cents": estimate_cost_cents(backend, final_elapsed),
                         "error": str(exc),
@@ -749,13 +777,15 @@ def run_resilient_job(
                         "config_signature": f"bs={batch_size},lr={config.get('lr', 'na')},seq={config.get('seq_len', 'na')}",
                     }
                 )
-            except Exception:
-                pass
+            except Exception as finish_exc:
+                print(f"[AI-HUB] /jobs/finish failed for {job_id}: {finish_exc}", file=sys.stderr)
         raise
     finally:
         stop_hb.set()
         hb_thread.join(timeout=5.0)
         if is_main:
+            if hasattr(signal, "SIGBREAK") and prev_sigbreak is not None:
+                signal.signal(signal.SIGBREAK, prev_sigbreak)
             if prev_sigterm is not None:
                 signal.signal(signal.SIGTERM, prev_sigterm)
             if prev_sigint is not None:

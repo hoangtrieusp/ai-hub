@@ -354,7 +354,7 @@ export default {
         if (stage === "proxy_search") {
           stmts.push(
             env.DB.prepare(
-              `UPDATE studies SET trials_spawned = trials_spawned + 1 WHERE study_id = ?`
+              `UPDATE studies SET trials_spawned = trials_spawned + 1 WHERE study_id = ? AND trials_spawned < max_trials`
             ).bind(studyId)
           );
         }
@@ -492,7 +492,7 @@ export default {
         .run();
 
       const latestCkpt = await env.DB.prepare(
-        `SELECT * FROM checkpoints WHERE job_id = ? AND tier != 'deleted' ORDER BY step DESC LIMIT 1`
+        `SELECT * FROM checkpoints WHERE job_id = ? AND ckpt_type = 'full_state' AND tier != 'deleted' ORDER BY step DESC LIMIT 1`
       )
         .bind(claimed.job_id)
         .first<Record<string, unknown>>();
@@ -552,8 +552,8 @@ export default {
         stmts.push(
           env.DB.prepare(
             `INSERT INTO telemetry (job_id, step, loss, grad_norm, lr, vram_mb, tokens_per_sec)
-             VALUES (?, ?, ?, ?, ?, ?, ?)`
-          ).bind(jobId, step, tLoss, tGrad, tLr, tVramClean, tTps)
+             SELECT ?, ?, ?, ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM jobs WHERE job_id = ? AND worker_instance_id = ? AND status = 'running')`
+          ).bind(jobId, step, tLoss, tGrad, tLr, tVramClean, tTps, jobId, workerId)
         );
       }
       await env.DB.batch(stmts);
@@ -687,7 +687,7 @@ export default {
       if (env.BUCKET && tier === "r2") {
         const oldR2 = await env.DB.prepare(
           `SELECT ckpt_id, storage_uri FROM checkpoints
-           WHERE job_id = ? AND tier = 'r2' AND is_best = 0
+           WHERE job_id = ? AND ckpt_type = 'full_state' AND tier = 'r2' AND is_best = 0
            ORDER BY step DESC LIMIT 20 OFFSET 2`
         )
           .bind(jobId)
@@ -697,7 +697,7 @@ export default {
           if (!key) continue;
           try {
             await env.BUCKET.delete(key);
-            await env.DB.prepare(`UPDATE checkpoints SET tier = 'deleted' WHERE ckpt_id = ?`)
+            await env.DB.prepare(`UPDATE checkpoints SET tier = 'deleted' WHERE ckpt_id = ? AND is_best = 0 AND tier = 'r2'`)
               .bind(row.ckpt_id)
               .run();
           } catch (gcErr) {
@@ -859,7 +859,7 @@ export default {
           .bind(jobId)
           .first<{ status: string; worker_instance_id: string | null; config_json: string }>();
         if (!job) return json({ error: "Job not found" }, 404);
-        if (job.status === "running" || job.worker_instance_id !== null) {
+        if (job.status === "running" || job.status === "completed" || job.worker_instance_id !== null) {
           return json({ error: "Cannot retry job with active worker" }, 409);
         }
         let parsedCfg: Record<string, unknown> = {};
@@ -914,7 +914,7 @@ export default {
 
       const where: string[] = [
         `j.job_id NOT LIKE 'smoke%'`,
-        `(j.config_json IS NULL OR (json_valid(j.config_json) AND json_extract(j.config_json, '$.model_id') IS NOT 'smoke-test'))`,
+        `(j.config_json IS NULL OR NOT json_valid(j.config_json) OR json_extract(j.config_json, '$.model_id') IS NOT 'smoke-test')`,
       ];
       const binds: unknown[] = [];
       if (project) {
@@ -928,6 +928,15 @@ export default {
 
       const rowLimit = aggregate ? 2000 : 200;
       const sql = `
+        WITH selected_jobs AS (
+          SELECT j.job_id, j.study_id, j.project, j.stage, j.status, j.target_backend,
+                 j.current_step, j.max_steps, j.best_val_loss, j.eval_score,
+                 j.config_json, j.updated_at
+          FROM jobs j
+          WHERE ${where.join(" AND ")}
+          ORDER BY j.updated_at DESC, j.job_id ASC
+          LIMIT ${rowLimit}
+        )
         SELECT j.job_id, j.study_id, j.project, j.stage, j.status, j.target_backend,
                j.current_step, j.max_steps, j.best_val_loss, j.eval_score,
                CASE WHEN json_valid(j.config_json) THEN json_extract(j.config_json, '$.model_id') END AS model_id,
@@ -937,12 +946,10 @@ export default {
                MAX(t.vram_mb) AS peak_vram_mb,
                ROUND(AVG(t.tokens_per_sec), 2) AS avg_tps,
                j.updated_at
-        FROM jobs j
+        FROM selected_jobs j
         LEFT JOIN telemetry t ON t.job_id = j.job_id
-        WHERE ${where.join(" AND ")}
         GROUP BY j.job_id
-        ORDER BY j.updated_at DESC, j.job_id ASC
-        LIMIT ${rowLimit}`;
+        ORDER BY j.updated_at DESC, j.job_id ASC`;
 
       const res = await env.DB.prepare(sql).bind(...binds).all<Record<string, unknown>>();
       const rows = res.results ?? [];
@@ -1000,11 +1007,6 @@ export default {
         }
         if (fmt === "csv") {
           const header = "trial_id,stage,n_seeds,lr,lora_r,mean_val_loss,std_val_loss,mean_eval_score,std_eval_score";
-          const csvCell = (v: unknown) => {
-            const raw = String(v ?? "");
-            const safe = /^[=+\-@\t\r]/.test(raw) ? `'${raw}` : raw;
-            return `"${safe.replace(/"/g, '""')}"`;
-          };
           const lines = aggRows.map((a) =>
             [a.trial_id, a.stage, a.n_seeds, a.lr, a.lora_r, a.mean_val_loss, a.std_val_loss, a.mean_eval_score, a.std_eval_score].map(csvCell).join(",")
           );
@@ -1096,22 +1098,32 @@ export default {
   },
 
   async scheduled(_event: ScheduledEvent, env: Env, _ctx: ExecutionContext): Promise<void> {
-    await refreshExpiredQuotas(env.DB);
+    try {
+      await refreshExpiredQuotas(env.DB);
+    } catch (err) {
+      console.error("scheduled refreshExpiredQuotas failed:", err);
+    }
 
-    const zombies = await env.DB.prepare(
-      `UPDATE jobs
-       SET status = CASE WHEN retry_count + 1 < max_retries THEN 'preempted' ELSE 'failed' END,
-           retry_count = retry_count + 1,
-           running_backend = NULL,
-           worker_instance_id = NULL,
-           last_error = 'heartbeat_timeout_reaped',
-           updated_at = unixepoch()
-       WHERE status = 'running' AND COALESCE(last_heartbeat_at, updated_at) < unixepoch() - 300
-       RETURNING job_id, status`
-    ).all<{ job_id: string; status: string }>();
+    let zombieResults: { job_id: string; status: string }[] = [];
+    try {
+      const zombies = await env.DB.prepare(
+        `UPDATE jobs
+         SET status = CASE WHEN retry_count + 1 < max_retries THEN 'preempted' ELSE 'failed' END,
+             retry_count = retry_count + 1,
+             running_backend = NULL,
+             worker_instance_id = NULL,
+             last_error = 'heartbeat_timeout_reaped',
+             updated_at = unixepoch()
+         WHERE status = 'running' AND COALESCE(last_heartbeat_at, updated_at) < unixepoch() - 300
+         RETURNING job_id, status`
+      ).all<{ job_id: string; status: string }>();
+      zombieResults = zombies.results ?? [];
+    } catch (err) {
+      console.error("scheduled zombie reap failed:", err);
+    }
 
-    await env.DB.batch([
-      env.DB.prepare(
+    try {
+      await env.DB.prepare(
         `UPDATE jobs
          SET running_backend = NULL,
              worker_instance_id = NULL,
@@ -1119,21 +1131,39 @@ export default {
          WHERE status IN ('paused', 'pruned', 'cancelled')
            AND worker_instance_id IS NOT NULL
            AND MAX(COALESCE(last_heartbeat_at, 0), COALESCE(updated_at, 0)) < unixepoch() - 300`
-      ),
-      env.DB.prepare(
+      ).run();
+    } catch (err) {
+      console.error("scheduled stale worker cleanup failed:", err);
+    }
+
+    try {
+      await env.DB.prepare(
         `UPDATE backend_quotas
          SET active_sessions = (
            SELECT COUNT(*) FROM jobs WHERE jobs.running_backend = backend_quotas.backend AND jobs.worker_instance_id IS NOT NULL
          ),
          updated_at = unixepoch()`
-      ),
-      env.DB.prepare(`DELETE FROM telemetry WHERE ts < unixepoch() - 604800`),
-    ]);
+      ).run();
+    } catch (err) {
+      console.error("scheduled active_sessions reconciliation failed:", err);
+    }
 
-    await Promise.allSettled(
-      (zombies.results ?? [])
-        .filter((z) => z.status === "failed")
-        .map((z) => sendGeminiAlert(env, `ZOMBIE FATAL ${z.job_id}`, { job_id: z.job_id }))
-    );
+    try {
+      await env.DB.prepare(
+        `DELETE FROM telemetry WHERE id IN (SELECT id FROM telemetry WHERE ts < unixepoch() - 604800 LIMIT 5000)`
+      ).run();
+    } catch (err) {
+      console.error("scheduled telemetry prune failed:", err);
+    }
+
+    try {
+      await Promise.allSettled(
+        zombieResults
+          .filter((z) => z.status === "failed")
+          .map((z) => sendGeminiAlert(env, `ZOMBIE FATAL ${z.job_id}`, { job_id: z.job_id }))
+      );
+    } catch (err) {
+      console.error("scheduled zombie alert failed:", err);
+    }
   },
 };

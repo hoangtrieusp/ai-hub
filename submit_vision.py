@@ -7,6 +7,7 @@ import argparse
 import json
 import os
 import tempfile
+import urllib.error
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -29,17 +30,43 @@ from dispatch import dispatch_once
 
 _SKIP_DIRS = {"__pycache__", ".git", ".venv", "venv", ".mypy_cache", ".pytest_cache", "node_modules"}
 _SKIP_FILES = {".env", ".env.local", ".DS_Store"}
+_MAX_BUNDLE_BYTES = 500 * 1024 * 1024
 
 
-def _zip_dir(src_dir: Path, dest_zip: Path) -> None:
+def _require_env(name: str) -> str:
+    val = (os.environ.get(name) or "").strip()
+    if not val:
+        raise RuntimeError(f"Missing required environment variable: {name}")
+    return val
+
+
+def _zip_dir(src_dir: Path, dest_zip: Path, max_bytes: int = _MAX_BUNDLE_BYTES) -> None:
+    total_bytes = 0
     with zipfile.ZipFile(dest_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         for p in sorted(src_dir.rglob("*")):
-            if not p.is_file():
+            if p.is_symlink() or not p.is_file():
                 continue
             rel = p.relative_to(src_dir)
             if any(part in _SKIP_DIRS for part in rel.parts) or p.name in _SKIP_FILES or p.name.startswith(".env."):
                 continue
+            size = p.stat().st_size
+            total_bytes += size
+            if total_bytes > max_bytes:
+                raise ValueError(f"Bundle exceeds max size limit ({max_bytes // (1024 * 1024)} MB): {rel.as_posix()}")
             zf.write(p, arcname=rel.as_posix())
+
+
+def _parse_extra_env(pairs: list[str]) -> dict[str, str]:
+    env: dict[str, str] = {}
+    for pair in pairs:
+        if "=" not in pair:
+            raise ValueError(f"Invalid --env entry (expected KEY=VAL): {pair!r}")
+        k, v = pair.split("=", 1)
+        k = k.strip()
+        if not k:
+            raise ValueError(f"Empty key in --env entry: {pair!r}")
+        env[k] = v
+    return env
 
 
 def submit_job(
@@ -57,10 +84,13 @@ def submit_job(
     fallback_backend: str = "",
     auto_dispatch: bool = True,
 ) -> dict:
-    hf_repo = os.environ["HF_CKPT_REPO"]
-    hf_token = os.environ["HF_TOKEN"]
-    hub_url = os.environ["AI_HUB_URL"].rstrip("/")
-    admin_token = os.environ["AI_HUB_ADMIN_TOKEN"]
+    if HfApi is None:
+        raise RuntimeError("Install huggingface_hub to use submit_vision.py")
+
+    hf_repo = _require_env("HF_CKPT_REPO")
+    hf_token = _require_env("HF_TOKEN")
+    hub_url = _require_env("AI_HUB_URL").rstrip("/")
+    admin_token = _require_env("AI_HUB_ADMIN_TOKEN")
 
     bundle_hf_path = f"bundles/{job_id}.zip"
     if bundle.is_dir():
@@ -113,18 +143,26 @@ def submit_job(
         },
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=20) as resp:
-        res = json.loads(resp.read().decode("utf-8"))
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            res = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", errors="replace")[:500]
+        raise RuntimeError(f"POST /jobs failed with HTTP {exc.code}: {body}") from exc
+
     print(f"[SUBMIT] Enqueued job {job_id} on {backend}: {res}", flush=True)
 
     if auto_dispatch:
+        print(f"[SUBMIT] Dispatching {job_id}...", flush=True)
         dispatch_once(hub_url, admin_token)
     return res
 
 
 def download_artifacts(job_id: str, dest: Path) -> Path:
-    hf_repo = os.environ["HF_CKPT_REPO"]
-    hf_token = os.environ["HF_TOKEN"]
+    if snapshot_download is None:
+        raise RuntimeError("Install huggingface_hub to use submit_vision.py")
+    hf_repo = _require_env("HF_CKPT_REPO")
+    hf_token = _require_env("HF_TOKEN")
     dest.mkdir(parents=True, exist_ok=True)
     snapshot_download(
         repo_id=hf_repo,
@@ -154,6 +192,7 @@ def main() -> None:
     p_sub.add_argument("--output-dir", default="outputs")
     p_sub.add_argument("--metric-file", default="")
     p_sub.add_argument("--metric-key", default="")
+    p_sub.add_argument("--env", action="append", default=[], help="Extra env var KEY=VAL (repeatable)")
     p_sub.add_argument("--no-dispatch", action="store_true")
 
     p_dl = sub.add_parser("download", help="Download completed job artifacts from HF Hub")
@@ -173,6 +212,7 @@ def main() -> None:
             output_dir=args.output_dir,
             metric_file=args.metric_file,
             metric_key=args.metric_key,
+            extra_env=_parse_extra_env(args.env),
             fallback_backend=args.fallback,
             auto_dispatch=not args.no_dispatch,
         )

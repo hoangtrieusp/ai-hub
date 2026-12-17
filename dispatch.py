@@ -58,7 +58,10 @@ def set_windows_keep_awake(enable: bool) -> None:
         ES_CONTINUOUS = 0x80000000
         ES_SYSTEM_REQUIRED = 0x00000001
         flags = (ES_CONTINUOUS | ES_SYSTEM_REQUIRED) if enable else ES_CONTINUOUS
-        ctypes.windll.kernel32.SetThreadExecutionState(flags)
+        k32 = ctypes.windll.kernel32
+        k32.SetThreadExecutionState.argtypes = [ctypes.c_uint32]
+        k32.SetThreadExecutionState.restype = ctypes.c_uint32
+        k32.SetThreadExecutionState(flags)
 
 
 def _hub_get(hub_url: str, token: str, path: str) -> bytes:
@@ -99,20 +102,24 @@ def kaggle_kernel_is_idle(slug: str) -> bool:
             ["kaggle", "kernels", "status", slug],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             env=clean_subprocess_env(),
             timeout=30,
             check=False,
         )
     except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
         return False
-    out = (res.stdout + res.stderr).upper()
-    if "404" in out or "NOT FOUND" in out:
+    out = ((res.stdout or "") + "\n" + (res.stderr or "")).upper()
+    if re.search(r"\bHTTP\s*404\b|\b404\s*[-:]?\s*(?:CLIENT\s+ERROR|NOT\s+FOUND)\b|KERNEL\s+.*\bNOT\s+FOUND\b", out):
         return True
     if res.returncode != 0:
         return False
     if any(err in out for err in ("401", "403", "UNAUTHORIZED", "FORBIDDEN", "EXCEPTION", "TIMED OUT")):
         return False
-    return not any(s in out for s in ("QUEUED", "RUNNING", "CANCELREQUESTED", "CANCEL_REQUESTED"))
+    if any(s in out for s in ("QUEUED", "RUNNING", "CANCELREQUESTED", "CANCEL_REQUESTED")):
+        return False
+    return bool(re.search(r"\b(?:COMPLETE|ERROR|CANCEL_ACKNOWLEDGED)\b", out))
 
 
 def _build_kaggle_bundle(kdir: Path, entry_script: Path, deps: list[tuple[Path, str]]) -> str:
@@ -152,6 +159,10 @@ def _build_kaggle_bundle(kdir: Path, entry_script: Path, deps: list[tuple[Path, 
 
 def trigger_kaggle(backend: str) -> bool:
     prof = KAGGLE_PROFILES[backend]
+    slug = str(prof.get("id") or "").strip()
+    if not slug or slug.startswith("your-kaggle-username/"):
+        print(f"[DISPATCH] Skip {backend}: placeholder or missing Kaggle slug ({slug!r}).")
+        return False
     last_push = _LAST_KAGGLE_PUSH.get(backend)
     if last_push is not None and (time.monotonic() - last_push) < KAGGLE_PUSH_COOLDOWN_SEC:
         print(f"[DISPATCH] Skip {backend}: within push cooldown window.")
@@ -232,15 +243,26 @@ def _pid_alive(pid: int) -> bool:
     if pid <= 0:
         return False
     if os.name == "nt":
-        handle = ctypes.windll.kernel32.OpenProcess(0x1000, False, pid)
+        from ctypes import wintypes
+
+        k32 = ctypes.windll.kernel32
+        k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        k32.OpenProcess.restype = wintypes.HANDLE
+        k32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+        k32.GetExitCodeProcess.restype = wintypes.BOOL
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        k32.CloseHandle.restype = wintypes.BOOL
+        handle = k32.OpenProcess(0x1000, False, pid)
         if not handle:
             return False
-        code = ctypes.c_ulong()
-        ok = ctypes.windll.kernel32.GetExitCodeProcess(handle, ctypes.byref(code))
-        ctypes.windll.kernel32.CloseHandle(handle)
+        code = wintypes.DWORD()
+        ok = k32.GetExitCodeProcess(handle, ctypes.byref(code))
+        k32.CloseHandle(handle)
         return bool(ok and code.value == 259)
     try:
         os.kill(pid, 0)
+        return True
+    except PermissionError:
         return True
     except OSError:
         return False
@@ -348,20 +370,28 @@ def dispatch_once(hub_url: str, admin_token: str, cloud_only: bool = False, min_
 
         backend = job["target_backend"]
         fb = job.get("fallback_backend")
-        if job["status"] == "preempted" and fb and not (cloud_only and fb == "local_4060"):
+        fb_allowed = bool(fb) and not (cloud_only and fb == "local_4060")
+        if fb_allowed and (job["status"] == "preempted" or (cloud_only and backend == "local_4060")):
             fb_ok, _ = _has_quota(fb)
             if fb_ok and fb not in pushed_kaggle:
                 backend = fb
 
         if backend in pushed_kaggle:
-            print(f"[DISPATCH] Skip {job['job_id']}: {backend} already pushed in this tick.")
-            continue
+            if fb_allowed and fb != backend and fb not in pushed_kaggle and _has_quota(fb)[0]:
+                backend = fb
+            else:
+                print(f"[DISPATCH] Skip {job['job_id']}: {backend} already pushed in this tick.")
+                continue
 
         q = quotas.setdefault(backend, {"active_sessions": 0, "max_concurrent": 1})
         ok_q, reason_q = _has_quota(backend)
         if not ok_q:
-            print(f"[DISPATCH] Skip {job['job_id']}: {backend} {reason_q}.")
-            continue
+            if fb_allowed and fb != backend and fb not in pushed_kaggle and _has_quota(fb)[0]:
+                backend = fb
+                q = quotas.setdefault(backend, {"active_sessions": 0, "max_concurrent": 1})
+            else:
+                print(f"[DISPATCH] Skip {job['job_id']}: {backend} {reason_q}.")
+                continue
 
         dispatched = False
         try:
@@ -414,7 +444,7 @@ def watch_loop(hub_url: str, admin_token: str, interval: int = 10, mode: str = "
     while True:
         try:
             state = get_hub_status(hub_url, admin_token)
-            os.system("cls" if os.name == "nt" else "clear")
+            print("\033[2J\033[H", end="", flush=True)
             print(f"=== AI-HUB LIVE STATUS [MODE: {mode.upper()}] ({time.strftime('%H:%M:%S')}) ===")
             print("\n[QUOTAS]")
             for q in state.get("quotas", []):
@@ -442,8 +472,11 @@ def main() -> None:
     parser.add_argument("--format", choices=["md", "csv", "json", "tex"], default="md", help="Export format")
     args = parser.parse_args()
 
-    hub_url = os.environ["AI_HUB_URL"]
-    admin_token = os.environ["AI_HUB_ADMIN_TOKEN"]
+    hub_url = os.environ.get("AI_HUB_URL", "").strip()
+    admin_token = os.environ.get("AI_HUB_ADMIN_TOKEN", "").strip()
+    if not hub_url or not admin_token:
+        missing = [name for name, val in (("AI_HUB_URL", hub_url), ("AI_HUB_ADMIN_TOKEN", admin_token)) if not val]
+        raise RuntimeError(f"Missing required environment variable(s): {', '.join(missing)}")
 
     if args.export is not None:
         print(export_research_report(hub_url, admin_token, project=args.export, fmt=args.format))

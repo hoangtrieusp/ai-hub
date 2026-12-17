@@ -113,7 +113,7 @@ npx wrangler login
 2. Xóa code mặc định, dán toàn bộ nội dung file `apps_script_bridge.gs` vào.
 3. Vào **Project Settings (bánh răng) → Script Properties → Add script property**, thêm 4 biến:
    - `WEBHOOK_SECRET`: trùng với `ALERT_WEBHOOK_SECRET` ở Bước 3.
-   - `CMD_SECRET`: bí mật xác thực lệnh email (có thể đặt trùng hoặc riêng với `WEBHOOK_SECRET`).
+   - `CMD_SECRET`: bí mật xác thực lệnh email (**bắt buộc khác** `WEBHOOK_SECRET`, khớp với `apps_script_bridge.gs`).
    - `AI_HUB_URL`: URL Cloudflare Worker ở Bước 3.
    - `AI_HUB_ADMIN_TOKEN`: trùng với `HUB_ADMIN_TOKEN` ở Bước 3.
    Khi gửi lệnh điều khiển qua Gmail tới chính bạn, chèn `[AI-HUB-CMD] {"action":"pause","job_id":"...","secret":"<CMD_SECRET>"}` vào nội dung email.

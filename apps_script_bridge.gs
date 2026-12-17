@@ -11,8 +11,9 @@
  */
 
 function constantTimeEqual_(a, b) {
-  var sa = String(a || "");
-  var sb = String(b || "");
+  if (typeof a !== "string" || typeof b !== "string") return false;
+  var sa = a;
+  var sb = b;
   if (!sa || !sb || sa.length !== sb.length) return false;
   var diff = 0;
   for (var i = 0; i < sa.length; i++) {
@@ -61,16 +62,28 @@ function doPost(e) {
   if (!payload || typeof payload !== "object" || Array.isArray(payload)) return ContentService.createTextOutput("Bad Request");
   if (!constantTimeEqual_(payload.secret, expected)) return ContentService.createTextOutput("Forbidden");
 
+  var rlLock = LockService.getScriptLock();
+  var rlKey = "notify_rl_" + Math.floor(Date.now() / 600000);
   var cache = CacheService.getScriptCache();
-  var count = parseInt(cache.get("notify_rl_count") || "0", 10);
-  if (count >= 20) return ContentService.createTextOutput("Rate Limited");
-  cache.put("notify_rl_count", String(count + 1), 600);
+  var gotRl = rlLock.tryLock(500);
+  try {
+    var count = parseInt(cache.get(rlKey) || "0", 10);
+    if (count >= 20) return ContentService.createTextOutput("Rate Limited");
+    cache.put(rlKey, String(count + 1), 660);
+  } finally {
+    if (gotRl) rlLock.releaseLock();
+  }
 
   var owner = Session.getEffectiveUser().getEmail();
   var rawSubject = String(payload.subject || "Notification").replace(/[\x00-\x1f\x7f]+/g, " ").slice(0, 150);
   var subject = "[AI-HUB-NOTIFY] " + rawSubject;
   var body = JSON.stringify(payload.data || {}, null, 2).slice(0, 8000).replace(/\[AI-HUB-CMD\]/g, "[AI-HUB-CMD-ESCAPED]");
-  GmailApp.sendEmail(owner, subject, body);
+  try {
+    GmailApp.sendEmail(owner, subject, body);
+  } catch (mailErr) {
+    console.error("doPost sendEmail failed: " + mailErr);
+    return ContentService.createTextOutput("Email Error");
+  }
   return ContentService.createTextOutput("OK");
 }
 
@@ -81,8 +94,17 @@ function pollCommands() {
   var adminToken = String(props.getProperty("AI_HUB_ADMIN_TOKEN") || "");
   var cmdSecret = String(props.getProperty("CMD_SECRET") || "");
   var webhookSecret = String(props.getProperty("WEBHOOK_SECRET") || "");
-  if (!hubUrl || !adminToken || !cmdSecret) return;
-  if (webhookSecret && constantTimeEqual_(cmdSecret, webhookSecret)) return;
+  if (!hubUrl || !adminToken || !cmdSecret) {
+    console.error("pollCommands disabled: missing AI_HUB_URL, AI_HUB_ADMIN_TOKEN, or CMD_SECRET");
+    return;
+  }
+  if (webhookSecret && constantTimeEqual_(cmdSecret, webhookSecret)) {
+    console.error("pollCommands disabled: CMD_SECRET must be distinct from WEBHOOK_SECRET");
+    return;
+  }
+  var lock = LockService.getScriptLock();
+  if (!lock.tryLock(1000)) return;
+  try {
 
   var allowedActions = { pause: true, resume: true, cancel: true, retry: true, status: true };
   var cache = CacheService.getScriptCache();
@@ -98,8 +120,9 @@ function pollCommands() {
       if (!msg.isUnread()) continue;
       var subj = String(msg.getSubject() || "");
       if (subj.indexOf("[AI-HUB-ACK]") !== -1 || subj.indexOf("[AI-HUB-NOTIFY]") !== -1) { msg.markRead(); continue; }
-      if (extractEmail_(msg.getFrom()) !== owner) continue;
-      if (Date.now() - msg.getDate().getTime() > 30 * 60 * 1000) { msg.markRead(); continue; }
+      if (extractEmail_(msg.getFrom()) !== owner) { try { msg.markRead(); } catch (e) {} continue; }
+      var msgAgeMs = Date.now() - msg.getDate().getTime();
+      if (msgAgeMs > 30 * 60 * 1000 || msgAgeMs < -5 * 60 * 1000) { console.warn("Dropped expired/future cmd ageMs=" + msgAgeMs); try { msg.markRead(); } catch (e) {} continue; }
 
       var rawJson = extractCmdJson_(String(msg.getPlainBody() || "").replace(/^>.*$/gm, ""));
       if (!rawJson) { msg.markRead(); continue; }
@@ -112,7 +135,7 @@ function pollCommands() {
       var cleanCmd = { action: String(cmdObj.action) };
       if (cmdObj.job_id !== undefined && cmdObj.job_id !== null) {
         var jid = String(cmdObj.job_id).trim();
-        if (!/^[A-Za-z0-9._-]{1,64}$/.test(jid)) { msg.markRead(); continue; }
+        if (!/^[A-Za-z0-9._-]{1,64}$/.test(jid) || jid.indexOf("..") !== -1) { console.warn("Invalid job_id"); try { msg.markRead(); } catch (e) {} continue; }
         cleanCmd.job_id = jid;
       }
 
@@ -128,7 +151,9 @@ function pollCommands() {
           msg.markRead(); processed++;
           GmailApp.sendEmail(owner, "[AI-HUB-ACK] " + cleanCmd.action, "Status: " + code + "\n" + resp.getContentText().slice(0, 2000));
         } else if (code >= 400 && code < 500 && code !== 429) {
-          msg.markRead(); processed++;
+          console.error("Command rejected HTTP " + code + ": " + String(resp.getContentText() || "").slice(0, 200));
+          try { msg.markRead(); } catch (e) {} processed++;
+          try { GmailApp.sendEmail(owner, "[AI-HUB-ACK] Command Rejected (HTTP " + code + ")", "Action: " + cleanCmd.action + "\nJob: " + (cleanCmd.job_id || "(none)") + "\n" + String(resp.getContentText() || "").slice(0, 500)); } catch (mailErr) { console.error("ACK sendEmail failed: " + mailErr); }
         } else {
           var attempts = parseInt(cache.get(retryKey) || "0", 10) + 1;
           cache.put(retryKey, String(attempts), 3600);
@@ -140,5 +165,8 @@ function pollCommands() {
         if (errAttempts >= 3) { msg.markRead(); GmailApp.sendEmail(owner, "[AI-HUB-ACK] Command Failed", "Network error after 3 attempts."); }
       }
     }
+  }
+  } finally {
+    lock.releaseLock();
   }
 }

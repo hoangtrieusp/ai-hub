@@ -49,7 +49,8 @@ def first_finish_search(
                 fallback = fallback or ans
                 if verifier_fn is None or verifier_fn(ans):
                     return ans
-            except Exception:
+            except Exception as exc:
+                print(f"[first_finish_search] Worker error: {str(exc)[:120]}", file=sys.stderr)
                 continue
         return fallback
     except concurrent.futures.TimeoutError:
@@ -83,7 +84,8 @@ def _s1_parallel_solve(prompt: str, task_type: str = "math", k_samples: int = 1,
                 ans = fut.result()
                 if ans and ans.strip():
                     samples.append(ans)
-            except Exception:
+            except Exception as exc:
+                print(f"[_s1_parallel_solve] Worker error: {str(exc)[:120]}", file=sys.stderr)
                 continue
     except concurrent.futures.TimeoutError:
         pass
@@ -111,9 +113,9 @@ def symbolic_moa_solve(prompt: str, timeout_s: float = 50.0, k_samples: int = 1,
     or_model = os.environ.get("OPENROUTER_MODEL", "qwen/qwen3-32b:free")
     proposers: list[tuple[str, str, str, str]] = []
     if (os.environ.get("GROQ_API_KEY") or "").strip():
-        proposers.append(("groq", "https://api.groq.com/openai/v1", os.environ["GROQ_API_KEY"], groq_model))
+        proposers.append(("groq", "https://api.groq.com/openai/v1", os.environ["GROQ_API_KEY"].strip(), groq_model))
     if (os.environ.get("OPENROUTER_API_KEY") or "").strip():
-        proposers.append(("openrouter", "https://openrouter.ai/api/v1", os.environ["OPENROUTER_API_KEY"], or_model))
+        proposers.append(("openrouter", "https://openrouter.ai/api/v1", os.environ["OPENROUTER_API_KEY"].strip(), or_model))
 
     draft_pairs: list[tuple[str, str]] = []
     if proposers:
@@ -126,8 +128,9 @@ def symbolic_moa_solve(prompt: str, timeout_s: float = 50.0, k_samples: int = 1,
                     res = fut.result()
                     if res and res.strip():
                         draft_pairs.append((fut_to_prov[fut], res))
-                except Exception:
-                    pass
+                except Exception as exc:
+                    print(f"[symbolic_moa_solve] Proposer {fut_to_prov[fut]} error: {str(exc)[:120]}", file=sys.stderr)
+                    continue
         except concurrent.futures.TimeoutError:
             pass
         finally:
@@ -162,9 +165,10 @@ def symbolic_moa_solve(prompt: str, timeout_s: float = 50.0, k_samples: int = 1,
         for prov in list(by_prov):
             if by_prov[prov] and len(selected_drafts) < 4:
                 selected_drafts.append(by_prov[prov].pop(0))
+    tally_section = f"Extracted Answer Vote Tally ({len(drafts)} samples): {vote_summary}\n\n" if task_type == "math" else ""
     agg_prompt = (
         f"Original Question:\n{prompt}\n\n"
-        f"Extracted Answer Vote Tally ({len(drafts)} samples): {vote_summary}\n\n"
+        f"{tally_section}"
         "Below are representative candidate solutions. "
         "Critically verify each step, resolve disagreements, and produce one concise, accurate final answer:\n\n"
         + "\n---\n".join(f"Expert {i + 1}:\n{_clip_draft(d, 2500)}" for i, d in enumerate(selected_drafts))
@@ -174,11 +178,18 @@ def symbolic_moa_solve(prompt: str, timeout_s: float = 50.0, k_samples: int = 1,
 
 
 def eval_benchmark(input_jsonl: Path, mode: str = "moa", k_samples: int = 1) -> dict[str, Any]:
-    rows = [json.loads(ln) for ln in input_jsonl.read_text(encoding="utf-8").splitlines() if ln.strip()]
-    if not rows:
+    raw_lines = [ln for ln in input_jsonl.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    if not raw_lines:
         raise ValueError(f"Input JSONL is empty: {input_jsonl}")
-    passed = 0
+    rows: list[dict[str, Any]] = []
     errors = 0
+    for lineno, ln in enumerate(raw_lines, start=1):
+        try:
+            rows.append(json.loads(ln))
+        except json.JSONDecodeError as exc:
+            errors += 1
+            print(f"[eval_benchmark] Skipping invalid JSON on line {lineno}: {str(exc)[:120]}", file=sys.stderr)
+    passed = 0
     latencies: list[float] = []
     for row in rows:
         t0 = time.monotonic()
@@ -199,13 +210,14 @@ def eval_benchmark(input_jsonl: Path, mode: str = "moa", k_samples: int = 1) -> 
         except Exception:
             errors += 1
         latencies.append(time.monotonic() - t0)
-    total = max(1, len(rows))
+    total_items = len(raw_lines)
+    total = max(1, total_items)
     return {
-        "total": len(rows),
+        "total": total_items,
         "passed": passed,
         "errors": errors,
         "eval_score": round(passed / total, 4),
-        "avg_latency_s": round(sum(latencies) / total, 3),
+        "avg_latency_s": round(sum(latencies) / max(1, len(latencies)), 3),
     }
 
 
@@ -218,11 +230,14 @@ if __name__ == "__main__":
     parser.add_argument("--input-jsonl", type=Path, default=None)
     parser.add_argument("--output-json", type=Path, default=None)
     args = parser.parse_args()
+    if args.k <= 0:
+        parser.error("--k must be >= 1")
     if args.mode == "eval":
         if not args.input_jsonl:
             raise SystemExit("--input-jsonl required for --mode eval")
         payload = json.dumps(eval_benchmark(args.input_jsonl, mode=args.eval_mode, k_samples=args.k), indent=2, ensure_ascii=False)
         if args.output_json:
+            args.output_json.parent.mkdir(parents=True, exist_ok=True)
             args.output_json.write_text(payload, encoding="utf-8")
         else:
             print(payload)

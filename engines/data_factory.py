@@ -7,11 +7,13 @@ import ast
 import concurrent.futures
 import hashlib
 import http.client
+import importlib.util
 import json
 import math
 import os
 import random
 import re
+import signal
 import subprocess
 import sys
 import tempfile
@@ -193,6 +195,8 @@ def _extract_code_block(text: str) -> str:
 
 
 def verify_code(solution_code: str, test_code: str, timeout_s: int = 5) -> bool:
+    if importlib.util.find_spec("pytest") is None:
+        return False
     solution_code = _extract_code_block(solution_code)
     test_code = _extract_code_block(test_code)
     if not solution_code or not test_code:
@@ -211,24 +215,40 @@ def verify_code(solution_code: str, test_code: str, timeout_s: int = 5) -> bool:
             "TEMP": tmp,
             "TMP": tmp,
         }
-        for os_key in ("SYSTEMROOT", "WINDIR", "USERPROFILE", "LOCALAPPDATA"):
+        for os_key in ("SYSTEMROOT", "WINDIR", "USERPROFILE", "LOCALAPPDATA", "PYTHONUSERBASE"):
             if os_key in os.environ:
                 safe_env[os_key] = os.environ[os_key]
+        is_posix = os.name == "posix"
+        cmd = [
+            sys.executable, "-m", "pytest", "-q", "--noconftest",
+            "-p", "no:cacheprovider", "-p", "no:pytester",
+            "-p", "no:monkeypatch", "-p", "no:tmpdir",
+            "--rootdir", tmp, str(p / "test_solution.py"),
+        ]
         try:
-            res = subprocess.run(
-                [
-                    sys.executable, "-m", "pytest", "-q", "--noconftest",
-                    "-p", "no:cacheprovider", "-p", "no:pytester",
-                    "-p", "no:monkeypatch", "-p", "no:tmpdir",
-                    "--rootdir", tmp, str(p / "test_solution.py"),
-                ],
+            proc = subprocess.Popen(
+                cmd,
                 cwd=tmp,
                 env=safe_env,
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                timeout=timeout_s,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=is_posix,
             )
-            return res.returncode == 0
-        except (subprocess.TimeoutExpired, FileNotFoundError):
+            try:
+                returncode = proc.wait(timeout=timeout_s)
+                return returncode == 0
+            except subprocess.TimeoutExpired:
+                if is_posix:
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                else:
+                    proc.kill()
+                proc.wait()
+                return False
+        except OSError as exc:
+            print(f"[data_factory] verify_code OS error: {exc}", file=sys.stderr)
             return False
 
 
@@ -274,17 +294,27 @@ def deduplicate_prompts(items: list[dict[str, Any]], jaccard_thresh: float = 0.8
 
 def _curate_one(item: dict[str, Any], rollouts_per_item: int) -> dict[str, Any] | None:
     task = item.get("task", "math")
+    if not isinstance(item.get("prompt"), str):
+        raise ValueError("Invalid item schema: 'prompt' must be a string")
     if task == "math" and item.get("gold") is None:
-        return None
+        raise ValueError("Invalid item schema: math task missing 'gold'")
+    if task != "math" and not item.get("test_code"):
+        raise ValueError(f"Invalid item schema: task {task!r} missing 'test_code'")
     passed_traces: list[str] = []
+    provider_failures = 0
+    last_exc: Exception | None = None
     for _ in range(rollouts_per_item):
         try:
             trace, _provider = generate_with_free_cascade(item["prompt"])
-        except Exception:
+        except Exception as exc:
+            provider_failures += 1
+            last_exc = exc
             continue
         ok = verify_math(trace, str(item.get("gold", ""))) if task == "math" else verify_code(trace, str(item.get("test_code", "")))
         if ok:
             passed_traces.append(trace)
+    if rollouts_per_item > 0 and provider_failures == rollouts_per_item:
+        raise RuntimeError(f"All {rollouts_per_item} rollouts failed: {last_exc}") from last_exc
     pass_rate = len(passed_traces) / max(1, rollouts_per_item)
     keep = pass_rate > 0.0 if rollouts_per_item <= 1 else (0.0 < pass_rate < 1.0)
     if keep:
@@ -304,42 +334,99 @@ def curate_s1k_batch(
     output_jsonl: Path = Path("curated_s1k.jsonl"),
     max_workers: int = 4,
 ) -> dict[str, Any]:
-    unique_items = deduplicate_prompts(raw_items)
+    errors = 0
+    timed_out = False
+    pending = 0
+    max_error_samples = 5
+    error_samples: list[str] = []
+
+    def _record_error(msg: str) -> None:
+        if len(error_samples) < max_error_samples:
+            error_samples.append(msg)
+
+    valid_items: list[dict[str, Any]] = []
+    for idx, item in enumerate(raw_items):
+        if not isinstance(item, dict):
+            errors += 1
+            _record_error(f"item[{idx}]: expected dict")
+            continue
+        task = item.get("task", "math")
+        if not isinstance(item.get("prompt"), str):
+            errors += 1
+            _record_error(f"item[{idx}]: invalid or missing 'prompt'")
+            continue
+        if task != "math" and not item.get("test_code"):
+            errors += 1
+            _record_error(f"item[{idx}]: task {task!r} missing 'test_code'")
+            continue
+        valid_items.append(item)
+
+    unique_items = deduplicate_prompts(valid_items)
     curated_count = 0
+    output_jsonl = Path(output_jsonl)
     output_jsonl.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = output_jsonl.with_name(f"{output_jsonl.name}.tmp")
 
-    with output_jsonl.open("w", encoding="utf-8") as out_f:
-        if max_workers <= 1 or len(unique_items) <= 1:
-            for item in unique_items:
-                try:
-                    res = _curate_one(item, rollouts_per_item)
-                except Exception:
-                    continue
-                if res is not None:
-                    out_f.write(json.dumps(res, ensure_ascii=False) + "\n")
-                    out_f.flush()
-                    curated_count += 1
-        else:
-            workers = min(max_workers, len(unique_items))
-            batch_timeout = min(18000, max(180, math.ceil(len(unique_items) / max(1, workers)) * 180))
-            pool = concurrent.futures.ThreadPoolExecutor(max_workers=workers)
-            try:
-                futs = [pool.submit(_curate_one, item, rollouts_per_item) for item in unique_items]
-                for fut in concurrent.futures.as_completed(futs, timeout=batch_timeout):
+    try:
+        with tmp_path.open("w", encoding="utf-8") as out_f:
+            if max_workers <= 1 or len(unique_items) <= 1:
+                for item in unique_items:
                     try:
-                        res = fut.result()
-                        if res is not None:
-                            out_f.write(json.dumps(res, ensure_ascii=False) + "\n")
-                            out_f.flush()
-                            curated_count += 1
-                    except Exception:
+                        res = _curate_one(item, rollouts_per_item)
+                    except Exception as exc:
+                        errors += 1
+                        _record_error(str(exc))
                         continue
-            except concurrent.futures.TimeoutError:
+                    if res is not None:
+                        out_f.write(json.dumps(res, ensure_ascii=False) + "\n")
+                        out_f.flush()
+                        curated_count += 1
+            else:
+                workers = min(max_workers, len(unique_items))
+                batch_timeout = min(18000, max(180, math.ceil(len(unique_items) / max(1, workers)) * 180))
+                pool = concurrent.futures.ThreadPoolExecutor(max_workers=workers)
+                futs = [pool.submit(_curate_one, item, rollouts_per_item) for item in unique_items]
+                try:
+                    for fut in concurrent.futures.as_completed(futs, timeout=batch_timeout):
+                        try:
+                            res = fut.result()
+                            if res is not None:
+                                out_f.write(json.dumps(res, ensure_ascii=False) + "\n")
+                                out_f.flush()
+                                curated_count += 1
+                        except Exception as exc:
+                            errors += 1
+                            _record_error(str(exc))
+                except concurrent.futures.TimeoutError:
+                    timed_out = True
+                    pending = sum(1 for fut in futs if not fut.done())
+                finally:
+                    pool.shutdown(wait=False, cancel_futures=True)
+        os.replace(tmp_path, output_jsonl)
+    except BaseException:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
                 pass
-            finally:
-                pool.shutdown(wait=False, cancel_futures=True)
+        raise
 
-    return {"input": len(raw_items), "deduped": len(unique_items), "curated": curated_count, "path": str(output_jsonl)}
+    if error_samples or timed_out:
+        print(
+            f"[data_factory] curate_s1k_batch errors={errors}, timed_out={timed_out}, "
+            f"pending={pending}. Sample ({len(error_samples)}/{errors}): {error_samples}",
+            file=sys.stderr,
+        )
+
+    return {
+        "input": len(raw_items),
+        "deduped": len(unique_items),
+        "curated": curated_count,
+        "errors": errors,
+        "timed_out": timed_out,
+        "pending": pending,
+        "path": str(output_jsonl),
+    }
 
 
 if __name__ == "__main__":

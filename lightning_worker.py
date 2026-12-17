@@ -5,6 +5,14 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
+try:
+    from dotenv import load_dotenv
+    load_dotenv(Path(__file__).resolve().parent / ".env")
+except ImportError:
+    pass
+
 from worker_wrapper import parse_wall_seconds, validate_worker_env
 from engines.train_unsloth import run_qlora_worker
 

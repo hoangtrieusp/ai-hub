@@ -8,6 +8,13 @@ from __future__ import annotations
 import getpass
 import os
 import sys
+from pathlib import Path
+
+try:
+    from dotenv import load_dotenv
+    load_dotenv(Path(__file__).resolve().parent / ".env")
+except ImportError:
+    pass
 
 from worker_wrapper import parse_wall_seconds, validate_worker_env
 from engines.train_unsloth import run_qlora_worker
@@ -16,9 +23,13 @@ from engines.train_unsloth import run_qlora_worker
 def _ensure_env(name: str, secret: bool = True) -> None:
     if (os.environ.get(name) or "").strip():
         return
-    if not sys.stdin.isatty():
+    is_notebook = "ipykernel" in sys.modules or bool(os.environ.get("COLAB_RELEASE_TAG"))
+    if not sys.stdin.isatty() and not is_notebook:
         raise RuntimeError(f"Missing required environment variable in non-interactive mode: {name}")
-    val = (getpass.getpass(f"Enter {name}: ") if secret else input(f"Enter {name}: ")).strip()
+    try:
+        val = (getpass.getpass(f"Enter {name}: ") if secret else input(f"Enter {name}: ")).strip()
+    except (EOFError, OSError) as exc:
+        raise RuntimeError(f"Could not read required environment variable interactively: {name}") from exc
     if not val:
         raise RuntimeError(f"Required environment variable cannot be empty: {name}")
     os.environ[name] = val

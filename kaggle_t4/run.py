@@ -4,6 +4,7 @@
 import importlib.metadata
 import importlib.util
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -34,9 +35,12 @@ from kaggle_secrets import UserSecretsClient
 
 secrets = UserSecretsClient()
 for key in ("AI_HUB_URL", "AI_HUB_WORKER_TOKEN", "HF_TOKEN", "HF_CKPT_REPO"):
-    if not os.environ.get(key):
+    existing = (os.environ.get(key) or "").strip()
+    if existing:
+        os.environ[key] = existing
+    else:
         try:
-            os.environ[key] = secrets.get_secret(key)
+            os.environ[key] = (secrets.get_secret(key) or "").strip()
         except Exception as exc:
             raise RuntimeError(f"Missing required Kaggle secret: {key}") from exc
 
@@ -45,8 +49,21 @@ os.environ.setdefault("HF_HOME", "/tmp/hf_cache")
 os.environ.setdefault("CKPT_TMP_DIR", "/kaggle/working/ai_hub_ckpts")
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+hf_home = Path(os.environ["HF_HOME"])
+probe_path = hf_home
+while not probe_path.exists() and probe_path != probe_path.parent:
+    probe_path = probe_path.parent
+try:
+    free_gb = shutil.disk_usage(probe_path).free / (1024 ** 3)
+    if free_gb < 10.0:
+        print(f"[AI-HUB] WARNING: Low free disk space on HF_HOME ({hf_home}): {free_gb:.1f} GB (< 10 GB)", flush=True)
+except OSError as exc:
+    print(f"[AI-HUB] WARNING: Could not check disk space for HF_HOME ({hf_home}): {exc}", flush=True)
+
 from engines.train_unsloth import run_qlora_worker
+from worker_wrapper import parse_wall_seconds, validate_worker_env
 
 
 if __name__ == "__main__":
-    run_qlora_worker(backend="kaggle_t4", max_wall_seconds=41400)
+    validate_worker_env()
+    run_qlora_worker(backend="kaggle_t4", max_wall_seconds=parse_wall_seconds(41400))

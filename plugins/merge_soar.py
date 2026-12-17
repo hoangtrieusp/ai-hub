@@ -5,12 +5,17 @@ from __future__ import annotations
 
 import argparse
 import math
+import os
 import re
+import tempfile
 from pathlib import Path
 
 
 def _trim_and_orthogonalize(tensors: list, weights: list[float], trim_density: float):
     import torch
+
+    if not tensors:
+        raise ValueError("tensors must not be empty")
 
     acc = torch.zeros_like(tensors[0].float())
     flat_basis: list = []
@@ -33,10 +38,13 @@ def _trim_and_orthogonalize(tensors: list, weights: list[float], trim_density: f
         vec = t.reshape(-1).clone()
         for b in flat_basis:
             vec = vec - torch.dot(vec, b) * b
+        if not torch.isfinite(t).all():
+            raise ValueError(f"Non-finite tensor detected in adapter index {idx}")
         norm = torch.linalg.vector_norm(vec)
         if torch.isfinite(norm) and norm > 1e-12:
             flat_basis.append(vec / norm)
-        acc = acc + vec.reshape(t.shape) * weights[idx]
+        if torch.isfinite(norm):
+            acc = acc + vec.reshape(t.shape) * weights[idx]
     return acc
 
 
@@ -94,7 +102,17 @@ def orthogonal_merge_safetensors(
         if k in handled:
             continue
         b_key = _lora_b_key(k)
-        if b_key and b_key in key_set and loaded[0][k].ndim == 2 and loaded[0][b_key].ndim == 2 and loaded[0][b_key].shape[1] == loaded[0][k].shape[0]:
+        if (
+            b_key
+            and b_key in key_set
+            and loaded[0][k].ndim == 2
+            and loaded[0][b_key].ndim == 2
+            and loaded[0][b_key].shape[1] == loaded[0][k].shape[0]
+            and loaded[0][k].is_floating_point()
+            and loaded[0][b_key].is_floating_point()
+            and loaded[0][k].numel() > 0
+            and loaded[0][b_key].numel() > 0
+        ):
             rank = loaded[0][k].shape[0]
             deltas = [sd[b_key].float() @ sd[k].float() for sd in loaded]
             merged_delta = _trim_and_orthogonalize(deltas, w, trim_density)
@@ -112,7 +130,17 @@ def orthogonal_merge_safetensors(
             continue
 
         a_key = _lora_a_key(k)
-        if a_key and a_key in key_set and loaded[0][k].ndim == 2 and loaded[0][a_key].ndim == 2 and loaded[0][k].shape[1] == loaded[0][a_key].shape[0]:
+        if (
+            a_key
+            and a_key in key_set
+            and loaded[0][k].ndim == 2
+            and loaded[0][a_key].ndim == 2
+            and loaded[0][k].shape[1] == loaded[0][a_key].shape[0]
+            and loaded[0][k].is_floating_point()
+            and loaded[0][a_key].is_floating_point()
+            and loaded[0][k].numel() > 0
+            and loaded[0][a_key].numel() > 0
+        ):
             continue
 
         if not loaded[0][k].is_floating_point() or loaded[0][k].numel() == 0:
@@ -124,8 +152,17 @@ def orthogonal_merge_safetensors(
         merged[k] = acc.to(loaded[0][k].dtype).contiguous()
         handled.add(k)
 
+    output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    save_file(merged, str(output_path))
+    fd, tmp_name = tempfile.mkstemp(dir=output_path.parent, suffix=".safetensors.tmp")
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    try:
+        save_file(merged, str(tmp_path))
+        os.replace(tmp_path, output_path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
     return output_path
 
 

@@ -25,6 +25,13 @@ from huggingface_hub import CommitOperationAdd, HfApi, HfFileSystem, hf_hub_down
 from worker_wrapper import ZClipGuard, run_resilient_job, sha256_file
 
 
+def _require_env(name: str) -> str:
+    value = os.environ.get(name, "").strip()
+    if not value:
+        raise RuntimeError(f"Missing required environment variable: {name}")
+    return value
+
+
 class UnslothQLoRATrainer:
 
     def __init__(self) -> None:
@@ -97,7 +104,7 @@ class UnslothQLoRATrainer:
         if self.device == "cuda":
             torch.cuda.reset_peak_memory_stats()
         model_id = config.get("model_id", "unsloth/Qwen2.5-1.5B-Instruct-bnb-4bit")
-        max_seq_len = int(config.get("seq_len", 1024))
+        max_seq_len = max(1, int(config.get("seq_len", 1024)))
         lora_r = int(config.get("lora_r", 16))
         lr = float(config.get("lr", 2e-4))
 
@@ -122,7 +129,12 @@ class UnslothQLoRATrainer:
                 use_gradient_checkpointing="unsloth",
                 random_state=int(config.get("seed", 42)),
             )
-        except ImportError:
+        except (ImportError, OSError, RuntimeError) as exc:
+            print(
+                f"[train_unsloth] Unsloth unavailable ({type(exc).__name__}: {exc}); falling back to PEFT.",
+                file=sys.stderr,
+                flush=True,
+            )
             from peft import LoraConfig, get_peft_model, prepare_model_for_kbit_training
             from transformers import AutoModelForCausalLM, AutoTokenizer
 
@@ -246,8 +258,9 @@ class UnslothQLoRATrainer:
 
         self._setup(config)
         self.model.train()
-        max_seq_len = int(config.get("seq_len", 1024))
+        max_seq_len = max(1, int(config.get("seq_len", 1024)))
         micro_bs = max(1, int(config.get("micro_batch_size", 1)))
+        oom_exc_type = getattr(getattr(torch, "cuda", None), "OutOfMemoryError", None)
         total_items = max(1, len(batch_indices))
 
         stepped = False
@@ -270,18 +283,33 @@ class UnslothQLoRATrainer:
                 if "attention_mask" in enc:
                     labels[enc["attention_mask"] == 0] = -100
                 enc["labels"] = labels
-                if self.device == "cuda":
-                    amp_dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
-                    with torch.amp.autocast("cuda", dtype=amp_dtype):
+                try:
+                    if self.device == "cuda":
+                        amp_dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+                        with torch.amp.autocast("cuda", dtype=amp_dtype):
+                            out = self.model(**enc)
+                            if out.loss is None:
+                                raise RuntimeError(f"Model returned loss=None at step {step}")
+                            loss = out.loss * weight
+                    else:
                         out = self.model(**enc)
+                        if out.loss is None:
+                            raise RuntimeError(f"Model returned loss=None at step {step}")
                         loss = out.loss * weight
-                else:
-                    out = self.model(**enc)
-                    loss = out.loss * weight
-                if self.scaler is not None and self.scaler.is_enabled():
-                    self.scaler.scale(loss).backward()
-                else:
-                    loss.backward()
+                    if self.scaler is not None and self.scaler.is_enabled():
+                        self.scaler.scale(loss).backward()
+                    else:
+                        loss.backward()
+                except Exception as exc:
+                    if oom_exc_type is not None and isinstance(exc, oom_exc_type):
+                        self.optimizer.zero_grad(set_to_none=True)
+                        if hasattr(torch, "cuda") and torch.cuda.is_available():
+                            torch.cuda.empty_cache()
+                        raise oom_exc_type(
+                            f"CUDA out of memory at step {step} "
+                            f"(seq_len={max_seq_len}, micro_bs={micro_bs}): {exc}"
+                        ) from exc
+                    raise
                 total_loss += float(loss.detach().cpu())
 
             scaler_active = bool(self.scaler is not None and self.scaler.is_enabled())
@@ -340,13 +368,17 @@ class UnslothQLoRATrainer:
                 blob["rng_cuda"] = torch.cuda.get_rng_state()
             if self.scaler is not None and self.scaler.is_enabled():
                 blob["scaler"] = self.scaler.state_dict()
-            torch.save(blob, str(opt_path))
+            tmp_opt = opt_path.with_name(opt_path.name + ".tmp")
+            torch.save(blob, str(tmp_opt))
+            os.replace(tmp_opt, opt_path)
             meta["opt_sha256"] = sha256_file(opt_path)
 
         lora_state = {k: v.detach().cpu().contiguous() for k, v in self.model.state_dict().items() if "lora_" in k}
         if not lora_state:
             raise RuntimeError("No lora_ parameters found; refusing to save empty checkpoint")
-        save_file(lora_state, str(local_path), metadata=meta)
+        tmp_local = local_path.with_name(local_path.name + ".tmp")
+        save_file(lora_state, str(tmp_local), metadata=meta)
+        os.replace(tmp_local, local_path)
 
     def load_ckpt(self, uri: str, expected_sha: str, dst: Path) -> None:
         if self.is_smoke:
@@ -354,7 +386,8 @@ class UnslothQLoRATrainer:
         from safetensors import safe_open
         from safetensors.torch import load_file
 
-        repo_id = os.environ["HF_CKPT_REPO"]
+        repo_id = _require_env("HF_CKPT_REPO")
+        hf_token = _require_env("HF_TOKEN")
         prefix = f"hf://{repo_id}/"
         if not uri.startswith(prefix):
             raise RuntimeError(f"Unsupported checkpoint URI for {repo_id}: {uri}")
@@ -362,7 +395,7 @@ class UnslothQLoRATrainer:
         from pathlib import PurePosixPath
         if not rel or rel.startswith("/") or ".." in PurePosixPath(rel).parts:
             raise RuntimeError(f"Invalid checkpoint relative path: {rel!r}")
-        downloaded = Path(hf_hub_download(repo_id=repo_id, filename=rel, repo_type="model", token=os.environ["HF_TOKEN"]))
+        downloaded = Path(hf_hub_download(repo_id=repo_id, filename=rel, repo_type="model", token=hf_token))
         if sha256_file(downloaded) != expected_sha:
             raise RuntimeError(f"SHA-256 mismatch on {uri}")
 
@@ -376,13 +409,15 @@ class UnslothQLoRATrainer:
         opt_downloaded: Path | None = None
         if expected_opt_sha:
             try:
-                opt_downloaded = Path(hf_hub_download(repo_id=repo_id, filename=f"{rel}.opt.pt", repo_type="model", token=os.environ["HF_TOKEN"]))
+                opt_downloaded = Path(hf_hub_download(repo_id=repo_id, filename=f"{rel}.opt.pt", repo_type="model", token=hf_token))
                 if sha256_file(opt_downloaded) != expected_opt_sha:
                     raise RuntimeError(f"SHA-256 mismatch on {uri}.opt.pt")
             except RuntimeError:
                 raise
             except Exception as opt_exc:
                 raise RuntimeError(f"Missing required opt sidecar {uri}.opt.pt: {opt_exc}") from opt_exc
+            if not opt_downloaded.exists():
+                raise RuntimeError(f"Missing required opt sidecar {uri}.opt.pt")
 
         if self.initialized:
             state = load_file(str(downloaded))
@@ -390,6 +425,7 @@ class UnslothQLoRATrainer:
             if opt_downloaded is not None and opt_downloaded.exists() and self.optimizer is not None:
                 self._apply_opt_state(opt_downloaded)
         else:
+            dst.parent.mkdir(parents=True, exist_ok=True)
             resume_copy = dst.parent / f"{dst.name}.pending.safetensors"
             pending_opt = Path(f"{resume_copy}.opt.pt")
             pending_opt.unlink(missing_ok=True)
@@ -412,9 +448,10 @@ class UnslothQLoRATrainer:
         rows = [json.loads(ln) for ln in resolved_val.read_text(encoding="utf-8").splitlines() if ln.strip()]
         if not rows:
             return None
-        max_seq_len = int(config.get("seq_len", 1024))
+        max_seq_len = max(1, int(config.get("seq_len", 1024)))
         self.model.eval()
         losses: list[float] = []
+        skipped_none = 0
         try:
             amp_dtype = torch.bfloat16 if (self.device == "cuda" and torch.cuda.is_bf16_supported()) else torch.float16
             with torch.inference_mode():
@@ -435,23 +472,33 @@ class UnslothQLoRATrainer:
                             out = self.model(**enc)
                     else:
                         out = self.model(**enc)
+                    if out.loss is None:
+                        skipped_none += 1
+                        continue
                     v = float(out.loss.detach().cpu())
                     if math.isfinite(v):
                         losses.append(v)
         finally:
             self.model.train()
+        if skipped_none:
+            print(
+                f"[train_unsloth] eval_val skipped {skipped_none} sample(s) with loss=None.",
+                file=sys.stderr,
+                flush=True,
+            )
         if not losses:
             return None
         mean_loss = sum(losses) / len(losses)
         if not math.isfinite(mean_loss):
             return None
-        return round(math.exp(-min(mean_loss, 20.0)), 4)
+        clamped_loss = max(0.0, min(mean_loss, 20.0))
+        return round(math.exp(-clamped_loss), 4)
 
 
 def run_qlora_worker(backend: str = "local_4060", max_wall_seconds: int = 34200, job_id: str | None = None) -> None:
     trainer = UnslothQLoRATrainer()
-    api = HfApi(token=os.environ["HF_TOKEN"])
-    repo_id = os.environ["HF_CKPT_REPO"]
+    api = HfApi(token=_require_env("HF_TOKEN"))
+    repo_id = _require_env("HF_CKPT_REPO")
 
     def upload_ckpt(local_path: Path, remote_key: str) -> str:
         opt_path = Path(f"{local_path}.opt.pt")
