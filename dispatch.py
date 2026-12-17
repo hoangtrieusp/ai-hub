@@ -152,8 +152,8 @@ def _build_kaggle_bundle(kdir: Path, entry_script: Path, deps: list[tuple[Path, 
 
 def trigger_kaggle(backend: str) -> bool:
     prof = KAGGLE_PROFILES[backend]
-    last_push = _LAST_KAGGLE_PUSH.get(backend, 0.0)
-    if (time.monotonic() - last_push) < KAGGLE_PUSH_COOLDOWN_SEC:
+    last_push = _LAST_KAGGLE_PUSH.get(backend)
+    if last_push is not None and (time.monotonic() - last_push) < KAGGLE_PUSH_COOLDOWN_SEC:
         print(f"[DISPATCH] Skip {backend}: within push cooldown window.")
         return False
     if not kaggle_kernel_is_idle(prof["id"]):
@@ -186,8 +186,8 @@ def trigger_kaggle(backend: str) -> bool:
 
 
 def trigger_modal(backend: str, engine: str = "llm") -> bool:
-    last_ts = _LAST_TRIGGER_TS.get(backend, 0.0)
-    if (time.monotonic() - last_ts) < TRIGGER_COOLDOWN_SEC:
+    last_ts = _LAST_TRIGGER_TS.get(backend)
+    if last_ts is not None and (time.monotonic() - last_ts) < TRIGGER_COOLDOWN_SEC:
         print(f"[DISPATCH] Skip {backend}: within launch cooldown window.")
         return False
     fn = "run_a100" if backend == "modal_a100" else "run_l4"
@@ -207,8 +207,8 @@ def trigger_modal(backend: str, engine: str = "llm") -> bool:
 
 def trigger_gh_actions(job_id: str, stage: str, input_jsonl: str = "") -> bool:
     cd_key = f"gh_actions:{job_id}"
-    last_ts = _LAST_TRIGGER_TS.get(cd_key, 0.0)
-    if (time.monotonic() - last_ts) < TRIGGER_COOLDOWN_SEC:
+    last_ts = _LAST_TRIGGER_TS.get(cd_key)
+    if last_ts is not None and (time.monotonic() - last_ts) < TRIGGER_COOLDOWN_SEC:
         print(f"[DISPATCH] Skip gh_actions {job_id}: within launch cooldown window.")
         return False
     repo = os.environ.get("GH_REPO", "").strip()
