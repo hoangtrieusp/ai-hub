@@ -1,6 +1,12 @@
+# SPDX-FileCopyrightText: 2026 Hoàng Triều <https://github.com/hoangtrieusp>
+# SPDX-License-Identifier: Apache-2.0
+
 from __future__ import annotations
 
 import json
+import tempfile
+import re
+import math
 import os
 import shutil
 import socket
@@ -14,7 +20,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 try:
     from dotenv import load_dotenv
-    load_dotenv()
+    load_dotenv(Path(__file__).resolve().parent.parent / ".env")
 except ImportError:
     pass
 
@@ -22,18 +28,45 @@ from huggingface_hub import HfApi, hf_hub_download
 from worker_wrapper import run_resilient_job
 
 
+_SAFE_ID_RE = re.compile(r"^[a-zA-Z0-9._-]{1,64}$")
+_STRIP_ENV_KEYS = {"AI_HUB_ADMIN_TOKEN", "AI_HUB_WORKER_TOKEN"}
+_BLOCKED_OVERRIDE_KEYS = {"LD_PRELOAD", "LD_LIBRARY_PATH", "PYTHONPATH", "PATH", "AI_HUB_URL", "AI_HUB_WORKER_TOKEN", "AI_HUB_ADMIN_TOKEN", "HF_TOKEN"}
+
+
+def _safe_extract_zip(zip_path: str | Path, dest_dir: Path, max_bytes: int = 2 * 1024**3) -> None:
+    dest_root = dest_dir.resolve()
+    total_size = 0
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        for info in zf.infolist():
+            if (info.external_attr >> 16) & 0o170000 == 0o120000:
+                raise ValueError(f"Refusing symlink in bundle: {info.filename}")
+            target = (dest_root / info.filename).resolve()
+            if not target.is_relative_to(dest_root):
+                raise ValueError(f"Unsafe path in bundle: {info.filename}")
+            total_size += info.file_size
+            if total_size > max_bytes:
+                raise ValueError("Bundle exceeds max uncompressed size")
+        zf.extractall(dest_root)
+
+
 def _extract_metric(report_path: Path, metric_key: str) -> float | None:
     if not report_path.exists():
         return None
-    data = json.loads(report_path.read_text(encoding="utf-8"))
+    try:
+        data = json.loads(report_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
     cur: Any = data
     for part in metric_key.split("."):
         if isinstance(cur, dict) and part in cur:
             cur = cur[part]
         else:
             return None
+    if isinstance(cur, bool):
+        return None
     try:
-        return float(cur)
+        val = float(cur)
+        return val if math.isfinite(val) else None
     except (TypeError, ValueError):
         return None
 
@@ -47,7 +80,12 @@ def _run_vision_stage(config: dict[str, Any]) -> float | None:
     if not entrypoint:
         raise ValueError("config.entrypoint must be a non-empty list")
 
-    work_root = Path(os.environ.get("VISION_TMP_DIR", "/tmp/ai_hub_vision")) / job_tag
+    work_base = Path(os.environ.get("VISION_TMP_DIR") or (Path(tempfile.gettempdir()) / "ai_hub_vision")).resolve()
+    if not _SAFE_ID_RE.match(job_tag) or job_tag in (".", "..") or ".." in job_tag:
+        raise ValueError(f"Invalid job_tag: {job_tag!r}")
+    work_root = (work_base / job_tag).resolve()
+    if work_root == work_base or not work_root.is_relative_to(work_base):
+        raise ValueError(f"Unsafe work_root: {work_root}")
     if work_root.exists():
         shutil.rmtree(work_root, ignore_errors=True)
     work_dir = work_root / "work"

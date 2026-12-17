@@ -1,10 +1,33 @@
 # AI-Hub
 
-Hệ thống điều phối huấn luyện AI, tạo dữ liệu và nghiên cứu tự động đa nền tảng với chi phí **$0/tháng** (100% Free-Tier). Hệ thống kết hợp GPU cục bộ (GPU cục bộ 8GB+ VRAM) với hạ tầng cloud miễn phí (Cloudflare Worker/D1, Hugging Face Hub Xet, Kaggle T4/TPU, Modal L4/A100, GitHub Actions và Gmail `[AI-HUB]`), tự động lưu checkpoint và chuyển máy khi bị ngắt — **hoạt động 24/7 ngay cả khi tắt máy tính cá nhân**.
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+[![CI Tests](https://github.com/hoangtrieusp/ai-hub/actions/workflows/ci_tests.yml/badge.svg)](https://github.com/hoangtrieusp/ai-hub/actions/workflows/ci_tests.yml)
+[![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
+[![Cloudflare Workers](https://img.shields.io/badge/Cloudflare-Workers%20%2B%20D1-F38020?logo=cloudflare&logoColor=white)](cloudflare/worker.ts)
+
+Hệ thống điều phối huấn luyện AI, tạo dữ liệu và nghiên cứu tự động đa nền tảng với chi phí **$0/tháng** (100% Free-Tier). Hệ thống kết hợp GPU cục bộ (GPU NVIDIA cục bộ (ngưỡng VRAM tùy chỉnh qua `LOCAL_MIN_VRAM_GB`)) với hạ tầng cloud miễn phí (Cloudflare Worker/D1, Hugging Face Hub Xet, Kaggle T4/TPU, Modal L4/A100, GitHub Actions và Gmail `[AI-HUB]`), tự động lưu checkpoint và chuyển máy khi bị ngắt — **hoạt động 24/7 ngay cả khi tắt máy tính cá nhân**.
 
 ---
 
 ## 1. Kiến trúc hệ thống
+
+```mermaid
+flowchart TB
+    User["User / CLI / Gmail [AI-HUB]"] -->|Email Cmd & Alerts| GAS["Google Apps Script Bridge<br/>(apps_script_bridge.gs)"]
+    User -->|Submit / Watch / Export| Disp["Dispatcher (dispatch.py)<br/>Local PC or GitHub Actions Cron"]
+
+    GAS <-->|Webhook & Admin API| CP["Control Plane<br/>Cloudflare Worker + D1<br/>(Atomic Lease, Quotas, Telemetry)"]
+    Disp <-->|Admin API| CP
+
+    Disp -->|Dispatch| Local["Local NVIDIA GPU (local_4060)<br/>Configurable LOCAL_MIN_VRAM_GB"]
+    Disp -->|Dispatch| Kaggle["Kaggle Workers<br/>(kaggle_t4 / kaggle_tpu)"]
+    Disp -->|Dispatch| Modal["Modal Workers<br/>(modal_l4 / modal_a100 · LLM & Vision)"]
+    Disp -->|Dispatch| GHA["GitHub Actions Factory (gh_actions)<br/>Groq / OpenRouter :free"]
+
+    Local & Kaggle & Modal & GHA <-->|Claim / Heartbeat / Finish| CP
+    Local & Kaggle & Modal & GHA <-->|Safetensors + SHA-256 Resume| HF["Hugging Face Hub Xet<br/>(Private Checkpoint & Dataset Repo)"]
+```
+
 
 1. **Control Plane (Cloudflare Worker + D1):** Chạy 24/7 làm bộ não giữ hàng đợi job, cấp/thu hồi lease nguyên tử (tránh 2 máy chạy trùng 1 job) và kiểm soát trần quota/tiền.
 2. **Kho Checkpoint (Hugging Face Hub Xet):** Repo private miễn phí (lên tới 100 GB) lưu checkpoint `.safetensors` kèm kiểm tra mã băm SHA-256 để resume liên tục khi chuyển backend.
@@ -117,7 +140,7 @@ npx wrangler login
    - `AI_HUB_WORKER_TOKEN`
    - `HF_TOKEN`
    - `HF_CKPT_REPO` (`<your-hf-user>/ai-hub-ckpts`)
-4. Sửa `id` trong `dispatch.py` (`KAGGLE_PROFILES`) từ `tyonesp/...` sang `<your-kaggle-username>/ai-hub-worker-t4` và `<your-kaggle-username>/ai-hub-worker-tpu`.
+4. Sửa `id` trong `dispatch.py` (`KAGGLE_PROFILES`) từ `<your-kaggle-username>/...` sang `<your-kaggle-username>/ai-hub-worker-t4` và `<your-kaggle-username>/ai-hub-worker-tpu`.
 
 ### Bước 6: Cấu hình Modal (`modal_l4` & `modal_a100`)
 
@@ -182,7 +205,7 @@ Lệnh này sẽ tự động kiểm tra: đủ 10 biến `.env`, biên dịch t
 ### Điều phối & theo dõi
 
 ```bash
-# Chạy điều phối trên PC (tận dụng GPU cục bộ 8GB+ VRAM + cloud, tự giữ máy không sleep)
+# Chạy điều phối trên PC (tận dụng GPU NVIDIA cục bộ (ngưỡng VRAM tùy chỉnh qua `LOCAL_MIN_VRAM_GB`) + cloud, tự giữ máy không sleep)
 python dispatch.py --loop 60
 
 # Chặn job train nếu điểm eval dưới ngưỡng
@@ -207,7 +230,7 @@ python engines/auto_research.py promote --project nckh-demo --study st1 --target
 
 ### Sử dụng các Engine & Plugin AI
 
-- **Sinh & lọc dữ liệu (`engines/data_factory.py`):** Tầng Groq → OpenRouter `:free` → Local 4060, tự lọc trùng và kiểm toán toán/code (`math-verify` / `pytest`).
+- **Sinh & lọc dữ liệu (`engines/data_factory.py`):** Tầng Groq → OpenRouter `:free` → Local OpenAI-compatible endpoint (`LOCAL_OPENAI_URL`), tự lọc trùng và kiểm toán toán/code (`math-verify` / `pytest`).
 - **Huấn luyện QLoRA (`engines/train_unsloth.py`):** 4-bit Unsloth + Liger-Kernel + `μP` LR scaling + resume checkpoint Safetensors.
 - **Tự nghiên cứu HPO (`engines/auto_research.py`):** Thử nghiệm cấu hình nhỏ trên máy rẻ rồi tự scale `μP` đẩy lên cloud mạnh.
 - **Gộp LoRA trên CPU (`plugins/merge_soar.py`):** TIES + trực giao Gram-Schmidt không tốn VRAM.
@@ -231,6 +254,24 @@ python engines/auto_research.py promote --project nckh-demo --study st1 --target
 - **Kaggle báo kernel đang `RUNNING` hoặc kẹt:** Chờ phiên cũ kết thúc hoặc hủy thủ công trên Kaggle Kernels; `dispatch.py` tự bỏ qua để tránh đẩy trùng.
 
 ## Cấu hình GPU cục bộ & Cộng tác
-- Backend cục bộ dùng mã định danh `local_4060` để tương thích D1, hỗ trợ mọi card NVIDIA **8GB+ VRAM** (hoặc tùy chỉnh ngưỡng trống qua `LOCAL_MIN_VRAM_GB` trong `.env`, mặc định `5.5`).
+- Backend cục bộ dùng mã định danh `local_4060` để tương thích D1, hỗ trợ mọi card NVIDIA **ngưỡng VRAM tùy chỉnh qua `LOCAL_MIN_VRAM_GB`** (hoặc tùy chỉnh ngưỡng trống qua `LOCAL_MIN_VRAM_GB` trong `.env`, mặc định `5.5`).
 - Cộng tác viên chỉ cần đặt `KAGGLE_T4_SLUG` / `KAGGLE_TPU_SLUG` trong `.env` riêng, không cần sửa trực tiếp `dispatch.py`.
 - Xem quy trình tạo nhánh, kiểm thử và gửi Pull Request tại [`CONTRIBUTING.md`](CONTRIBUTING.md).
+
+## Bản quyền, Ghi nguồn & Chống đạo văn (License, Attribution & Citation)
+
+- **Bản quyền (Copyright):** © 2026 [Hoàng Triều (@hoangtrieusp)](https://github.com/hoangtrieusp). Phát hành theo giấy phép **Apache License 2.0** (`SPDX-License-Identifier: Apache-2.0`). Xem đầy đủ tại [`LICENSE`](LICENSE) và [`NOTICE`](NOTICE).
+- **Quy định ghi nguồn & chống đạo văn (Attribution & Anti-Plagiarism):**
+  - Mọi bản fork, phái sinh, tích hợp thương mại hoặc nghiên cứu học thuật sử dụng lại mã nguồn, kiến trúc điều phối hoặc pipeline của `ai-hub` **bắt buộc** giữ nguyên thông báo bản quyền, tệp `LICENSE`, tệp `NOTICE` và tiêu đề `SPDX-License-Identifier` theo Điều 4 của Apache-2.0.
+  - Nghiêm cấm sao chép mã nguồn, xóa thông tin tác giả, re-up sang kho lưu trữ khác hoặc lấy làm sản phẩm cá nhân (đồ án, báo cáo, dự thi, portfolio...) mà không ghi rõ nguồn về kho lưu trữ gốc.
+  - Khi công bố bài báo, báo cáo nghiên cứu hoặc benchmark sử dụng `ai-hub`, vui lòng trích dẫn theo `CITATION.cff` hoặc BibTeX dưới đây.
+
+```bibtex
+@software{hoangtrieusp_ai_hub_2026,
+  author       = {Hoàng, Triều},
+  title        = {AI-Hub: Zero-Cost Multi-Backend AI Training and Research Orchestrator},
+  year         = {2026},
+  url          = {https://github.com/hoangtrieusp/ai-hub},
+  license      = {Apache-2.0}
+}
+```

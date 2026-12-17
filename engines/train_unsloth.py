@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: 2026 Hoàng Triều <https://github.com/hoangtrieusp>
+# SPDX-License-Identifier: Apache-2.0
+
 from __future__ import annotations
 
 import json
@@ -356,6 +359,9 @@ class UnslothQLoRATrainer:
         if not uri.startswith(prefix):
             raise RuntimeError(f"Unsupported checkpoint URI for {repo_id}: {uri}")
         rel = uri[len(prefix):]
+        from pathlib import PurePosixPath
+        if not rel or rel.startswith("/") or ".." in PurePosixPath(rel).parts:
+            raise RuntimeError(f"Invalid checkpoint relative path: {rel!r}")
         downloaded = Path(hf_hub_download(repo_id=repo_id, filename=rel, repo_type="model", token=os.environ["HF_TOKEN"]))
         if sha256_file(downloaded) != expected_sha:
             raise RuntimeError(f"SHA-256 mismatch on {uri}")

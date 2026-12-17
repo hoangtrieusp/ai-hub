@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: 2026 Hoàng Triều <https://github.com/hoangtrieusp>
+# SPDX-License-Identifier: Apache-2.0
+
 from __future__ import annotations
 
 import argparse
@@ -249,7 +252,7 @@ def trigger_local_4060(job_id: str | None = None) -> bool:
         try:
             pid = int(lock_file.read_text(encoding="utf-8").strip())
             if _pid_alive(pid):
-                print(f"[DISPATCH] Local GPU (8GB+ VRAM) already busy (PID {pid}).")
+                print(f"[DISPATCH] Local GPU already busy (PID {pid}).")
                 return False
         except Exception:
             pass
@@ -257,11 +260,11 @@ def trigger_local_4060(job_id: str | None = None) -> bool:
     try:
         fd = os.open(str(lock_file), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
     except FileExistsError:
-        print("[DISPATCH] Local GPU (8GB+ VRAM) lock already held.")
+        print("[DISPATCH] Local GPU lock already held.")
         return False
     log_dir = REPO_ROOT / "logs"
     log_dir.mkdir(parents=True, exist_ok=True)
-    log_path = log_dir / f"local_4060_{time.strftime('%Y%m%d_%H%M%S')}.log"
+    log_path = log_dir / f"local_gpu_{time.strftime('%Y%m%d_%H%M%S')}.log"
     cmd = [sys.executable, str(REPO_ROOT / "train_local.py")]
     if job_id:
         cmd.extend(["--job-id", job_id])
@@ -345,7 +348,7 @@ def dispatch_once(hub_url: str, admin_token: str, cloud_only: bool = False, min_
 
         backend = job["target_backend"]
         fb = job.get("fallback_backend")
-        if job["status"] == "preempted" and fb:
+        if job["status"] == "preempted" and fb and not (cloud_only and fb == "local_4060"):
             fb_ok, _ = _has_quota(fb)
             if fb_ok and fb not in pushed_kaggle:
                 backend = fb

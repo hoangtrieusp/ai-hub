@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: 2026 Hoàng Triều <https://github.com/hoangtrieusp>
+# SPDX-License-Identifier: Apache-2.0
+
 from __future__ import annotations
 
 import argparse
@@ -31,7 +34,7 @@ def _trim_and_orthogonalize(tensors: list, weights: list[float], trim_density: f
         for b in flat_basis:
             vec = vec - torch.dot(vec, b) * b
         norm = torch.linalg.vector_norm(vec)
-        if norm > 1e-12:
+        if torch.isfinite(norm) and norm > 1e-12:
             flat_basis.append(vec / norm)
         acc = acc + vec.reshape(t.shape) * weights[idx]
     return acc
@@ -75,7 +78,7 @@ def orthogonal_merge_safetensors(
         raise ValueError("sum of weights must be non-zero")
 
     loaded = [load_file(str(p)) for p in adapter_paths]
-    keys = list(loaded[0].keys())
+    keys = sorted(loaded[0].keys())
     key_set = set(keys)
     for idx, sd in enumerate(loaded[1:], start=1):
         if set(sd.keys()) != key_set:
@@ -130,7 +133,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Orthogonal SOAR adapter merge")
     parser.add_argument("--adapters", nargs="+", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--weights", nargs="*", type=float, default=None)
+    parser.add_argument("--weights", nargs="+", type=float, default=None)
     parser.add_argument("--trim-density", type=float, default=0.8)
     args = parser.parse_args()
     out = orthogonal_merge_safetensors(args.adapters, args.output, weights=args.weights, trim_density=args.trim_density)

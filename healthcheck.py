@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: 2026 Hoàng Triều <https://github.com/hoangtrieusp>
+# SPDX-License-Identifier: Apache-2.0
+
 import json
 import os
 import subprocess
@@ -74,7 +77,7 @@ def main() -> None:
     )
     print(f"  D1_QUOTAS: {len(st.get('quotas', []))} backends online")
 
-    print("\n=== 4. END-TO-END SMOKE TEST (D1 -> local_4060 -> HF Xet -> Gmail) ===")
+    print("\n=== 4. END-TO-END SMOKE TEST (D1 -> Local GPU [local_4060] -> HF Xet) ===")
     job_id = f"smoke-{int(time.time())}-{os.getpid()}"
     payload = json.dumps(
         {
@@ -147,7 +150,7 @@ def main() -> None:
     print("\n=== 5. HF REPO CHECK & CLEANUP ===")
     api = HfApi(token=os.environ["HF_TOKEN"])
     repo_id = os.environ["HF_CKPT_REPO"]
-    files = [f for f in api.list_repo_files(repo_id, repo_type="model") if job_id in f]
+    files = [f for f in api.list_repo_files(repo_id, repo_type="model") if f.startswith(f"{job_id}/")]
     print("  HF_UPLOADED_CKPTS:", files)
     if not files:
         failures.append("no HF checkpoint uploaded for smoke job")

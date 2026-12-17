@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: 2026 Hoàng Triều <https://github.com/hoangtrieusp>
+# SPDX-License-Identifier: Apache-2.0
+
 import importlib.metadata
 import importlib.util
 import os

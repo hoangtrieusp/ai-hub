@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: 2026 Hoàng Triều <https://github.com/hoangtrieusp>
+# SPDX-License-Identifier: Apache-2.0
+
 from __future__ import annotations
 
 import argparse
@@ -8,7 +11,10 @@ import urllib.request
 import zipfile
 from pathlib import Path
 
-from dotenv import load_dotenv
+try:
+    from dotenv import load_dotenv
+except ImportError:
+    def load_dotenv(*_a, **_kw): return False
 from huggingface_hub import HfApi, snapshot_download
 
 REPO_ROOT = Path(__file__).resolve().parent
@@ -17,11 +23,19 @@ load_dotenv(REPO_ROOT / ".env")
 from dispatch import dispatch_once
 
 
+_SKIP_DIRS = {"__pycache__", ".git", ".venv", "venv", ".mypy_cache", ".pytest_cache", "node_modules"}
+_SKIP_FILES = {".env", ".env.local", ".DS_Store"}
+
+
 def _zip_dir(src_dir: Path, dest_zip: Path) -> None:
     with zipfile.ZipFile(dest_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         for p in sorted(src_dir.rglob("*")):
-            if p.is_file() and "__pycache__" not in p.parts:
-                zf.write(p, arcname=str(p.relative_to(src_dir)))
+            if not p.is_file():
+                continue
+            rel = p.relative_to(src_dir)
+            if any(part in _SKIP_DIRS for part in rel.parts) or p.name in _SKIP_FILES or p.name.startswith(".env."):
+                continue
+            zf.write(p, arcname=rel.as_posix())
 
 
 def submit_job(

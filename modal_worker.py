@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: 2026 Hoàng Triều <https://github.com/hoangtrieusp>
+# SPDX-License-Identifier: Apache-2.0
+
 import modal
 
 app = modal.App("ai-hub-worker")
@@ -24,14 +27,16 @@ def _run_backend(backend: str) -> None:
     import sys
     if "/root" not in sys.path:
         sys.path.insert(0, "/root")
+    from worker_wrapper import parse_wall_seconds, validate_worker_env
     from engines.train_unsloth import run_qlora_worker
     try:
-        run_qlora_worker(backend=backend, max_wall_seconds=82800)
+        validate_worker_env()
+        run_qlora_worker(backend=backend, max_wall_seconds=parse_wall_seconds(82800))
     finally:
         try:
             hf_cache.commit()
-        except Exception:
-            pass
+        except Exception as exc:
+            print(f"[modal_worker] hf_cache.commit failed: {exc}", file=sys.stderr)
 
 
 @app.function(

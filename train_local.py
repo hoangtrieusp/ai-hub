@@ -1,29 +1,39 @@
+# SPDX-FileCopyrightText: 2026 Hoàng Triều <https://github.com/hoangtrieusp>
+# SPDX-License-Identifier: Apache-2.0
+
+from __future__ import annotations
+
 import argparse
 import os
 from pathlib import Path
 
-REPO_ROOT = Path(__file__).resolve().parent
-
 try:
     from dotenv import load_dotenv
-    load_dotenv(REPO_ROOT / ".env")
+    load_dotenv(Path(__file__).resolve().parent / ".env")
 except ImportError:
     pass
 
-from engines.train_unsloth import run_qlora_worker
+
+def main() -> None:
+    lock_file = Path(__file__).resolve().parent / ".local_4060.pid"
+    try:
+        parser = argparse.ArgumentParser(description="AI-Hub Local NVIDIA GPU Worker")
+        parser.add_argument("--job-id", default=None, help="Optional specific job_id to claim")
+        args = parser.parse_args()
+
+        from worker_wrapper import parse_wall_seconds, validate_worker_env
+        from engines.train_unsloth import run_qlora_worker
+
+        validate_worker_env()
+        wall_sec = parse_wall_seconds(34200)
+        run_qlora_worker(backend="local_4060", max_wall_seconds=wall_sec, target_job_id=args.job_id)
+    finally:
+        try:
+            if lock_file.exists() and lock_file.read_text(encoding="utf-8").strip() == str(os.getpid()):
+                lock_file.unlink()
+        except OSError:
+            pass
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--max-wall-seconds", type=int, default=int(os.environ.get("MAX_WALL_SECONDS") or "34200"))
-    parser.add_argument("--job-id", type=str, default=None)
-    args = parser.parse_args()
-    try:
-        run_qlora_worker(backend="local_4060", max_wall_seconds=max(60, args.max_wall_seconds), job_id=args.job_id)
-    finally:
-        pid_file = REPO_ROOT / ".local_4060.pid"
-        try:
-            if pid_file.exists() and pid_file.read_text(encoding="utf-8").strip() == str(os.getpid()):
-                pid_file.unlink(missing_ok=True)
-        except Exception:
-            pass
+    main()

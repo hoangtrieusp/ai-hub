@@ -1,4 +1,21 @@
-# Mọi Pull Request vào main (đặc biệt workflows và cloudflare) cần chủ repo duyệt
+# Default owner for all changes targeting main
 * @hoangtrieusp
+
+# Legal, copyright, and attribution enforcement
+/LICENSE @hoangtrieusp
+/NOTICE @hoangtrieusp
+/CITATION.cff @hoangtrieusp
+/scripts/check_license_headers.py @hoangtrieusp
+
+# High-risk CI, security, and governance files
 /.github/ @hoangtrieusp
+/.github/workflows/ @hoangtrieusp
+/SECURITY.md @hoangtrieusp
+/CODE_OF_CONDUCT.md @hoangtrieusp
+/CONTRIBUTING.md @hoangtrieusp
+/.env.example @hoangtrieusp
+
+# Control plane, external bridge, and dependency manifests
 /cloudflare/ @hoangtrieusp
+/apps_script_bridge.gs @hoangtrieusp
+/requirements.txt @hoangtrieusp

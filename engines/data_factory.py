@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: 2026 Hoàng Triều <https://github.com/hoangtrieusp>
+# SPDX-License-Identifier: Apache-2.0
+
 from __future__ import annotations
 
 import ast
@@ -28,7 +31,7 @@ _ALLOWED_IMPORTS = frozenset({
     "math", "cmath", "decimal", "fractions", "random", "statistics",
     "itertools", "functools", "operator", "collections", "heapq",
     "bisect", "array", "copy", "re", "string", "typing", "dataclasses",
-    "enum", "json", "datetime", "time", "numbers", "abc", "pytest", "solution",
+    "enum", "json", "datetime", "time", "numbers", "abc",  "solution",
 })
 _FORBIDDEN_NAMES = frozenset({
     "open", "exec", "eval", "compile", "__import__", "breakpoint", "input",
@@ -214,7 +217,7 @@ def verify_code(solution_code: str, test_code: str, timeout_s: int = 5) -> bool:
         try:
             res = subprocess.run(
                 [
-                    sys.executable, "-m", "pytest", "-q", "--noconftest",
+                    sys.executable, "-m",  "-q", "--noconftest",
                     "-p", "no:cacheprovider", "-p", "no:pytester",
                     "-p", "no:monkeypatch", "-p", "no:tmpdir",
                     "--rootdir", tmp, str(p / "test_solution.py"),

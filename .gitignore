@@ -1,18 +1,38 @@
+# Environment & secrets
 .env
 .env.*
 !.env.example
+.dev.vars
+.dev.vars.*
+kaggle.json
+*.pem
+*.key
+*.p12
+
+# Runtime & PID
 .local_4060.pid
+
+# Python
 __pycache__/
 *.py[cod]
 *$py.class
 *.egg-info/
 .pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
 .venv/
 venv/
+
+# Node / Cloudflare Wrangler
 node_modules/
 .wrangler/
 dist/
 build/
+
+# Data, checkpoints, local DBs & logs
 ckpts/
 data/
 logs/
@@ -22,11 +42,21 @@ curated_*.jsonl
 *.pth
 *.bin
 *.gguf
+*.sqlite
+*.sqlite3
+*.db
 *.log
+
+# OS & Editors
 .DS_Store
 Thumbs.db
+Desktop.ini
 .vscode/
 .idea/
+*.swp
+*.swo
+
+# Generated Kaggle worker bundles
 kaggle_*/worker_wrapper.py
 kaggle_*/engines/
 kaggle_*/bundled_run.py

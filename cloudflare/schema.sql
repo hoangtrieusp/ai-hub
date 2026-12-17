@@ -1,3 +1,6 @@
+-- SPDX-FileCopyrightText: 2026 Hoàng Triều <https://github.com/hoangtrieusp>
+-- SPDX-License-Identifier: Apache-2.0
+
 PRAGMA foreign_keys = ON;
 
 CREATE TABLE IF NOT EXISTS studies (

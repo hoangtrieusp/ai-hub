@@ -1,15 +1,18 @@
+# SPDX-FileCopyrightText: 2026 Hoàng Triều <https://github.com/hoangtrieusp>
+# SPDX-License-Identifier: Apache-2.0
+
+"""Lightning.ai Studio Worker (T4/L4 — 4h auto-sleep, 22h/mo)."""
+
 from __future__ import annotations
 
-import os
-import sys
-from pathlib import Path
-
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+from worker_wrapper import parse_wall_seconds, validate_worker_env
 from engines.train_unsloth import run_qlora_worker
 
 
+def main() -> None:
+    validate_worker_env()
+    run_qlora_worker(backend="lightning_l4", max_wall_seconds=parse_wall_seconds(13500))
+
+
 if __name__ == "__main__":
-    run_qlora_worker(
-        backend="lightning_t4",
-        max_wall_seconds=int(os.environ.get("MAX_WALL_SECONDS") or "13500"),
-    )
+    main()

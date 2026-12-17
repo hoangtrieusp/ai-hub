@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: 2026 Hoàng Triều <https://github.com/hoangtrieusp>
+# SPDX-License-Identifier: Apache-2.0
+
 from __future__ import annotations
 
 import argparse
@@ -174,7 +177,7 @@ def spawn_proxy_sweep(
         for s in seed_list:
             cfg = dict(mutated)
             cfg["seed"] = s
-            jid = f"{study_id}-t{i + 1}" if len(seed_list) == 1 else f"{study_id}-t{i + 1}-s{s}"
+            jid = _bounded_job_id(study_id, f"t{i + 1}") if len(seed_list) == 1 else f"{study_id}-t{i + 1}-s{s}"
             _hub_req(
                 "/jobs",
                 method="POST",
@@ -301,7 +304,7 @@ def auto_promote_from_status(
     completed = [
         j for j in study_rows
         if j.get("status") == "completed"
-        and (j.get("best_val_loss") is not None or j.get("eval_score") is not None)
+        and (_finite_float(j.get("best_val_loss")) is not None or _finite_float(j.get("eval_score")) is not None)
     ]
     if not completed:
         raise RuntimeError(f"No completed proxy trials found for {study_id}")

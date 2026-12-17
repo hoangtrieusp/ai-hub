@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: 2026 Hoàng Triều <https://github.com/hoangtrieusp>
+# SPDX-License-Identifier: Apache-2.0
+
 from __future__ import annotations
 
 import argparse
@@ -103,9 +106,9 @@ def symbolic_moa_solve(prompt: str, timeout_s: float = 50.0, k_samples: int = 1,
     groq_model = os.environ.get("GROQ_MODEL", "openai/gpt-oss-20b")
     or_model = os.environ.get("OPENROUTER_MODEL", "qwen/qwen3-32b:free")
     proposers: list[tuple[str, str, str, str]] = []
-    if os.environ.get("GROQ_API_KEY"):
+    if (os.environ.get("GROQ_API_KEY") or "").strip():
         proposers.append(("groq", "https://api.groq.com/openai/v1", os.environ["GROQ_API_KEY"], groq_model))
-    if os.environ.get("OPENROUTER_API_KEY"):
+    if (os.environ.get("OPENROUTER_API_KEY") or "").strip():
         proposers.append(("openrouter", "https://openrouter.ai/api/v1", os.environ["OPENROUTER_API_KEY"], or_model))
 
     draft_pairs: list[tuple[str, str]] = []
@@ -141,7 +144,7 @@ def symbolic_moa_solve(prompt: str, timeout_s: float = 50.0, k_samples: int = 1,
     votes = Counter(a.replace(" ", "").lower() for a in extracted if a)
     if task_type == "math" and has_boxed and len(drafts) > 1 and votes:
         top_norm, top_count = votes.most_common(1)[0]
-        if top_count > len(drafts) / 2:
+        if top_count * 2 > len(drafts):
             for d, ex in zip(drafts, extracted):
                 if ex.replace(" ", "").lower() == top_norm:
                     return {"answer": d, "num_proposers": str(len(drafts)), "aggregator": "majority_vote"}
@@ -174,7 +177,7 @@ def eval_benchmark(input_jsonl: Path, mode: str = "moa", k_samples: int = 1) -> 
     errors = 0
     latencies: list[float] = []
     for row in rows:
-        t0 = time.time()
+        t0 = time.monotonic()
         try:
             task_type = str(row.get("task", "math")).strip().lower()
             if task_type not in ("math", "code"):
@@ -191,7 +194,7 @@ def eval_benchmark(input_jsonl: Path, mode: str = "moa", k_samples: int = 1) -> 
                 passed += 1
         except Exception:
             errors += 1
-        latencies.append(time.time() - t0)
+        latencies.append(time.monotonic() - t0)
     total = max(1, len(rows))
     return {
         "total": len(rows),

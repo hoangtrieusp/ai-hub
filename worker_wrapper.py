@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: 2026 Hoàng Triều <https://github.com/hoangtrieusp>
+# SPDX-License-Identifier: Apache-2.0
+
 from __future__ import annotations
 
 import concurrent.futures
@@ -8,6 +11,7 @@ import math
 import os
 import random
 import shutil
+import tempfile
 import signal
 import threading
 import time
@@ -20,7 +24,8 @@ from pathlib import Path
 from typing import Any, Callable
 
 
-os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+if os.name != "nt":
+    os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
 
 class FeistelDataCursor:
@@ -141,6 +146,47 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+
+REQUIRED_WORKER_ENV = ("AI_HUB_URL", "AI_HUB_WORKER_TOKEN", "HF_TOKEN", "HF_CKPT_REPO")
+
+
+def _parse_min_vram_gb(default: float = 5.5) -> float:
+    raw = (os.environ.get("LOCAL_MIN_VRAM_GB") or "").strip()
+    if not raw:
+        return default
+    try:
+        val = float(raw)
+    except ValueError as exc:
+        raise ValueError(f"Invalid LOCAL_MIN_VRAM_GB={raw!r}") from exc
+    if not math.isfinite(val) or val < 0:
+        raise ValueError(f"LOCAL_MIN_VRAM_GB must be a finite non-negative number, got {val}")
+    return val
+
+
+def validate_worker_env(required: tuple[str, ...] = REQUIRED_WORKER_ENV) -> None:
+    missing = [k for k in required if not (os.environ.get(k) or "").strip()]
+    if missing:
+        raise RuntimeError(f"Missing or empty required environment variable(s): {', '.join(missing)}")
+    url = os.environ["AI_HUB_URL"].strip()
+    parsed = urllib.parse.urlparse(url)
+    is_local = parsed.scheme == "http" and parsed.hostname in ("127.0.0.1", "localhost")
+    if not ((parsed.scheme == "https" and parsed.hostname) or is_local) or parsed.username or parsed.password:
+        raise RuntimeError("AI_HUB_URL must start with https:// (or http://127.0.0.1 for local dev)")
+
+
+def parse_wall_seconds(default: int) -> int:
+    raw = (os.environ.get("MAX_WALL_SECONDS") or "").strip()
+    if not raw:
+        return default
+    try:
+        val = int(raw)
+    except ValueError as exc:
+        raise ValueError(f"MAX_WALL_SECONDS must be an integer, got {raw!r}") from exc
+    if val <= 0:
+        raise ValueError(f"MAX_WALL_SECONDS must be > 0, got {val}")
+    return val
+
+
 def check_local_vram_gb(min_free_gb: float = 5.5) -> None:
     try:
         import torch
@@ -181,8 +227,7 @@ def run_resilient_job(
 ) -> None:
     is_master = os.environ.get("RANK", "0") == "0"
     if backend == "local_4060":
-        min_vram = float(os.environ.get("LOCAL_MIN_VRAM_GB") or "5.5")
-        check_local_vram_gb(min_vram)
+        check_local_vram_gb(_parse_min_vram_gb(5.5))
 
     hub = HubClient(os.environ["AI_HUB_URL"], os.environ["AI_HUB_WORKER_TOKEN"])
     if not is_master:
@@ -317,9 +362,9 @@ def run_resilient_job(
             except Exception:
                 pass
 
-    ckpt_root = Path(os.environ.get("CKPT_TMP_DIR", "/tmp/ai_hub_ckpts")).resolve()
+    ckpt_root = Path(os.environ.get("CKPT_TMP_DIR") or (Path(tempfile.gettempdir()) / "ai_hub_ckpts")).resolve()
     ckpt_dir = (ckpt_root / job_id).resolve()
-    if not ckpt_dir.is_relative_to(ckpt_root):
+    if ckpt_dir == ckpt_root or not ckpt_dir.is_relative_to(ckpt_root):
         if is_main:
             if prev_sigterm is not None:
                 signal.signal(signal.SIGTERM, prev_sigterm)

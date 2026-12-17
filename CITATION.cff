@@ -1,0 +1,20 @@
+cff-version: 1.2.0
+message: "If you use AI-Hub in research, engineering, or derivative projects, please cite it using the metadata below."
+type: software
+title: "AI-Hub"
+version: "2.0.0"
+date-released: "2026-12-17"
+authors:
+  - family-names: "Hoàng"
+    given-names: "Triều"
+    alias: "hoangtrieusp"
+repository-code: "https://github.com/hoangtrieusp/ai-hub"
+url: "https://github.com/hoangtrieusp/ai-hub"
+license: Apache-2.0
+abstract: "Cross-platform AI training, data generation, and automated research orchestrator combining local NVIDIA GPUs with free-tier cloud infrastructure (Cloudflare Worker/D1, Hugging Face Hub Xet, Kaggle, Modal, GitHub Actions, and Gmail)."
+keywords:
+  - ai-orchestration
+  - distributed-training
+  - qlora
+  - cloudflare-workers
+  - mlops

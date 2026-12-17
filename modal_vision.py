@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: 2026 Hoàng Triều <https://github.com/hoangtrieusp>
+# SPDX-License-Identifier: Apache-2.0
+
 import modal
 
 app = modal.App("ai-hub-vision")
@@ -19,6 +22,8 @@ image = (
     .env({
         "HF_HUB_ENABLE_HF_TRANSFER": "1",
         "AI_HUB_CACHE_DIR": "/cache",
+        "HF_HOME": "/cache/huggingface",
+        "TORCH_HOME": "/cache/torch",
         "PYTHONUNBUFFERED": "1",
         "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
     })
@@ -37,8 +42,8 @@ def _run_backend(backend: str) -> None:
     finally:
         try:
             vision_cache.commit()
-        except Exception:
-            pass
+        except Exception as exc:
+            print(f"[modal_vision] vision_cache.commit failed: {exc}", file=sys.stderr)
 
 
 @app.function(

@@ -1,0 +1,49 @@
+name: Bug Report
+description: Report a defect in orchestration, workers, Cloudflare control plane, or CI
+title: "[Bug]: "
+labels: ["bug", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug! **Do not paste `.env` values, API tokens, or live private URLs.**
+        For security vulnerabilities, use [GitHub Security Advisories](https://github.com/hoangtrieusp/ai-hub/security/advisories/new).
+  - type: dropdown
+    id: component
+    attributes:
+      label: Affected Component
+      options:
+        - Cloudflare Control Plane (`cloudflare/`)
+        - Dispatcher (`dispatch.py`)
+        - Worker Wrapper / Local GPU (`worker_wrapper.py`, `train_local.py`)
+        - Cloud Workers (`kaggle_*`, `modal_*.py`, `lightning_worker.py`, `molab_worker.py`)
+        - Vision Pipeline (`engines/vision_worker.py`, `submit_vision.py`, `modal_vision.py`)
+        - Apps Script Bridge (`apps_script_bridge.gs`)
+        - CI / GitHub Actions (`.github/workflows/`)
+        - Tests / Documentation / Other
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: Bug Description
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to Reproduce
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant Logs (Redacted)
+      render: shell
+  - type: checkboxes
+    id: checklist
+    attributes:
+      label: Pre-submission Checks
+      options:
+        - label: I have redacted all secrets, tokens, API keys, and private infrastructure URLs/IDs.
+          required: true

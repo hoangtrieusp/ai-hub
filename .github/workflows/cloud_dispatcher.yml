@@ -9,16 +9,19 @@ concurrency:
   group: ai-hub-cloud-dispatcher
   cancel-in-progress: false
 
-permissions:
-  contents: read
-  actions: write
+permissions: {}
 
 jobs:
   dispatch:
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-python@v5
         with:
@@ -47,3 +50,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
         run: python dispatch.py --cloud-only
+
+      - name: Clean up Kaggle credentials
+        if: always()
+        run: rm -f ~/.kaggle/access_token

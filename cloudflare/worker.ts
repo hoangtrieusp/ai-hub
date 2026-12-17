@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Hoàng Triều <https://github.com/hoangtrieusp>
+// SPDX-License-Identifier: Apache-2.0
+
 export interface Env {
   DB: D1Database;
   BUCKET?: R2Bucket;
@@ -61,14 +64,45 @@ const VALID_BACKENDS = new Set([
 ]);
 const FORBIDDEN_PATCH_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 
+const MAX_AUTH_TOKEN_LEN = 512;
+const MAX_BODY_BYTES = 65_536;
+const WORKER_POST_PATHS = new Set([
+  "/jobs/claim",
+  "/jobs/heartbeat",
+  "/checkpoints",
+  "/jobs/finish",
+]);
+const SECURITY_HEADERS: Readonly<Record<string, string>> = {
+  "X-Content-Type-Options": "nosniff",
+  "X-Frame-Options": "DENY",
+  "Referrer-Policy": "no-referrer",
+  "Cache-Control": "no-store",
+};
+
 function json(data: unknown, status = 200): Response {
   return new Response(JSON.stringify(data), {
     status,
-    headers: { "Content-Type": "application/json" },
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      ...SECURITY_HEADERS,
+    },
   });
 }
 
-async function constantTimeEqual(a: string, b: string): Promise<boolean> {
+function textResponse(body: string, contentType: string, status = 200): Response {
+  return new Response(body, {
+    status,
+    headers: {
+      "Content-Type": contentType,
+      ...SECURITY_HEADERS,
+    },
+  });
+}
+
+async function constantTimeEqual(a: string, b: string | undefined): Promise<boolean> {
+  if (typeof a !== "string" || typeof b !== "string" || a.length === 0 || b.length === 0) {
+    return false;
+  }
   const enc = new TextEncoder();
   const [da, db] = await Promise.all([
     crypto.subtle.digest("SHA-256", enc.encode(a)),
@@ -85,10 +119,35 @@ async function checkAuth(request: Request, env: Env, requireAdmin: boolean): Pro
   const auth = request.headers.get("Authorization") ?? "";
   if (!auth.startsWith("Bearer ")) return false;
   const token = auth.slice(7);
-  if (!token) return false;
-  if (await constantTimeEqual(token, env.HUB_ADMIN_TOKEN)) return true;
-  if (!requireAdmin && (await constantTimeEqual(token, env.HUB_WORKER_TOKEN))) return true;
-  return false;
+  if (!token || token.length > MAX_AUTH_TOKEN_LEN) return false;
+  const [isAdmin, isWorker] = await Promise.all([
+    constantTimeEqual(token, env.HUB_ADMIN_TOKEN),
+    constantTimeEqual(token, env.HUB_WORKER_TOKEN),
+  ]);
+  return isAdmin || (!requireAdmin && isWorker);
+}
+
+async function readJsonObject(
+  request: Request
+): Promise<{ ok: true; data: Record<string, unknown> } | { ok: false; response: Response }> {
+  const cl = request.headers.get("Content-Length");
+  if (cl !== null && Number(cl) > MAX_BODY_BYTES) {
+    return { ok: false, response: json({ error: "Payload too large" }, 413) };
+  }
+  const raw = await request.text();
+  if (new TextEncoder().encode(raw).byteLength > MAX_BODY_BYTES) {
+    return { ok: false, response: json({ error: "Payload too large" }, 413) };
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw, (key, value) => (FORBIDDEN_PATCH_KEYS.has(key) ? undefined : value));
+  } catch {
+    return { ok: false, response: json({ error: "Invalid JSON" }, 400) };
+  }
+  if (!isPlainObject(parsed)) {
+    return { ok: false, response: json({ error: "JSON body must be an object" }, 400) };
+  }
+  return { ok: true, data: parsed };
 }
 
 function sanitizeUntrusted(input: unknown, maxLen = 300): string {
@@ -183,12 +242,20 @@ function csvCell(val: unknown): string {
 
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
+    try {
+      return await this.handleFetch(request, env);
+    } catch (err) {
+      console.error("Unhandled worker error:", err instanceof Error ? err.name : "unknown");
+      return json({ error: "Internal server error" }, 500);
+    }
+  },
+
+  async handleFetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
     const path = url.pathname;
 
-    const adminOnly =
-      (request.method === "POST" && (path === "/jobs" || path === "/command")) ||
-      (request.method === "GET" && (path === "/status" || path === "/export" || path.startsWith("/jobs/") || path.endsWith("/metrics")));
+    const isWorkerRoute = request.method === "POST" && WORKER_POST_PATHS.has(path);
+    const adminOnly = !isWorkerRoute;
 
     if (!(await checkAuth(request, env, adminOnly))) {
       return json({ error: "Unauthorized" }, 401);
@@ -196,15 +263,9 @@ export default {
 
     let body: Record<string, any> = {};
     if (request.method === "POST") {
-      try {
-        const parsed = await request.json();
-        if (!isPlainObject(parsed)) {
-          return json({ error: "JSON body must be an object" }, 400);
-        }
-        body = parsed;
-      } catch {
-        return json({ error: "Invalid JSON" }, 400);
-      }
+      const parsedRes = await readJsonObject(request);
+      if (!parsedRes.ok) return parsedRes.response;
+      body = parsedRes.data;
     }
 
     if (request.method === "POST" && path === "/jobs") {
@@ -634,10 +695,14 @@ export default {
         for (const row of oldR2.results ?? []) {
           const key = extractSafeR2Key(row.storage_uri, jobId);
           if (!key) continue;
-          await env.BUCKET.delete(key);
-          await env.DB.prepare(`UPDATE checkpoints SET tier = 'deleted' WHERE ckpt_id = ?`)
-            .bind(row.ckpt_id)
-            .run();
+          try {
+            await env.BUCKET.delete(key);
+            await env.DB.prepare(`UPDATE checkpoints SET tier = 'deleted' WHERE ckpt_id = ?`)
+              .bind(row.ckpt_id)
+              .run();
+          } catch (gcErr) {
+            console.error("R2 GC failed:", gcErr instanceof Error ? gcErr.name : "unknown");
+          }
         }
       }
 
@@ -679,7 +744,12 @@ export default {
         nextStatus = job.retry_count + 1 < job.max_retries ? "preempted" : "failed";
       }
 
-      const nextRetry = outcome === "failed" ? job.retry_count + 1 : job.retry_count;
+      const shouldIncrementRetry =
+        outcome === "failed" &&
+        job.status !== "cancelled" &&
+        job.status !== "paused" &&
+        job.status !== "pruned";
+      const nextRetry = shouldIncrementRetry ? job.retry_count + 1 : job.retry_count;
       const nextPreempt = nextStatus === "preempted" && outcome === "preempted" ? job.preempt_count + 1 : job.preempt_count;
 
       const res = await env.DB.prepare(
@@ -794,7 +864,8 @@ export default {
         }
         let parsedCfg: Record<string, unknown> = {};
         try {
-          parsedCfg = JSON.parse(job.config_json || "{}");
+          const rawCfg = JSON.parse(job.config_json || "{}");
+          parsedCfg = isPlainObject(rawCfg) ? rawCfg : {};
         } catch {
           parsedCfg = {};
         }
@@ -925,7 +996,7 @@ export default {
             lines.push(`${texEsc(a.trial_id)} & ${a.n_seeds} & ${texEsc(a.lr)} & ${vl} & ${ev} \\\\`);
           }
           lines.push("\\bottomrule", "\\end{tabular}");
-          return new Response(lines.join("\n"), { status: 200, headers: { "Content-Type": "text/plain; charset=utf-8" } });
+          return textResponse(lines.join("\n"), "text/plain; charset=utf-8");
         }
         if (fmt === "csv") {
           const header = "trial_id,stage,n_seeds,lr,lora_r,mean_val_loss,std_val_loss,mean_eval_score,std_eval_score";
@@ -937,7 +1008,7 @@ export default {
           const lines = aggRows.map((a) =>
             [a.trial_id, a.stage, a.n_seeds, a.lr, a.lora_r, a.mean_val_loss, a.std_val_loss, a.mean_eval_score, a.std_eval_score].map(csvCell).join(",")
           );
-          return new Response([header, ...lines].join("\n"), { status: 200, headers: { "Content-Type": "text/csv; charset=utf-8" } });
+          return textResponse([header, ...lines].join("\n"), "text/csv; charset=utf-8");
         }
         if (fmt === "md") {
           const mdCell = (v: unknown) => String(v ?? "-").replace(/\\/g, "\\\\").replace(/\|/g, "\\|").replace(/[\r\n]+/g, " ");
@@ -946,7 +1017,7 @@ export default {
             "|---|---|---|---|---|---|",
             ...aggRows.map((a) => `| ${mdCell(a.trial_id)} | ${mdCell(a.stage)} | ${a.n_seeds} | ${mdCell(a.lr)} | ${a.mean_val_loss ?? "-"} | ${a.mean_eval_score ?? "-"} |`),
           ];
-          return new Response(lines.join("\n"), { status: 200, headers: { "Content-Type": "text/markdown; charset=utf-8" } });
+          return textResponse(lines.join("\n"), "text/markdown; charset=utf-8");
         }
         return json({ count: aggRows.length, rows: aggRows });
       }
@@ -962,7 +1033,7 @@ export default {
           lines.push(`${texEsc(r.job_id)} & ${texEsc(r.stage)} & ${texEsc(r.status)} & ${texEsc(r.seed)} & ${texEsc(r.best_val_loss)} & ${texEsc(r.eval_score)} \\\\`);
         }
         lines.push("\\bottomrule", "\\end{tabular}");
-        return new Response(lines.join("\n"), { status: 200, headers: { "Content-Type": "text/plain; charset=utf-8" } });
+        return textResponse(lines.join("\n"), "text/plain; charset=utf-8");
       }
 
       if (fmt === "csv") {
@@ -975,10 +1046,7 @@ export default {
         for (const r of rows) {
           lines.push(cols.map((c) => csvCell(r[c])).join(","));
         }
-        return new Response(lines.join("\n"), {
-          status: 200,
-          headers: { "Content-Type": "text/csv; charset=utf-8" },
-        });
+        return textResponse(lines.join("\n"), "text/csv; charset=utf-8");
       }
 
       if (fmt === "md") {
@@ -987,10 +1055,7 @@ export default {
         const header = `| ${cols.join(" | ")} |`;
         const sep = `| ${cols.map(() => "---").join(" | ")} |`;
         const bodyLines = rows.map((r) => `| ${cols.map((c) => mdCell(r[c])).join(" | ")} |`);
-        return new Response([header, sep, ...bodyLines].join("\n"), {
-          status: 200,
-          headers: { "Content-Type": "text/markdown; charset=utf-8" },
-        });
+        return textResponse([header, sep, ...bodyLines].join("\n"), "text/markdown; charset=utf-8");
       }
 
       return json({ count: rows.length, rows });
@@ -1065,10 +1130,10 @@ export default {
       env.DB.prepare(`DELETE FROM telemetry WHERE ts < unixepoch() - 604800`),
     ]);
 
-    for (const z of zombies.results ?? []) {
-      if (z.status === "failed") {
-        await sendGeminiAlert(env, `ZOMBIE FATAL ${z.job_id}`, { job_id: z.job_id });
-      }
-    }
+    await Promise.allSettled(
+      (zombies.results ?? [])
+        .filter((z) => z.status === "failed")
+        .map((z) => sendGeminiAlert(env, `ZOMBIE FATAL ${z.job_id}`, { job_id: z.job_id }))
+    );
   },
 };

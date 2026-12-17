@@ -1,4 +1,4 @@
-name: AI-Hub CI Tests
+name: AI-Hub CI
 
 on:
   push:
@@ -6,17 +6,21 @@ on:
   pull_request:
 
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
-permissions:
-  contents: read
+permissions: {}
 
 jobs:
   verify:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
@@ -25,17 +29,20 @@ jobs:
           node-version: "20"
       - name: Compile Python sources
         run: |
-          python -m py_compile dispatch.py worker_wrapper.py train_local.py modal_worker.py healthcheck.py \
-            lightning_worker.py molab_worker.py \
-            kaggle_t4/run.py kaggle_tpu/run.py \
-            engines/train_unsloth.py engines/data_factory.py engines/auto_research.py \
-            plugins/merge_soar.py plugins/ttc_router.py
+          set -euo pipefail
+          git ls-files -z '*.py' | xargs -0 -r python -m py_compile
+      - name: Verify license & SPDX headers
+        run: |
+          set -euo pipefail
+          python scripts/check_license_headers.py
       - name: Typecheck Cloudflare Worker
         working-directory: cloudflare
         run: |
-          if [ -f package-lock.json ]; then npm ci; else npm install; fi
+          set -euo pipefail
+          npm ci --ignore-scripts
           npx tsc --noEmit
       - name: Run unit tests
         run: |
-          pip install -q pytest
+          set -euo pipefail
+          pip install --quiet --no-cache-dir "pytest==8.3.5"
           python -m pytest -q tests

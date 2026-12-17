@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a Security Vulnerability
+    url: https://github.com/hoangtrieusp/ai-hub/security/advisories/new
+    about: Privately report security issues or exposed secrets via GitHub Security Advisories.
+  - name: Contributing Guide
+    url: https://github.com/hoangtrieusp/ai-hub/blob/main/CONTRIBUTING.md
+    about: Local setup, testing commands, and PR rules before opening an issue.

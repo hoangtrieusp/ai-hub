@@ -9,6 +9,10 @@ on:
       stage:
         description: "data_prep or eval"
         required: true
+        type: choice
+        options:
+          - data_prep
+          - eval
       input_jsonl:
         description: "Optional input JSONL path in repo"
         required: false
@@ -18,12 +22,18 @@ concurrency:
   group: factory-${{ inputs.job_id }}
   cancel-in-progress: false
 
+permissions: {}
+
 jobs:
   run-factory:
     runs-on: ubuntu-latest
     timeout-minutes: 300
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
@@ -92,6 +102,13 @@ jobs:
           export OUT_FILE="curated_${JOB_ID}.jsonl"
           if [[ "$RESOLVED_INPUT" == hf://* ]]; then
             RESOLVED_INPUT=$(RESOLVED_URI="$RESOLVED_INPUT" python -c "import os; from huggingface_hub import HfFileSystem, hf_hub_download; tok=os.environ.get('HF_TOKEN') or None; r=HfFileSystem(token=tok).resolve_path(os.environ['RESOLVED_URI']); print(hf_hub_download(repo_id=r.repo_id, filename=r.path_in_repo, repo_type=r.repo_type, revision=r.revision, token=tok))")
+          elif [ -n "$RESOLVED_INPUT" ]; then
+            WORKSPACE_REAL=$(realpath "$GITHUB_WORKSPACE")
+            RESOLVED_INPUT=$(realpath -e "$RESOLVED_INPUT" 2>/dev/null || true)
+            if [ -z "$RESOLVED_INPUT" ] || [[ "$RESOLVED_INPUT" != "$WORKSPACE_REAL"/* ]]; then
+              echo "Local input_jsonl must resolve inside workspace: $INPUT_JSONL" >&2
+              exit 1
+            fi
           fi
           if [ -z "$RESOLVED_INPUT" ] || [ ! -f "$RESOLVED_INPUT" ]; then
             echo "Missing or invalid input_jsonl: $RESOLVED_INPUT" >&2
@@ -100,7 +117,7 @@ jobs:
           if [ "$STAGE" = "eval" ]; then
             python plugins/ttc_router.py --mode eval --input-jsonl "$RESOLVED_INPUT" --output-json eval_out.json
             cat eval_out.json
-            SCORE=$(python -c "import json; print(json.load(open('eval_out.json')).get('eval_score',''))")
+            SCORE=$(python -c "import json; v=json.load(open('eval_out.json')).get('eval_score'); print('' if v in (None, '') else repr(float(v)))")
             echo "eval_score=$SCORE" >> "$GITHUB_OUTPUT"
           elif [ "$STAGE" = "data_prep" ]; then
             python engines/data_factory.py --input-jsonl "$RESOLVED_INPUT" --output-jsonl "$OUT_FILE" --workers 4
@@ -118,8 +135,10 @@ jobs:
           EVAL_SCORE: ${{ steps.run_stage.outputs.eval_score }}
           START_TS: ${{ steps.run_stage.outputs.start_ts }}
         run: |
+          set -euo pipefail
           if [ -n "$AI_HUB_URL" ] && [ -n "$AI_HUB_WORKER_TOKEN" ]; then
             NOW_TS=$(date +%s)
+            if [[ ! "${START_TS:-}" =~ ^[0-9]+$ ]]; then START_TS="$NOW_TS"; fi
             ELAPSED=$(( NOW_TS - ${START_TS:-$NOW_TS} ))
             if [ "$ELAPSED" -lt 1 ]; then ELAPSED=1; fi
             REPORTED=$(cat /tmp/reported_sec 2>/dev/null || echo 0)
