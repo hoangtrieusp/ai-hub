@@ -61,8 +61,12 @@ def first_finish_search(
 
 
 def _clip_draft(text: str, limit: int = 2500) -> str:
+    if limit <= 0:
+        return ""
     if len(text) <= limit:
         return text
+    if limit <= 10:
+        return text[:limit]
     half = limit // 2 - 4
     return text[:half] + "\n...\n" + text[-half:]
 

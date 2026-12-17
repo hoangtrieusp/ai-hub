@@ -217,14 +217,14 @@ def verify_code(solution_code: str, test_code: str, timeout_s: int = 5) -> bool:
         try:
             res = subprocess.run(
                 [
-                    sys.executable, "-m",  "-q", "--noconftest",
+                    sys.executable, "-m", "pytest", "-q", "--noconftest",
                     "-p", "no:cacheprovider", "-p", "no:pytester",
                     "-p", "no:monkeypatch", "-p", "no:tmpdir",
                     "--rootdir", tmp, str(p / "test_solution.py"),
                 ],
                 cwd=tmp,
                 env=safe_env,
-                capture_output=True,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                 timeout=timeout_s,
             )
             return res.returncode == 0
