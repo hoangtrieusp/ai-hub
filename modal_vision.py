@@ -184,6 +184,51 @@ def _run_backend(backend: str) -> None:
 
 @app.function(
     image=image,
+    cpu=4.0,
+    memory=8192,
+    timeout=3600,
+    secrets=[modal.Secret.from_name("ai-hub-secrets")],
+    volumes={"/cache": vision_cache},
+)
+def prefetch_mri_cache() -> str:
+    """Download & preprocess all 120 mid-RT MRI bundles on cheap CPU into /cache/hntrack_w4/mri_cache_w1."""
+    import os
+    import sys
+    import tempfile
+    import zipfile
+    from pathlib import Path
+    from huggingface_hub import hf_hub_download
+
+    data_cache = Path("/cache/hntrack_w4/mri_cache_w1")
+    data_cache.mkdir(parents=True, exist_ok=True)
+    bundle_zip = hf_hub_download(
+        repo_id=os.environ["HF_CKPT_REPO"],
+        filename="bundles/hntrack-w4-v2l-6ch-v2.zip",
+        repo_type="model",
+        token=os.environ["HF_TOKEN"],
+    )
+    with tempfile.TemporaryDirectory() as td:
+        with zipfile.ZipFile(bundle_zip, "r") as zf:
+            zf.extractall(td)
+        src = (Path(td) / "run_w4.py").read_text(encoding="utf-8")
+        ns: dict = {}
+        marker = "with tempfile.TemporaryDirectory() as folder:"
+        exec(src.split(marker)[0], ns)
+        cfg = ns["cfg"]
+        cfg["cache_workers"] = 8
+        for f, d in ns["sources"].items():
+            p = Path(td) / f
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(d, encoding="utf-8")
+        sys.path.insert(0, td)
+        from hntrack.volume_w1 import load_w1_cache
+        train, dev = load_w1_cache(cfg["split"], data_cache, cfg)
+    vision_cache.commit()
+    return f"MRI_CACHE_OK:train={len(train)}:dev={len(dev)}"
+
+
+@app.function(
+    image=image,
     gpu="L4",
     cpu=4.0,
     memory=32768,
