@@ -187,6 +187,12 @@ def parse_wall_seconds(default: int) -> int:
     return val
 
 
+
+
+def _should_abort_zero_step(current_step: int, elapsed_sec: float, timeout_sec: float) -> bool:
+    return timeout_sec > 0 and current_step <= 0 and elapsed_sec >= timeout_sec
+
+
 def check_local_vram_gb(min_free_gb: float = 5.5) -> None:
     try:
         import torch

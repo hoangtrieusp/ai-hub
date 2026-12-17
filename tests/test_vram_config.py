@@ -34,3 +34,10 @@ def test_parse_wall_seconds(monkeypatch):
         monkeypatch.setenv("MAX_WALL_SECONDS", bad)
         with pytest.raises(ValueError):
             ww.parse_wall_seconds(34200)
+
+
+def test_should_abort_zero_step():
+    assert ww._should_abort_zero_step(0, 301.0, 300.0) is True
+    assert ww._should_abort_zero_step(0, 120.0, 300.0) is False
+    assert ww._should_abort_zero_step(1, 500.0, 300.0) is False
+    assert ww._should_abort_zero_step(0, 999.0, 0.0) is False
