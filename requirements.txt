@@ -1,6 +1,6 @@
 kaggle==2.2.5
 modal>=1.7.0
-python-dotenv>=1.0.1
+python-dotenv>=1.2.4
 huggingface_hub>=0.29.0
 safetensors>=0.5.0
 math-verify>=0.7.0
