@@ -1,0 +1,166 @@
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import tempfile
+import urllib.request
+import zipfile
+from pathlib import Path
+
+from dotenv import load_dotenv
+from huggingface_hub import HfApi, snapshot_download
+
+REPO_ROOT = Path(__file__).resolve().parent
+load_dotenv(REPO_ROOT / ".env")
+
+from dispatch import dispatch_once
+
+
+def _zip_dir(src_dir: Path, dest_zip: Path) -> None:
+    with zipfile.ZipFile(dest_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for p in sorted(src_dir.rglob("*")):
+            if p.is_file() and "__pycache__" not in p.parts:
+                zf.write(p, arcname=str(p.relative_to(src_dir)))
+
+
+def submit_job(
+    job_id: str,
+    project: str,
+    backend: str,
+    bundle: Path,
+    entrypoint: list[str],
+    stage: str = "train",
+    max_steps: int = 9000,
+    output_dir: str = "outputs",
+    metric_file: str = "",
+    metric_key: str = "",
+    extra_env: dict[str, str] | None = None,
+    fallback_backend: str = "",
+    auto_dispatch: bool = True,
+) -> dict:
+    hf_repo = os.environ["HF_CKPT_REPO"]
+    hf_token = os.environ["HF_TOKEN"]
+    hub_url = os.environ["AI_HUB_URL"].rstrip("/")
+    admin_token = os.environ["AI_HUB_ADMIN_TOKEN"]
+
+    bundle_hf_path = f"bundles/{job_id}.zip"
+    if bundle.is_dir():
+        with tempfile.TemporaryDirectory() as td:
+            zip_path = Path(td) / f"{job_id}.zip"
+            _zip_dir(bundle, zip_path)
+            HfApi(token=hf_token).upload_file(
+                path_or_fileobj=str(zip_path),
+                path_in_repo=bundle_hf_path,
+                repo_id=hf_repo,
+                repo_type="model",
+                commit_message=f"bundle {job_id}",
+            )
+    else:
+        HfApi(token=hf_token).upload_file(
+            path_or_fileobj=str(bundle),
+            path_in_repo=bundle_hf_path,
+            repo_id=hf_repo,
+            repo_type="model",
+            commit_message=f"bundle {job_id}",
+        )
+    print(f"[SUBMIT] Uploaded bundle -> {hf_repo}/{bundle_hf_path}", flush=True)
+
+    config = {
+        "engine": "vision",
+        "job_tag": job_id,
+        "bundle_hf_path": bundle_hf_path,
+        "entrypoint": entrypoint,
+        "output_dir": output_dir,
+        "metric_file": metric_file,
+        "metric_key": metric_key,
+        "env": extra_env or {},
+    }
+    payload = {
+        "job_id": job_id,
+        "project": project,
+        "stage": stage,
+        "target_backend": backend,
+        "fallback_backend": fallback_backend or None,
+        "max_steps": max_steps,
+        "config": config,
+    }
+    req = urllib.request.Request(
+        f"{hub_url}/jobs",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "Authorization": f"Bearer {admin_token}",
+            "Content-Type": "application/json",
+            "User-Agent": "AI-Hub-Submit/2.0",
+        },
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        res = json.loads(resp.read().decode("utf-8"))
+    print(f"[SUBMIT] Enqueued job {job_id} on {backend}: {res}", flush=True)
+
+    if auto_dispatch:
+        dispatch_once(hub_url, admin_token)
+    return res
+
+
+def download_artifacts(job_id: str, dest: Path) -> Path:
+    hf_repo = os.environ["HF_CKPT_REPO"]
+    hf_token = os.environ["HF_TOKEN"]
+    dest.mkdir(parents=True, exist_ok=True)
+    snapshot_download(
+        repo_id=hf_repo,
+        repo_type="model",
+        token=hf_token,
+        allow_patterns=f"runs/{job_id}/**",
+        local_dir=str(dest),
+    )
+    out = dest / "runs" / job_id
+    print(f"[DOWNLOAD] Saved artifacts to {out}", flush=True)
+    return out
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Submit or download AI-HUB Vision/Script jobs")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_sub = sub.add_parser("run", help="Upload bundle, enqueue job, and dispatch")
+    p_sub.add_argument("--job-id", required=True)
+    p_sub.add_argument("--project", default="hntrack")
+    p_sub.add_argument("--backend", default="modal_a100", choices=["modal_a100", "modal_l4"])
+    p_sub.add_argument("--fallback", default="modal_l4")
+    p_sub.add_argument("--bundle", required=True, help="Local directory or .zip file")
+    p_sub.add_argument("--entrypoint", nargs="+", required=True)
+    p_sub.add_argument("--stage", default="train")
+    p_sub.add_argument("--max-steps", type=int, default=9000)
+    p_sub.add_argument("--output-dir", default="outputs")
+    p_sub.add_argument("--metric-file", default="")
+    p_sub.add_argument("--metric-key", default="")
+    p_sub.add_argument("--no-dispatch", action="store_true")
+
+    p_dl = sub.add_parser("download", help="Download completed job artifacts from HF Hub")
+    p_dl.add_argument("--job-id", required=True)
+    p_dl.add_argument("--dest", required=True)
+
+    args = parser.parse_args()
+    if args.cmd == "run":
+        submit_job(
+            job_id=args.job_id,
+            project=args.project,
+            backend=args.backend,
+            bundle=Path(args.bundle),
+            entrypoint=args.entrypoint,
+            stage=args.stage,
+            max_steps=args.max_steps,
+            output_dir=args.output_dir,
+            metric_file=args.metric_file,
+            metric_key=args.metric_key,
+            fallback_backend=args.fallback,
+            auto_dispatch=not args.no_dispatch,
+        )
+    elif args.cmd == "download":
+        download_artifacts(args.job_id, Path(args.dest))
+
+
+if __name__ == "__main__":
+    main()

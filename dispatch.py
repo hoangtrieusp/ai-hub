@@ -182,15 +182,16 @@ def trigger_kaggle(backend: str) -> bool:
     return True
 
 
-def trigger_modal(backend: str) -> bool:
+def trigger_modal(backend: str, engine: str = "llm") -> bool:
     last_ts = _LAST_TRIGGER_TS.get(backend, 0.0)
     if (time.monotonic() - last_ts) < TRIGGER_COOLDOWN_SEC:
         print(f"[DISPATCH] Skip {backend}: within launch cooldown window.")
         return False
     fn = "run_a100" if backend == "modal_a100" else "run_l4"
-    print(f"[DISPATCH] Launching Modal detached worker modal_worker.py::{fn}...")
+    script = "modal_vision.py" if engine == "vision" else "modal_worker.py"
+    print(f"[DISPATCH] Launching Modal detached worker {script}::{fn}...")
     subprocess.run(
-        ["modal", "run", "--detach", f"modal_worker.py::{fn}"],
+        ["modal", "run", "--detach", f"{script}::{fn}"],
         cwd=REPO_ROOT,
         env=clean_subprocess_env(),
         stdin=subprocess.DEVNULL,
@@ -366,7 +367,7 @@ def dispatch_once(hub_url: str, admin_token: str, cloud_only: bool = False, min_
                 if dispatched:
                     pushed_kaggle.add(backend)
             elif backend in ("modal_l4", "modal_a100"):
-                dispatched = trigger_modal(backend)
+                dispatched = trigger_modal(backend, engine=str(cfg.get("engine", "llm")))
             elif backend == "gh_actions":
                 input_jsonl = str(cfg.get("input_jsonl") or cfg.get("dataset_path") or "").strip()
                 dispatched = trigger_gh_actions(job["job_id"], job["stage"], input_jsonl=input_jsonl)
