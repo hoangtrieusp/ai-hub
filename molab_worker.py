@@ -1,10 +1,12 @@
+from __future__ import annotations
+
 import getpass
 import os
-import socket
+import sys
 from pathlib import Path
 
-from huggingface_hub import HfApi
-from worker_wrapper import run_resilient_job
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from engines.train_unsloth import run_qlora_worker
 
 
 def _ensure_env(name: str, secret: bool = True) -> None:
@@ -18,25 +20,7 @@ if __name__ == "__main__":
     _ensure_env("HF_TOKEN", secret=True)
     _ensure_env("HF_CKPT_REPO", secret=False)
 
-    api = HfApi(token=os.environ["HF_TOKEN"])
-    repo_id = os.environ["HF_CKPT_REPO"]
-
-    def upload_ckpt(local_path: Path, remote_key: str) -> str:
-        api.upload_file(path_or_fileobj=str(local_path), path_in_repo=f"ckpts/{remote_key}", repo_id=repo_id, repo_type="model")
-        return f"hf://{repo_id}/ckpts/{remote_key}"
-
-    def train_step(cfg, step, batch_idx):
-
-        return 1.0 / (step + 1), 0.5
-
-    def save_ckpt(path: Path, step: int) -> None:
-        path.write_bytes(f"molab-96g-step-{step}".encode())
-
-    run_resilient_job(
+    run_qlora_worker(
         backend="molab_96g",
-        worker_instance_id=f"molab-96g-{socket.gethostname()}",
-        train_step_fn=train_step,
-        save_ckpt_fn=save_ckpt,
-        upload_ckpt_fn=upload_ckpt,
-        max_wall_seconds=41400,
+        max_wall_seconds=int(os.environ.get("MAX_WALL_SECONDS") or "41400"),
     )

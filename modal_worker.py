@@ -25,14 +25,20 @@ def _run_backend(backend: str) -> None:
     if "/root" not in sys.path:
         sys.path.insert(0, "/root")
     from engines.train_unsloth import run_qlora_worker
-    run_qlora_worker(backend=backend, max_wall_seconds=82800)
+    try:
+        run_qlora_worker(backend=backend, max_wall_seconds=82800)
+    finally:
+        try:
+            hf_cache.commit()
+        except Exception:
+            pass
 
 
 @app.function(
     image=image,
     gpu="L4",
-    cpu=2.0,
-    memory=8192,
+    cpu=4.0,
+    memory=32768,
     timeout=86400,
     secrets=[modal.Secret.from_name("ai-hub-secrets")],
     volumes={"/root/.cache/huggingface": hf_cache},
@@ -44,8 +50,8 @@ def run_l4() -> None:
 @app.function(
     image=image,
     gpu="A100-40GB",
-    cpu=4.0,
-    memory=16384,
+    cpu=8.0,
+    memory=65536,
     timeout=86400,
     secrets=[modal.Secret.from_name("ai-hub-secrets")],
     volumes={"/root/.cache/huggingface": hf_cache},

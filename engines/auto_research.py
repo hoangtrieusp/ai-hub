@@ -8,6 +8,7 @@ import random
 import re
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import zlib
 from typing import Any
@@ -20,16 +21,44 @@ except ImportError:
 
 
 def _hub_req(path: str, method: str = "GET", payload: dict[str, Any] | None = None) -> dict[str, Any]:
-    url = os.environ["AI_HUB_URL"].rstrip("/") + path
+    base_url = os.environ["AI_HUB_URL"].rstrip("/")
+    parsed = urllib.parse.urlparse(base_url)
+    is_local = (
+        parsed.scheme == "http"
+        and parsed.hostname == "127.0.0.1"
+        and parsed.username is None
+        and parsed.password is None
+    )
+    if not (parsed.scheme == "https" or is_local):
+        raise ValueError(f"AI_HUB_URL must use https:// (got {base_url!r})")
+    url = base_url + path
     headers = {
         "Authorization": f"Bearer {os.environ['AI_HUB_ADMIN_TOKEN']}",
         "Content-Type": "application/json",
         "User-Agent": "AI-Hub-AutoResearch/2.0",
     }
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
-    req = urllib.request.Request(url, data=data, headers=headers, method=method)
-    with urllib.request.urlopen(req, timeout=20) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+    for attempt in range(3):
+        req = urllib.request.Request(url, data=data, headers=headers, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as he:
+            if he.code in (429, 502, 503, 504) and attempt < 2:
+                time.sleep((2 ** attempt) + random.uniform(0.1, 0.5))
+                continue
+            raise
+        except (urllib.error.URLError, TimeoutError, ConnectionError):
+            if attempt < 2:
+                time.sleep((2 ** attempt) + random.uniform(0.1, 0.5))
+                continue
+            raise
+    raise RuntimeError(f"Hub request failed: {method} {path}")
+
+
+def _bounded_job_id(prefix: str, suffix: str, max_len: int = 64) -> str:
+    head = prefix[: max(1, max_len - len(suffix))].rstrip("-")
+    return f"{head}{suffix}"
 
 
 def choose_optimal_backend(stage: str, model_id: str, quotas: list[dict[str, Any]], cloud_only: bool = False) -> str:
@@ -39,7 +68,9 @@ def choose_optimal_backend(stage: str, model_id: str, quotas: list[dict[str, Any
         q = qmap.get(be)
         if not q:
             return False
-        if (q.get("active_sessions") or 0) >= (q.get("max_concurrent") or 1):
+        raw_mc = q.get("max_concurrent")
+        max_conc = 1 if raw_mc is None else int(raw_mc)
+        if max_conc <= 0 or (q.get("active_sessions") or 0) >= max_conc:
             return False
         monthly_lim = q.get("monthly_limit_cents")
         if monthly_lim is not None:
@@ -49,6 +80,9 @@ def choose_optimal_backend(stage: str, model_id: str, quotas: list[dict[str, Any
                 return False
         weekly_lim = q.get("weekly_limit_sec")
         if weekly_lim is not None and (q.get("used_sec") or 0) >= weekly_lim - 600:
+            return False
+        monthly_lim_sec = q.get("monthly_limit_sec")
+        if monthly_lim_sec is not None and (q.get("used_sec") or 0) >= monthly_lim_sec - 300:
             return False
         return True
 
@@ -119,8 +153,9 @@ def spawn_proxy_sweep(
     status = _hub_req("/status")
     ace = status.get("ace_memory", [])
     quotas = [dict(q) for q in status.get("quotas", [])]
-    capped_trials = max(1, min(num_trials, max_trials))
     seed_list = seeds or [42]
+    max_configs = max(1, max_trials // max(1, len(seed_list)))
+    capped_trials = max(1, min(num_trials, max_configs))
     created: list[dict[str, Any]] = []
 
     for i in range(capped_trials):
@@ -134,7 +169,8 @@ def spawn_proxy_sweep(
                 if q.get("backend") == target_be:
                     q["active_sessions"] = q.get("active_sessions", 0) + len(seed_list)
                     break
-        fb_be = "modal_l4" if target_be == fallback_backend else fallback_backend
+        fb_candidates = [fallback_backend, "modal_l4", "kaggle_t4"] + ([] if cloud_only else ["local_4060"])
+        fb_be = next((b for b in fb_candidates if b and b != target_be), None)
         for s in seed_list:
             cfg = dict(mutated)
             cfg["seed"] = s
@@ -170,21 +206,21 @@ def promote_best_trial_to_cloud(
     max_steps: int = 2000,
 ) -> dict[str, Any]:
     scaled = mup_transfer_config(best_proxy_config, base_width, target_width, target_model_id)
-    jid = f"{study_id}-promoted"
+    jid = _bounded_job_id(study_id, "-promoted")
     try:
-        exp = _hub_req(f"/export?study_id={study_id}&format=json")
+        exp = _hub_req(f"/export?{urllib.parse.urlencode({'study_id': study_id, 'format': 'json'})}")
         for ex_row in exp.get("rows", []):
             if ex_row.get("stage") == "train" and ex_row.get("status") not in ("failed", "cancelled", "pruned"):
                 return {"status": "already_promoted", "job_id": ex_row.get("job_id", jid), "job": ex_row}
     except Exception:
         pass
     try:
-        existing = _hub_req(f"/jobs/{jid}")
+        existing = _hub_req(f"/jobs/{urllib.parse.quote(jid, safe='')}")
         ex_job = existing.get("job")
         if ex_job:
             if ex_job.get("status") not in ("failed", "cancelled", "pruned"):
                 return {"status": "already_promoted", "job_id": jid, "job": ex_job}
-            jid = f"{study_id}-promoted-{int(time.time())}"
+            jid = _bounded_job_id(study_id, f"-promoted-{int(time.time())}")
     except urllib.error.HTTPError as he:
         if he.code != 404:
             raise
@@ -243,7 +279,7 @@ def auto_promote_from_status(
     max_steps: int = 2000,
     force: bool = False,
 ) -> dict[str, Any]:
-    exp = _hub_req(f"/export?study_id={study_id}&format=json")
+    exp = _hub_req(f"/export?{urllib.parse.urlencode({'study_id': study_id, 'format': 'json'})}")
     rows = exp.get("rows", [])
     if not rows:
         status = _hub_req("/status")
@@ -289,7 +325,7 @@ def auto_promote_from_status(
     elif isinstance(raw_cfg, str) and raw_cfg.strip():
         winner_cfg = json.loads(raw_cfg)
     else:
-        job_detail = _hub_req(f"/jobs/{best['job_id']}").get("job") or {}
+        job_detail = _hub_req(f"/jobs/{urllib.parse.quote(str(best['job_id']), safe='')}").get("job") or {}
         det_cfg = job_detail.get("config_json")
         if isinstance(det_cfg, dict):
             winner_cfg = dict(det_cfg)
@@ -329,6 +365,8 @@ def main() -> None:
     p_sweep.add_argument("--lr", type=float, default=2e-4)
     p_sweep.add_argument("--backends", default="")
     p_sweep.add_argument("--seeds", default="42", help="Comma-separated seeds for NCKH reproducibility")
+    p_sweep.add_argument("--cloud-only", action="store_true", help="Exclude local_4060 from backend selection")
+    p_sweep.add_argument("--fallback-backend", default="kaggle_t4", help="Fallback backend on preemption")
 
     p_prom = sub.add_parser("promote", help="Auto-pick lowest-loss trial and promote with muP scaling")
     p_prom.add_argument("--project", required=True)
@@ -355,7 +393,9 @@ def main() -> None:
             num_trials=args.trials,
             proxy_steps=args.steps,
             backends=be_list,
+            fallback_backend=args.fallback_backend,
             seeds=seed_list,
+            cloud_only=args.cloud_only,
         )
         print(json.dumps(res, indent=2, ensure_ascii=False))
     elif args.cmd == "promote":

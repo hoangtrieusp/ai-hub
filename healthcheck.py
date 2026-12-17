@@ -12,7 +12,8 @@ from huggingface_hub import HfApi
 
 
 def main() -> None:
-    load_dotenv(".env")
+    repo_root = Path(__file__).resolve().parent
+    load_dotenv(repo_root / ".env")
     failures: list[str] = []
     print("=== 1. ENV CHECK ===")
     for k in (
@@ -33,7 +34,7 @@ def main() -> None:
     print("\n=== 2. PY_COMPILE CHECK ===")
     excl = {".venv", "venv", "node_modules", ".git", "__pycache__"}
     py_files = []
-    for r, dirs, files in os.walk("."):
+    for r, dirs, files in os.walk(repo_root):
         dirs[:] = [d for d in dirs if d not in excl]
         for f in files:
             if f.endswith(".py"):

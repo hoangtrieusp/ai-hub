@@ -46,6 +46,9 @@ def test_verify_code_sandbox() -> None:
     assert not verify_code("def leak(): return open('.env').read()", "from solution import leak\ndef test_l(): assert leak()")
     assert not verify_code("import posix\ndef f(): return posix.listdir('.')", "from solution import f\ndef test_f(): assert f()")
     assert not verify_code("def f(): return getattr((), '__class__')", "from solution import f\ndef test_f(): assert f()")
+    assert not verify_code("def f():\n    fn = open\n    return fn('.env').read()", "from solution import f\ndef test_f(): assert f()")
+    assert not verify_code("import _io\ndef f(): return _io.open('.env')", "from solution import f\ndef test_f(): assert f()")
+    assert not verify_code("def f():\n    g = (x for x in range(1))\n    return g.gi_frame", "from solution import f\ndef test_f(): assert f()")
 
 
 def test_deduplicate_prompts() -> None:
@@ -170,8 +173,10 @@ def test_feistel_next_batch_wrap_around() -> None:
 
 def test_dispatch_cancel_requested_and_kaggle_bundle(tmp_path) -> None:
     import dispatch as disp
-    assert not disp.kaggle_kernel_is_idle("status: CANCEL_REQUESTED")
-    assert not disp.kaggle_kernel_is_idle("CANCELREQUESTED")
+    for out in ("status: CANCEL_REQUESTED", "CANCELREQUESTED"):
+        mock_res = subprocess.CompletedProcess(["kaggle"], 0, out, "")
+        with patch("dispatch.subprocess.run", return_value=mock_res):
+            assert not disp.kaggle_kernel_is_idle("owner/test-kernel")
     entry = tmp_path / "run.py"
     entry.write_text("print('ok')\n", encoding="utf-8")
     dep = tmp_path / "dep.py"
@@ -190,6 +195,13 @@ def test_auto_research_budget_pool_and_mup() -> None:
         {"backend": "kaggle_t4", "active_sessions": 0, "max_concurrent": 1, "used_sec": 0, "weekly_limit_sec": 36000},
     ]
     assert choose_optimal_backend("train", "qwen-7b", quotas, cloud_only=True) == "kaggle_t4"
+    quotas_disabled = [
+        {"backend": "gh_actions", "active_sessions": 0, "max_concurrent": 1, "used_sec": 120000, "monthly_limit_sec": 120000},
+        {"backend": "local_4060", "active_sessions": 0, "max_concurrent": 0},
+        {"backend": "kaggle_t4", "active_sessions": 0, "max_concurrent": 1},
+    ]
+    assert choose_optimal_backend("eval", "qwen-1.5b", quotas_disabled, cloud_only=True) == "kaggle_t4"
+    assert choose_optimal_backend("proxy_search", "qwen-1.5b", quotas_disabled, cloud_only=False) == "kaggle_t4"
     try:
         mup_transfer_config({"lr": 1e-4}, 0, 1024, "m")
         assert False

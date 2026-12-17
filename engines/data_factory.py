@@ -24,23 +24,21 @@ try:
 except ImportError:
     pass
 
-_FORBIDDEN_IMPORTS = frozenset({
-    "os", "posix", "nt", "sys", "subprocess", "socket", "urllib", "http", "shutil", "pathlib",
-    "io", "codecs", "tempfile", "sqlite3", "zipfile", "tarfile", "pickle", "marshal", "shelve",
-    "glob", "fnmatch", "linecache", "inspect", "traceback", "gc", "code", "codeop", "runpy",
-    "pkgutil", "zipimport", "platform", "getpass", "shlex", "threading", "asyncio", "concurrent",
-    "selectors", "mmap", "ctypes", "importlib", "builtins", "multiprocessing", "signal", "pty",
-    "fcntl", "resource", "webbrowser", "ftplib", "smtplib", "ssl", "requests", "httpx",
+_ALLOWED_IMPORTS = frozenset({
+    "math", "cmath", "decimal", "fractions", "random", "statistics",
+    "itertools", "functools", "operator", "collections", "heapq",
+    "bisect", "array", "copy", "re", "string", "typing", "dataclasses",
+    "enum", "json", "datetime", "time", "numbers", "abc", "pytest", "solution",
 })
-_FORBIDDEN_CALLS = frozenset({
+_FORBIDDEN_NAMES = frozenset({
     "open", "exec", "eval", "compile", "__import__", "breakpoint", "input",
-    "getattr", "setattr", "delattr", "globals", "locals", "vars", "dir", "memoryview",
+    "getattr", "setattr", "delattr", "globals", "locals", "vars", "dir",
+    "memoryview", "type", "object", "super",
 })
-_FORBIDDEN_DUNDERS = frozenset({
-    "__class__", "__base__", "__bases__", "__mro__", "__subclasses__", "__globals__",
-    "__builtins__", "__import__", "__loader__", "__spec__", "__code__", "__closure__",
-    "__dict__", "__getattribute__", "__setattr__", "__delattr__", "__reduce__",
-    "__reduce_ex__", "__init_subclass__",
+_FORBIDDEN_ATTRS = frozenset({
+    "f_globals", "f_builtins", "f_locals", "f_back",
+    "gi_frame", "cr_frame", "ag_frame", "tb_frame", "co_code",
+    "system", "popen", "remove", "unlink", "rmdir",
 })
 
 
@@ -53,20 +51,20 @@ def _is_safe_python_source(code: str) -> bool:
         if isinstance(node, ast.Import):
             for alias in node.names:
                 root = alias.name.split(".", 1)[0]
-                if root in _FORBIDDEN_IMPORTS:
+                if root not in _ALLOWED_IMPORTS:
                     return False
         elif isinstance(node, ast.ImportFrom):
-            if node.module:
-                root = node.module.split(".", 1)[0]
-                if root in _FORBIDDEN_IMPORTS:
-                    return False
-        elif isinstance(node, ast.Call):
-            if isinstance(node.func, ast.Name) and node.func.id in _FORBIDDEN_CALLS:
+            if node.level > 0 or not node.module:
                 return False
-            if isinstance(node.func, ast.Attribute) and node.func.attr in ("system", "popen", "remove", "unlink", "rmdir"):
+            root = node.module.split(".", 1)[0]
+            if root not in _ALLOWED_IMPORTS:
                 return False
-        elif isinstance(node, ast.Attribute) and node.attr in _FORBIDDEN_DUNDERS:
-            return False
+        elif isinstance(node, ast.Name):
+            if node.id in _FORBIDDEN_NAMES or node.id.startswith("__"):
+                return False
+        elif isinstance(node, ast.Attribute):
+            if node.attr.startswith("_") or node.attr in _FORBIDDEN_ATTRS:
+                return False
     return True
 
 
@@ -105,7 +103,14 @@ def _openai_chat(base_url: str, api_key: str, model: str, prompt: str, max_token
             last_exc = he
             if he.code in (429, 502, 503, 504) and attempt + 1 < max_retries:
                 ra = he.headers.get("Retry-After") if he.headers else None
-                delay = float(ra) if ra and ra.isdigit() else (2 ** attempt) + random.uniform(0.1, 0.8)
+                delay = None
+                if ra:
+                    try:
+                        delay = max(0.0, float(ra.strip()))
+                    except ValueError:
+                        delay = None
+                if delay is None:
+                    delay = (2 ** attempt) + random.uniform(0.1, 0.8)
                 time.sleep(min(delay, 30.0))
                 continue
             raise
@@ -177,8 +182,11 @@ def verify_math(prediction: str, gold: str) -> bool:
 
 
 def _extract_code_block(text: str) -> str:
-    m = re.search(r"```(?:python)?\s*\n(.*?)```", text, flags=re.DOTALL | re.IGNORECASE)
-    return m.group(1).strip() if m else text.strip()
+    py_blocks = re.findall(r"```(?:python|py)\s*\n(.*?)```", text, flags=re.DOTALL | re.IGNORECASE)
+    if py_blocks:
+        return py_blocks[-1].strip()
+    any_blocks = re.findall(r"```[^\n]*\n(.*?)```", text, flags=re.DOTALL)
+    return any_blocks[-1].strip() if any_blocks else text.strip()
 
 
 def verify_code(solution_code: str, test_code: str, timeout_s: int = 5) -> bool:
@@ -205,7 +213,12 @@ def verify_code(solution_code: str, test_code: str, timeout_s: int = 5) -> bool:
                 safe_env[os_key] = os.environ[os_key]
         try:
             res = subprocess.run(
-                [sys.executable, "-s", "-m", "pytest", "-q", "--noconftest", "--rootdir", tmp, str(p / "test_solution.py")],
+                [
+                    sys.executable, "-m", "pytest", "-q", "--noconftest",
+                    "-p", "no:cacheprovider", "-p", "no:pytester",
+                    "-p", "no:monkeypatch", "-p", "no:tmpdir",
+                    "--rootdir", tmp, str(p / "test_solution.py"),
+                ],
                 cwd=tmp,
                 env=safe_env,
                 capture_output=True,
@@ -223,7 +236,10 @@ def deduplicate_prompts(items: list[dict[str, Any]], jaccard_thresh: float = 0.8
     kept: list[dict[str, Any]] = []
 
     for item in items:
-        norm = re.sub(r"\s+", " ", item["prompt"].strip().lower())
+        raw_p = item.get("prompt")
+        if not isinstance(raw_p, str):
+            continue
+        norm = re.sub(r"\s+", " ", raw_p.strip().lower())
         if not norm:
             continue
         h = hashlib.sha256(norm.encode()).hexdigest()
@@ -254,10 +270,16 @@ def deduplicate_prompts(items: list[dict[str, Any]], jaccard_thresh: float = 0.8
 
 
 def _curate_one(item: dict[str, Any], rollouts_per_item: int) -> dict[str, Any] | None:
+    task = item.get("task", "math")
+    if task == "math" and item.get("gold") is None:
+        return None
     passed_traces: list[str] = []
     for _ in range(rollouts_per_item):
-        trace, _provider = generate_with_free_cascade(item["prompt"])
-        ok = verify_math(trace, item["gold"]) if item.get("task", "math") == "math" else verify_code(trace, item.get("test_code", ""))
+        try:
+            trace, _provider = generate_with_free_cascade(item["prompt"])
+        except Exception:
+            continue
+        ok = verify_math(trace, str(item.get("gold", ""))) if task == "math" else verify_code(trace, str(item.get("test_code", "")))
         if ok:
             passed_traces.append(trace)
     pass_rate = len(passed_traces) / max(1, rollouts_per_item)

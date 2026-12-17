@@ -23,6 +23,7 @@ jobs:
       - name: Compile Python sources
         run: |
           python -m py_compile dispatch.py worker_wrapper.py train_local.py modal_worker.py healthcheck.py \
+            lightning_worker.py molab_worker.py \
             kaggle_t4/run.py kaggle_tpu/run.py \
             engines/train_unsloth.py engines/data_factory.py engines/auto_research.py \
             plugins/merge_soar.py plugins/ttc_router.py

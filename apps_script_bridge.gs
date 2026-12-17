@@ -65,7 +65,7 @@ function pollCommands() {
     if (hubUrl.indexOf("https://") !== 0 || !adminToken || !cmdSecret) return;
 
     var allowed = { pause: true, cancel: true, retry: true };
-    var threads = GmailApp.search('in:inbox "[AI-HUB-CMD]" -subject:"[AI-HUB-ACK]" is:unread', 0, 10);
+    var threads = GmailApp.search('in:inbox from:me "[AI-HUB-CMD]" -subject:"[AI-HUB-ACK]" is:unread', 0, 10);
 
     for (var t = 0; t < threads.length; t++) {
       var msgs = threads[t].getMessages();
@@ -78,7 +78,8 @@ function pollCommands() {
         }
         if (extractEmail_(msg.getFrom()) !== owner) continue;
 
-        var unquoted = msg.getPlainBody().split(/\r?\n/).filter(function(ln) {
+        var rawBody = msg.getPlainBody().split(/\r?\n(?:On .+ wrote:|-----Original Message-----)/)[0];
+        var unquoted = rawBody.split(/\r?\n/).filter(function(ln) {
           return ln.trim().indexOf(">") !== 0;
         }).join("\n");
 

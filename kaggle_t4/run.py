@@ -31,7 +31,11 @@ from kaggle_secrets import UserSecretsClient
 
 secrets = UserSecretsClient()
 for key in ("AI_HUB_URL", "AI_HUB_WORKER_TOKEN", "HF_TOKEN", "HF_CKPT_REPO"):
-    os.environ.setdefault(key, secrets.get_secret(key))
+    if not os.environ.get(key):
+        try:
+            os.environ[key] = secrets.get_secret(key)
+        except Exception as exc:
+            raise RuntimeError(f"Missing required Kaggle secret: {key}") from exc
 
 os.environ.setdefault("CUDA_VISIBLE_DEVICES", "0")
 os.environ.setdefault("HF_HOME", "/tmp/hf_cache")

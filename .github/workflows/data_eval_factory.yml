@@ -43,8 +43,17 @@ jobs:
           INPUT_JSONL: ${{ inputs.input_jsonl }}
         run: |
           set -euo pipefail
+          if [[ ! "$JOB_ID" =~ ^[A-Za-z0-9._-]+$ ]] || [[ "$JOB_ID" == *".."* ]]; then
+            echo "Invalid JOB_ID: $JOB_ID" >&2
+            exit 1
+          fi
+          if [ "$STAGE" != "eval" ] && [ "$STAGE" != "data_prep" ]; then
+            echo "Unknown STAGE: $STAGE" >&2
+            exit 1
+          fi
           START_TS=$(date +%s)
           echo "start_ts=$START_TS" >> "$GITHUB_OUTPUT"
+          echo 0 > /tmp/reported_sec
           export WORKER_ID="gh-actions-${GITHUB_RUN_ID}"
           RESOLVED_INPUT="$INPUT_JSONL"
           if [ -n "$AI_HUB_URL" ] && [ -n "$AI_HUB_WORKER_TOKEN" ]; then
@@ -73,7 +82,9 @@ jobs:
             (
               while true; do
                 sleep 60
-                python -c "import json, os, urllib.request; req=urllib.request.Request(os.environ['AI_HUB_URL'].rstrip('/')+'/jobs/heartbeat', data=json.dumps({'job_id':os.environ['JOB_ID'],'backend':'gh_actions','worker_instance_id':os.environ['WORKER_ID'],'step':0,'elapsed_sec':60,'cost_cents':0}).encode(), headers={'Authorization':'Bearer '+os.environ['AI_HUB_WORKER_TOKEN'],'Content-Type':'application/json','User-Agent':'AI-Hub-GHA/2.0'}, method='POST'); urllib.request.urlopen(req, timeout=20)" || true
+                if python -c "import json, os, urllib.request; req=urllib.request.Request(os.environ['AI_HUB_URL'].rstrip('/')+'/jobs/heartbeat', data=json.dumps({'job_id':os.environ['JOB_ID'],'backend':'gh_actions','worker_instance_id':os.environ['WORKER_ID'],'step':0,'elapsed_sec':60,'cost_cents':0}).encode(), headers={'Authorization':'Bearer '+os.environ['AI_HUB_WORKER_TOKEN'],'Content-Type':'application/json','User-Agent':'AI-Hub-GHA/2.0'}, method='POST'); urllib.request.urlopen(req, timeout=20)"; then
+                  echo $(( $(cat /tmp/reported_sec 2>/dev/null || echo 0) + 60 )) > /tmp/reported_sec
+                fi
               done
             ) &
             HB_PID=$!
@@ -87,13 +98,14 @@ jobs:
             exit 1
           fi
           if [ "$STAGE" = "eval" ]; then
-            python plugins/ttc_router.py --mode eval --input-jsonl "$RESOLVED_INPUT" | tee eval_out.json
+            python plugins/ttc_router.py --mode eval --input-jsonl "$RESOLVED_INPUT" --output-json eval_out.json
+            cat eval_out.json
             SCORE=$(python -c "import json; print(json.load(open('eval_out.json')).get('eval_score',''))")
             echo "eval_score=$SCORE" >> "$GITHUB_OUTPUT"
-          else
+          elif [ "$STAGE" = "data_prep" ]; then
             python engines/data_factory.py --input-jsonl "$RESOLVED_INPUT" --output-jsonl "$OUT_FILE" --workers 4
             if [ -s "$OUT_FILE" ] && [ -n "$HF_TOKEN" ] && [ -n "$HF_CKPT_REPO" ]; then
-              python -c "import os; from huggingface_hub import HfApi; HfApi(token=os.environ['HF_TOKEN']).upload_file(path_or_fileobj=os.environ['OUT_FILE'], path_in_repo='datasets/' + os.environ['OUT_FILE'], repo_id=os.environ['HF_CKPT_REPO'], repo_type='model')"
+              python -c "import hashlib, json, os, urllib.request; from pathlib import Path; from huggingface_hub import HfApi; p=Path(os.environ['OUT_FILE']); repo=os.environ['HF_CKPT_REPO']; rel='datasets/'+p.name; HfApi(token=os.environ['HF_TOKEN']).upload_file(path_or_fileobj=str(p), path_in_repo=rel, repo_id=repo, repo_type='model'); sha=hashlib.sha256(p.read_bytes()).hexdigest(); url=os.environ.get('AI_HUB_URL','').rstrip('/'); tok=os.environ.get('AI_HUB_WORKER_TOKEN',''); (urllib.request.urlopen(urllib.request.Request(url+'/checkpoints', data=json.dumps({'ckpt_id':os.environ['JOB_ID']+'-ds','job_id':os.environ['JOB_ID'],'worker_instance_id':os.environ['WORKER_ID'],'step':0,'ckpt_type':'dataset','storage_uri':'hf://'+repo+'/'+rel,'sha256':sha,'size_bytes':p.stat().st_size,'backend_used':'gh_actions'}).encode(), headers={'Authorization':'Bearer '+tok,'Content-Type':'application/json','User-Agent':'AI-Hub-GHA/2.0'}, method='POST'), timeout=20) if url and tok else None)"
             fi
           fi
       - name: Finalize D1 job status
@@ -110,6 +122,8 @@ jobs:
             NOW_TS=$(date +%s)
             ELAPSED=$(( NOW_TS - ${START_TS:-$NOW_TS} ))
             if [ "$ELAPSED" -lt 1 ]; then ELAPSED=1; fi
-            ELAPSED_REM=$(( ELAPSED % 60 ))
+            REPORTED=$(cat /tmp/reported_sec 2>/dev/null || echo 0)
+            ELAPSED_REM=$(( ELAPSED - REPORTED ))
+            if [ "$ELAPSED_REM" -lt 0 ]; then ELAPSED_REM=0; fi
             ELAPSED_SEC="$ELAPSED_REM" python -c "import json, os, urllib.request; st=os.environ['JOB_STATUS']; out='completed' if st=='success' else ('cancelled' if st=='cancelled' else 'failed'); p={'job_id':os.environ['JOB_ID'],'backend':'gh_actions','worker_instance_id':'gh-actions-'+os.environ['GITHUB_RUN_ID'],'outcome':out,'elapsed_sec':int(os.environ['ELAPSED_SEC']),'cost_cents':0}; ev=os.environ.get('EVAL_SCORE',''); (p.update({'eval_score':float(ev)}) if ev else None); req=urllib.request.Request(os.environ['AI_HUB_URL'].rstrip('/')+'/jobs/finish', data=json.dumps(p).encode(), headers={'Authorization':'Bearer '+os.environ['AI_HUB_WORKER_TOKEN'],'Content-Type':'application/json','User-Agent':'AI-Hub-GHA/2.0'}, method='POST'); urllib.request.urlopen(req, timeout=20)" || true
           fi
