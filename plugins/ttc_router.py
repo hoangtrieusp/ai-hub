@@ -21,11 +21,13 @@ def s1_budget_forcing(
     prompt: str,
     generate_fn: Callable[[str], str],
     wait_rounds: int = 2,
+    max_draft_chars: int = 2500,
 ) -> str:
     trace = generate_fn(prompt)
     for _ in range(wait_rounds):
+        clipped = _clip_draft(trace, max_draft_chars)
         follow_up = (
-            f"{prompt}\n\nPrevious draft reasoning:\n{trace}\n\n"
+            f"{prompt}\n\nPrevious draft reasoning:\n{clipped}\n\n"
             "Wait, let me double-check every step for arithmetic, logic, or edge-case errors and give the final verified answer."
         )
         trace = generate_fn(follow_up)
@@ -207,8 +209,9 @@ def eval_benchmark(input_jsonl: Path, mode: str = "moa", k_samples: int = 1) -> 
                 ok = verify_math(ans, str(row.get("gold", "")))
             if ok:
                 passed += 1
-        except Exception:
+        except Exception as exc:
             errors += 1
+            print(f"[eval_benchmark] Error evaluating row: {exc}", file=sys.stderr, flush=True)
         latencies.append(time.monotonic() - t0)
     total_items = len(raw_lines)
     total = max(1, total_items)
@@ -237,8 +240,22 @@ if __name__ == "__main__":
             raise SystemExit("--input-jsonl required for --mode eval")
         payload = json.dumps(eval_benchmark(args.input_jsonl, mode=args.eval_mode, k_samples=args.k), indent=2, ensure_ascii=False)
         if args.output_json:
+            import os
+            import tempfile
+
             args.output_json.parent.mkdir(parents=True, exist_ok=True)
-            args.output_json.write_text(payload, encoding="utf-8")
+            fd, tmp_name = tempfile.mkstemp(dir=args.output_json.parent, prefix=f".{args.output_json.name}.", suffix=".tmp")
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as tmp_f:
+                    tmp_f.write(payload)
+                os.replace(tmp_name, args.output_json)
+            except BaseException:
+                if os.path.exists(tmp_name):
+                    try:
+                        os.unlink(tmp_name)
+                    except OSError:
+                        pass
+                raise
         else:
             print(payload)
     elif args.mode == "s1":

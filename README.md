@@ -112,7 +112,7 @@ npx wrangler login
 1. Mở [script.google.com](https://script.google.com) → **New project**.
 2. Xóa code mặc định, dán toàn bộ nội dung file `apps_script_bridge.gs` vào.
 3. Vào **Project Settings (bánh răng) → Script Properties → Add script property**, thêm 4 biến:
-   - `WEBHOOK_SECRET`: trùng với `ALERT_WEBHOOK_SECRET` ở Bước 3.
+   - `WEBHOOK_SECRET`: tương ứng với `ALERT_WEBHOOK_SECRET` trên Cloudflare ở Bước 3 (**bắt buộc khác** `CMD_SECRET`).
    - `CMD_SECRET`: bí mật xác thực lệnh email (**bắt buộc khác** `WEBHOOK_SECRET`, khớp với `apps_script_bridge.gs`).
    - `AI_HUB_URL`: URL Cloudflare Worker ở Bước 3.
    - `AI_HUB_ADMIN_TOKEN`: trùng với `HUB_ADMIN_TOKEN` ở Bước 3.
@@ -140,7 +140,7 @@ npx wrangler login
    - `AI_HUB_WORKER_TOKEN`
    - `HF_TOKEN`
    - `HF_CKPT_REPO` (`<your-hf-user>/ai-hub-ckpts`)
-4. Sửa `id` trong `dispatch.py` (`KAGGLE_PROFILES`) từ `<your-kaggle-username>/...` sang `<your-kaggle-username>/ai-hub-worker-t4` và `<your-kaggle-username>/ai-hub-worker-tpu`.
+4. Đặt `KAGGLE_T4_SLUG=<your-kaggle-username>/ai-hub-worker-t4` và `KAGGLE_TPU_SLUG=<your-kaggle-username>/ai-hub-worker-tpu` trong file `.env` (không cần sửa trực tiếp `dispatch.py`).
 
 ### Bước 6: Cấu hình Modal (`modal_l4` & `modal_a100`)
 
@@ -166,7 +166,7 @@ Sao chép `.env.example` thành `.env` tại thư mục gốc và điền đầy
 AI_HUB_URL=https://ai-hub-control-plane.<your-subdomain>.workers.dev
 AI_HUB_ADMIN_TOKEN=<trùng HUB_ADMIN_TOKEN>
 AI_HUB_WORKER_TOKEN=<trùng HUB_WORKER_TOKEN>
-ALERT_WEBHOOK_SECRET=<trùng ALERT_WEBHOOK_SECRET>
+ALERT_WEBHOOK_SECRET=<trùng ALERT_WEBHOOK_SECRET trên Cloudflare / WEBHOOK_SECRET trên Apps Script; khác CMD_SECRET>
 ALERT_WEBHOOK_URL=<Web app URL của Apps Script>
 HF_TOKEN=<token Hugging Face fine-grained>
 HF_CKPT_REPO=<your-hf-user>/ai-hub-ckpts
@@ -185,7 +185,7 @@ Quay về thư mục gốc `ai-hub` và chạy:
 python healthcheck.py
 ```
 
-Lệnh này sẽ tự động kiểm tra: đủ 10 biến `.env`, biên dịch toàn bộ file Python, kiểm tra bảo mật từ chối token sai (HTTP 401), đẩy 1 smoke job qua `train_local.py`, upload checkpoint lên Hugging Face kiểm tra SHA-256, cập nhật D1 và gửi email test `[AI-HUB]`.
+Lệnh này sẽ tự động kiểm tra: 4 biến `.env` bắt buộc (`AI_HUB_URL`, `AI_HUB_ADMIN_TOKEN`, `HF_TOKEN`, `HF_CKPT_REPO`) và cảnh báo nếu thiếu `ALERT_WEBHOOK_URL`, biên dịch toàn bộ file Python, kiểm tra bảo mật RBAC (từ chối token sai và `AI_HUB_WORKER_TOKEN` trên `/status` với HTTP 401), đẩy 1 smoke job qua `train_local.py`, xác nhận file checkpoint có mặt trên Hugging Face (rồi tự dọn dẹp), kiểm tra trạng thái hoàn tất trên D1 và bộ lọc export.
 
 ### Bước 9: Bật Cloud Auto-Dispatcher 24/7 (tắt PC vẫn chạy)
 
@@ -196,6 +196,12 @@ Lệnh này sẽ tự động kiểm tra: đủ 10 biến `.env`, biên dịch t
    - `KAGGLE_API_TOKEN` (nội dung file `access_token` của Kaggle)
    - `MODAL_TOKEN_ID` (lấy trong `~/.modal.toml`)
    - `MODAL_TOKEN_SECRET` (lấy trong `~/.modal.toml`)
+   - Nếu dùng workflow `data_eval_factory.yml`, thêm **5 Secrets** bổ sung:
+     - `AI_HUB_WORKER_TOKEN`
+     - `HF_TOKEN`
+     - `HF_CKPT_REPO`
+     - `GROQ_API_KEY`
+     - `OPENROUTER_API_KEY`
 3. Chạy điều phối cloud bằng `python dispatch.py --cloud-only` (hoặc tạo scheduled workflow cron 30 phút gọi lệnh này trong `.github/workflows/`).
 
 ---
@@ -272,7 +278,7 @@ AI-Hub được thiết kế để các chatbot và AI agent (Gemini, ChatGPT, C
 Mọi agent hỗ trợ gọi HTTP/OpenAPI chỉ cần dùng `AI_HUB_URL` và header `Authorization: Bearer <AI_HUB_ADMIN_TOKEN>`:
 - `POST /jobs` — tạo job mới (`train`, `eval`, `data_prep`, `proxy_search`, `merge`) kèm `config`
 - `GET /status` — kiểm tra trạng thái hàng đợi, tiến độ job và hạn mức quota của từng backend
-- `POST /command` — điều khiển job (`pause`, `resume`, `cancel`, `retry`, `status`)
+- `POST /command` — điều khiển job (`pause`, `cancel`, `retry`)
 - `GET /export?format=json|md|csv|tex` — trích xuất bảng kết quả thực nghiệm (JSON/Markdown/CSV/LaTeX) để chatbot phân tích và đề xuất bước tiếp theo
 
 ```bash
@@ -285,13 +291,13 @@ Phù hợp cho các chatbot có quyền đọc/gửi Gmail (ví dụ Gemini kế
 - **Nhận kết quả tự động:** Worker gửi báo cáo tiến độ, cảnh báo lỗi và kết quả đánh giá về Gmail với tiêu đề `[AI-HUB-NOTIFY] ...` để chatbot đọc và tóm tắt/đánh giá.
 - **Gửi lệnh điều khiển:** Gửi email từ chính tài khoản chủ sở hữu với nội dung chứa khối lệnh:
   ```text
-  [AI-HUB-CMD] {"action": "status", "secret": "<CMD_SECRET>"}
+  [AI-HUB-CMD] {"action": "pause", "job_id": "<job_id>", "secret": "<CMD_SECRET>"}
   ```
-  *(Hỗ trợ các action: `status`, `pause`, `resume`, `cancel`, `retry`; kèm `"job_id"` nếu tác động lên một job cụ thể.)*
+  *(Hỗ trợ các action: `pause`, `cancel`, `retry`; bắt buộc kèm `"job_id"` hợp lệ.)*
 
 ### Cách 3: Tích hợp qua CLI / MCP Agent (Tùy chọn)
 Khi kết nối AI agent có quyền chạy terminal/MCP (như Desktop Commander, Claude Desktop, Cursor, Gemini CLI), agent có thể vận hành trọn vòng lặp nghiên cứu trực tiếp trên repo:
-- Điều phối job: `python dispatch.py --once` hoặc `python dispatch.py --watch`
+- Điều phối job: `python dispatch.py` (chạy 1 lượt, không dùng `--loop`) hoặc `python dispatch.py --watch`
 - Gửi job Vision: `python submit_vision.py ...`
 - Chạy vòng lặp tự động tìm siêu tham số & đánh giá: `python engines/auto_research.py ...`
 - Đọc log, sửa code, chạy `python -m pytest -q tests` và mở Pull Request theo quy trình chuẩn.

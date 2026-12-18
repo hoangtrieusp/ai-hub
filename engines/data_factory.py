@@ -131,9 +131,9 @@ def _openai_chat(base_url: str, api_key: str, model: str, prompt: str, max_token
 def generate_with_free_cascade(prompt: str) -> tuple[str, str]:
     providers = []
     if os.environ.get("GROQ_API_KEY"):
-        providers.append(("groq", "https://api.groq.com/openai/v1", os.environ["GROQ_API_KEY"], "openai/gpt-oss-20b"))
+        providers.append(("groq", "https://api.groq.com/openai/v1", os.environ["GROQ_API_KEY"], os.environ.get("GROQ_MODEL", "openai/gpt-oss-20b")))
     if os.environ.get("OPENROUTER_API_KEY"):
-        providers.append(("openrouter", "https://openrouter.ai/api/v1", os.environ["OPENROUTER_API_KEY"], "qwen/qwen3-32b:free"))
+        providers.append(("openrouter", "https://openrouter.ai/api/v1", os.environ["OPENROUTER_API_KEY"], os.environ.get("OPENROUTER_MODEL", "qwen/qwen3-32b:free")))
     providers.append(("local_4060", os.environ.get("LOCAL_OPENAI_URL", "http://127.0.0.1:8000/v1"), "local", os.environ.get("LOCAL_MODEL_ID", "local-8b")))
 
     last_err = ""
@@ -196,6 +196,7 @@ def _extract_code_block(text: str) -> str:
 
 def verify_code(solution_code: str, test_code: str, timeout_s: int = 5) -> bool:
     if importlib.util.find_spec("pytest") is None:
+        print("[data_factory] Warning: pytest not found; verify_code returning False", file=sys.stderr, flush=True)
         return False
     solution_code = _extract_code_block(solution_code)
     test_code = _extract_code_block(test_code)
@@ -234,19 +235,43 @@ def verify_code(solution_code: str, test_code: str, timeout_s: int = 5) -> bool:
                 stderr=subprocess.DEVNULL,
                 start_new_session=is_posix,
             )
-            try:
-                returncode = proc.wait(timeout=timeout_s)
-                return returncode == 0
-            except subprocess.TimeoutExpired:
+            def _kill_tree() -> None:
                 if is_posix:
                     try:
                         os.killpg(proc.pid, signal.SIGKILL)
                     except ProcessLookupError:
                         pass
                 else:
-                    proc.kill()
-                proc.wait()
+                    try:
+                        subprocess.run(
+                            ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            timeout=5,
+                            check=False,
+                        )
+                    except (OSError, subprocess.TimeoutExpired):
+                        try:
+                            proc.kill()
+                        except OSError:
+                            pass
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
+
+            try:
+                returncode = proc.wait(timeout=timeout_s)
+                return returncode == 0
+            except subprocess.TimeoutExpired:
+                _kill_tree()
                 return False
+            except BaseException:
+                _kill_tree()
+                raise
         except OSError as exc:
             print(f"[data_factory] verify_code OS error: {exc}", file=sys.stderr)
             return False
@@ -315,8 +340,9 @@ def _curate_one(item: dict[str, Any], rollouts_per_item: int) -> dict[str, Any] 
             passed_traces.append(trace)
     if rollouts_per_item > 0 and provider_failures == rollouts_per_item:
         raise RuntimeError(f"All {rollouts_per_item} rollouts failed: {last_exc}") from last_exc
-    pass_rate = len(passed_traces) / max(1, rollouts_per_item)
-    keep = pass_rate > 0.0 if rollouts_per_item <= 1 else (0.0 < pass_rate < 1.0)
+    effective_rollouts = max(1, rollouts_per_item - provider_failures)
+    pass_rate = len(passed_traces) / effective_rollouts
+    keep = pass_rate > 0.0 if effective_rollouts <= 1 else (0.0 < pass_rate < 1.0)
     if keep:
         best_trace = max(passed_traces, key=len)
         return {
@@ -355,6 +381,10 @@ def curate_s1k_batch(
             errors += 1
             _record_error(f"item[{idx}]: invalid or missing 'prompt'")
             continue
+        if task == "math" and item.get("gold") is None:
+            errors += 1
+            _record_error(f"item[{idx}]: math task missing 'gold'")
+            continue
         if task != "math" and not item.get("test_code"):
             errors += 1
             _record_error(f"item[{idx}]: task {task!r} missing 'test_code'")
@@ -365,7 +395,9 @@ def curate_s1k_batch(
     curated_count = 0
     output_jsonl = Path(output_jsonl)
     output_jsonl.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = output_jsonl.with_name(f"{output_jsonl.name}.tmp")
+    fd, tmp_name = tempfile.mkstemp(dir=output_jsonl.parent, prefix=f".{output_jsonl.name}.", suffix=".tmp")
+    os.close(fd)
+    tmp_path = Path(tmp_name)
 
     try:
         with tmp_path.open("w", encoding="utf-8") as out_f:
@@ -402,7 +434,13 @@ def curate_s1k_batch(
                     pending = sum(1 for fut in futs if not fut.done())
                 finally:
                     pool.shutdown(wait=False, cancel_futures=True)
-        os.replace(tmp_path, output_jsonl)
+        result_path = output_jsonl
+        if timed_out:
+            partial_path = output_jsonl.with_name(f"{output_jsonl.name}.partial")
+            os.replace(tmp_path, partial_path)
+            result_path = partial_path
+        else:
+            os.replace(tmp_path, output_jsonl)
     except BaseException:
         if tmp_path.exists():
             try:
@@ -425,7 +463,7 @@ def curate_s1k_batch(
         "errors": errors,
         "timed_out": timed_out,
         "pending": pending,
-        "path": str(output_jsonl),
+        "path": str(result_path),
     }
 
 

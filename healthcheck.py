@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: 2026 Hoàng Triều <https://github.com/hoangtrieusp>
 # SPDX-License-Identifier: Apache-2.0
 
+import http.client
 import json
 import os
 import subprocess
@@ -34,6 +35,9 @@ def main() -> None:
         v = os.environ.get(k, "").strip()
         print(f"  {k:22s}: {'OK' if v else 'EMPTY'}")
 
+    if not os.environ.get("ALERT_WEBHOOK_URL", "").strip():
+        print("  WARN: ALERT_WEBHOOK_URL is unset (fatal/completion alerts will be skipped)")
+
     required_keys = ("AI_HUB_URL", "AI_HUB_ADMIN_TOKEN", "HF_TOKEN", "HF_CKPT_REPO")
     missing_required = [k for k in required_keys if not os.environ.get(k, "").strip()]
     if missing_required:
@@ -55,6 +59,8 @@ def main() -> None:
                 [sys.executable, "-m", "py_compile", py_file],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=30,
             )
         except (subprocess.TimeoutExpired, OSError) as exc:
@@ -96,9 +102,31 @@ def main() -> None:
             failures.append(f"AUTH_GUARD expected 401, got {e.code}")
         else:
             print(f"  AUTH_GUARD: OK (rejected wrong token with HTTP {e.code})")
-    except (urllib.error.URLError, TimeoutError) as e:
+    except (urllib.error.URLError, TimeoutError, http.client.HTTPException) as e:
         print(f"  AUTH_GUARD: FAIL ({e})")
         failures.append(f"AUTH_GUARD request failed: {e}")
+
+    worker_tok = os.environ.get("AI_HUB_WORKER_TOKEN", "").strip()
+    if worker_tok:
+        try:
+            with urllib.request.urlopen(
+                urllib.request.Request(
+                    f"{url}/status",
+                    headers={"Authorization": f"Bearer {worker_tok}", "User-Agent": "AI-Hub-Test/2.0"},
+                ),
+                timeout=10,
+            ) as resp:
+                print(f"  WORKER_ADMIN_GUARD: FAIL (accepted worker token on /status with HTTP {resp.status}!)")
+                failures.append("WORKER_ADMIN_GUARD accepted worker token on admin /status")
+        except urllib.error.HTTPError as e:
+            if e.code != 401:
+                print(f"  WORKER_ADMIN_GUARD: FAIL (expected 401, got HTTP {e.code})")
+                failures.append(f"WORKER_ADMIN_GUARD expected 401, got {e.code}")
+            else:
+                print(f"  WORKER_ADMIN_GUARD: OK (rejected worker token on /status with HTTP {e.code})")
+        except (urllib.error.URLError, TimeoutError, http.client.HTTPException) as e:
+            print(f"  WORKER_ADMIN_GUARD: FAIL ({e})")
+            failures.append(f"WORKER_ADMIN_GUARD request failed: {e}")
 
     st: dict | None = None
     try:
@@ -107,7 +135,7 @@ def main() -> None:
             timeout=15,
         ) as resp:
             st = json.loads(resp.read().decode())
-    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as e:
+    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, http.client.IncompleteRead, UnicodeDecodeError) as e:
         print(f"  D1_QUOTAS: FAIL ({e})")
         failures.append(f"status check failed: {e}")
     if st is not None:
@@ -137,7 +165,7 @@ def main() -> None:
             timeout=15,
         ) as resp:
             enq = json.loads(resp.read().decode())
-    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as e:
+    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, http.client.IncompleteRead, UnicodeDecodeError) as e:
         print(f"  ENQUEUE: FAIL ({e})")
         failures.append(f"enqueue failed: {e}")
 
@@ -154,6 +182,8 @@ def main() -> None:
                 [sys.executable, str(repo_root / "train_local.py"), "--job-id", job_id],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=180,
             )
             print("  TRAIN_LOCAL_EXIT:", res.returncode)
@@ -171,9 +201,9 @@ def main() -> None:
                 ) as resp:
                     job_payload = json.loads(resp.read().decode())
                     job_res = job_payload.get("job") if isinstance(job_payload, dict) else None
-            except (urllib.error.URLError, TimeoutError, json.JSONDecodeError):
+            except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, http.client.IncompleteRead, UnicodeDecodeError):
                 job_res = None
-            if isinstance(job_res, dict) and job_res.get("status") in ("queued", "running", "preempted"):
+            if job_res is None or (isinstance(job_res, dict) and job_res.get("status") in ("queued", "running", "preempted")):
                 try:
                     with urllib.request.urlopen(
                         urllib.request.Request(
@@ -185,7 +215,7 @@ def main() -> None:
                         timeout=10,
                     ):
                         pass
-                except (urllib.error.URLError, TimeoutError):
+                except (urllib.error.URLError, TimeoutError, http.client.HTTPException):
                     pass
 
     print("  FINAL_JOB_STATE:", job_res if job_res else "NOT_FOUND")
@@ -204,7 +234,7 @@ def main() -> None:
             timeout=15,
         ) as resp:
             exp = json.loads(resp.read().decode())
-    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as e:
+    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, http.client.IncompleteRead, UnicodeDecodeError) as e:
         print(f"  EXPORT_SMOKE_FILTER: FAIL ({e})")
         failures.append(f"export check failed: {e}")
 

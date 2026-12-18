@@ -10,6 +10,7 @@ import random
 import shutil
 import socket
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -21,7 +22,10 @@ try:
 except ImportError:
     pass
 
-from huggingface_hub import CommitOperationAdd, HfApi, HfFileSystem, hf_hub_download
+try:
+    from huggingface_hub import CommitOperationAdd, HfApi, HfFileSystem, hf_hub_download
+except ImportError:
+    CommitOperationAdd = HfApi = HfFileSystem = hf_hub_download = None  # type: ignore[assignment]
 from worker_wrapper import ZClipGuard, run_resilient_job, sha256_file
 
 
@@ -42,6 +46,7 @@ class UnslothQLoRATrainer:
         self.tokenizer: Any = None
         self.optimizer: Any = None
         self.scaler: Any = None
+        self.use_fp16_scaler = False
         self._scaler_overflows = 0
         self.zclip = ZClipGuard()
         self.dataset: list[dict[str, str]] = []
@@ -59,8 +64,10 @@ class UnslothQLoRATrainer:
         import torch
         try:
             return torch.load(str(path), map_location="cpu", weights_only=True)
-        except Exception:
-            return torch.load(str(path), map_location="cpu", weights_only=False)
+        except Exception as exc:
+            raise RuntimeError(
+                f"Failed to safely load checkpoint state from {path} with weights_only=True: {exc}"
+            ) from exc
 
     def _apply_opt_state(self, opt_path: Path) -> None:
         import torch
@@ -70,23 +77,23 @@ class UnslothQLoRATrainer:
             if state_blob.get("scaler") and self.scaler is not None and self.scaler.is_enabled():
                 try:
                     self.scaler.load_state_dict(state_blob["scaler"])
-                except Exception:
-                    pass
+                except Exception as exc:
+                    print(f"[train_unsloth] Warning: failed to restore scaler state: {exc}", file=sys.stderr, flush=True)
             if "rng_cpu" in state_blob:
                 try:
                     torch.set_rng_state(state_blob["rng_cpu"])
-                except Exception:
-                    pass
+                except Exception as exc:
+                    print(f"[train_unsloth] Warning: failed to restore CPU RNG state: {exc}", file=sys.stderr, flush=True)
             if "rng_cuda" in state_blob and torch.cuda.is_available():
                 try:
                     torch.cuda.set_rng_state(state_blob["rng_cuda"])
-                except Exception:
-                    pass
+                except Exception as exc:
+                    print(f"[train_unsloth] Warning: failed to restore CUDA RNG state: {exc}", file=sys.stderr, flush=True)
             if "rng_py" in state_blob:
                 try:
                     random.setstate(state_blob["rng_py"])
-                except Exception:
-                    pass
+                except Exception as exc:
+                    print(f"[train_unsloth] Warning: failed to restore Python RNG state: {exc}", file=sys.stderr, flush=True)
         else:
             self.optimizer.load_state_dict(state_blob)
 
@@ -100,6 +107,13 @@ class UnslothQLoRATrainer:
 
         import torch
 
+        if "seed" in config and config["seed"] is not None:
+            seed_val = int(config["seed"])
+            random.seed(seed_val)
+            torch.manual_seed(seed_val)
+            if torch.cuda.is_available():
+                torch.cuda.manual_seed_all(seed_val)
+
         self.device = "cuda" if torch.cuda.is_available() else "cpu"
         if self.device == "cuda":
             torch.cuda.reset_peak_memory_stats()
@@ -108,8 +122,16 @@ class UnslothQLoRATrainer:
         lora_r = int(config.get("lora_r", 16))
         lr = float(config.get("lr", 2e-4))
 
-        mup_mult = 1.0 if config.get("mup_lr_prescaled") else float(config.get("mup_width_mult", 1.0))
-        effective_lr = lr / max(mup_mult, 1e-6)
+        if config.get("mup_lr_prescaled"):
+            mup_mult = 1.0
+        else:
+            raw_mup = config.get("mup_width_mult", 1.0)
+            if raw_mup is None or isinstance(raw_mup, bool):
+                raise ValueError(f"mup_width_mult must be a finite positive number, got {raw_mup!r}")
+            mup_mult = float(raw_mup)
+            if not math.isfinite(mup_mult) or mup_mult <= 0:
+                raise ValueError(f"mup_width_mult must be finite and > 0, got {mup_mult!r}")
+        effective_lr = lr / mup_mult
 
         try:
             from unsloth import FastLanguageModel
@@ -191,6 +213,7 @@ class UnslothQLoRATrainer:
             self.tokenizer.pad_token = self.tokenizer.eos_token
 
         use_fp16_scaler = bool(self.device == "cuda" and not torch.cuda.is_bf16_supported())
+        self.use_fp16_scaler = use_fp16_scaler
         if use_fp16_scaler:
             for p in self.model.parameters():
                 if p.requires_grad and p.dtype != torch.float32:
@@ -207,7 +230,24 @@ class UnslothQLoRATrainer:
             self._load_dataset(config)
         if self._pending_ckpt is not None and self._pending_ckpt.exists():
             from safetensors.torch import load_file
-            self.model.load_state_dict(load_file(str(self._pending_ckpt)), strict=False)
+            state = load_file(str(self._pending_ckpt))
+            ckpt_lora_keys = {k for k in state if "lora_" in k}
+            result = self.model.load_state_dict(state, strict=False)
+            missing_lora = [k for k in getattr(result, "missing_keys", ()) if "lora_" in k]
+            unexpected_lora = [k for k in getattr(result, "unexpected_keys", ()) if "lora_" in k]
+            matched_lora = ckpt_lora_keys - set(unexpected_lora)
+            if not matched_lora:
+                raise RuntimeError(
+                    f"Resume checkpoint {self._pending_ckpt} matched zero lora_ keys "
+                    f"(missing={len(missing_lora)}, unexpected={len(unexpected_lora)})"
+                )
+            if missing_lora or unexpected_lora:
+                print(
+                    f"[train_unsloth] Resume load_state_dict warning for {self._pending_ckpt}: "
+                    f"missing_lora={missing_lora}, unexpected_lora={unexpected_lora}",
+                    file=sys.stderr,
+                    flush=True,
+                )
             opt_path = Path(f"{self._pending_ckpt}.opt.pt")
             if opt_path.exists():
                 self._apply_opt_state(opt_path)
@@ -218,6 +258,8 @@ class UnslothQLoRATrainer:
 
     def _resolve_dataset_path(self, path_or_uri: str) -> Path:
         if path_or_uri.startswith("hf://"):
+            if HfFileSystem is None or hf_hub_download is None:
+                raise RuntimeError("huggingface_hub is required to resolve hf:// dataset paths")
             tok = os.environ.get("HF_TOKEN") or None
             resolved = HfFileSystem(token=tok).resolve_path(path_or_uri)
             return Path(
@@ -236,14 +278,21 @@ class UnslothQLoRATrainer:
         if ds_path:
             p = self._resolve_dataset_path(str(ds_path))
             if not p.exists():
-                if not config.get("allow_dummy"):
+                if not (self.is_smoke or config.get("allow_dummy")):
                     raise FileNotFoundError(f"dataset_path not found: {ds_path}")
+                print(
+                    f"[train_unsloth] WARNING: explicit dataset_path not found ({ds_path}); falling back to dummy dataset because allow_dummy/smoke is enabled!",
+                    file=sys.stderr,
+                    flush=True,
+                )
             else:
                 rows = [json.loads(line) for line in p.read_text(encoding="utf-8").splitlines() if line.strip()]
                 if not rows:
                     raise ValueError(f"dataset_path is empty: {ds_path}")
                 self.dataset = rows
                 return
+        elif not (self.is_smoke or config.get("allow_dummy")):
+            raise ValueError("dataset_path is required unless smoke mode or allow_dummy is enabled")
 
         self.dataset = [
             {"text": f"Question: Solve x + {i} = {i * 2}. Answer: x = {i}."} for i in range(1, 1001)
@@ -317,14 +366,23 @@ class UnslothQLoRATrainer:
                 self.scaler.unscale_(self.optimizer)
 
             gnorm = float(torch.nn.utils.clip_grad_norm_(self.model.parameters(), 1.0))
-            if scaler_active and (not math.isfinite(total_loss) or not math.isfinite(gnorm)):
+            if not math.isfinite(total_loss) and not (scaler_active and self.use_fp16_scaler):
+                self.optimizer.zero_grad(set_to_none=True)
+                raise RuntimeError(f"Non-finite forward loss at step {step}: loss={total_loss}")
+            if scaler_active and self.use_fp16_scaler and (not math.isfinite(total_loss) or not math.isfinite(gnorm)):
                 self._scaler_overflows += 1
                 self.optimizer.zero_grad(set_to_none=True)
                 self.scaler.update(
                     new_scale=max(1.0, self.scaler.get_scale() * self.scaler.get_backoff_factor())
                 )
+                if not math.isfinite(total_loss) and _ov_attempt >= 2:
+                    raise RuntimeError(
+                        f"Non-finite forward loss persisted after GradScaler retries at step {step}: loss={total_loss}"
+                    )
                 if self._scaler_overflows <= 20 and _ov_attempt < 4:
                     continue
+                if not math.isfinite(total_loss):
+                    raise RuntimeError(f"Non-finite forward loss persisted after GradScaler retries at step {step}: loss={total_loss}")
                 raise RuntimeError(f"Repeated FP16 GradScaler overflow at step {step}: loss={total_loss}")
 
             self._scaler_overflows = 0
@@ -350,41 +408,59 @@ class UnslothQLoRATrainer:
         return total_loss, gnorm
 
     def save_ckpt(self, local_path: Path, step: int) -> None:
-        if self.is_smoke or not self.initialized:
+        if self.is_smoke:
             local_path.write_bytes(f"smoke-step-{step}".encode("utf-8"))
             return
+        if not self.initialized:
+            raise RuntimeError("Cannot save checkpoint before trainer is initialized")
         import torch
         from safetensors.torch import save_file
-
-        meta = {"step": str(step), "dataset_len": str(len(self.dataset))}
-        if self.optimizer is not None:
-            opt_path = Path(f"{local_path}.opt.pt")
-            blob: dict[str, Any] = {
-                "optimizer": self.optimizer.state_dict(),
-                "rng_cpu": torch.get_rng_state(),
-                "rng_py": random.getstate(),
-            }
-            if torch.cuda.is_available():
-                blob["rng_cuda"] = torch.cuda.get_rng_state()
-            if self.scaler is not None and self.scaler.is_enabled():
-                blob["scaler"] = self.scaler.state_dict()
-            tmp_opt = opt_path.with_name(opt_path.name + ".tmp")
-            torch.save(blob, str(tmp_opt))
-            os.replace(tmp_opt, opt_path)
-            meta["opt_sha256"] = sha256_file(opt_path)
 
         lora_state = {k: v.detach().cpu().contiguous() for k, v in self.model.state_dict().items() if "lora_" in k}
         if not lora_state:
             raise RuntimeError("No lora_ parameters found; refusing to save empty checkpoint")
-        tmp_local = local_path.with_name(local_path.name + ".tmp")
-        save_file(lora_state, str(tmp_local), metadata=meta)
-        os.replace(tmp_local, local_path)
+
+        meta = {"step": str(step), "dataset_len": str(len(self.dataset))}
+        local_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_opt: Path | None = None
+        tmp_local: Path | None = None
+        opt_path = Path(f"{local_path}.opt.pt")
+        try:
+            if self.optimizer is not None:
+                blob: dict[str, Any] = {
+                    "optimizer": self.optimizer.state_dict(),
+                    "rng_cpu": torch.get_rng_state(),
+                    "rng_py": random.getstate(),
+                }
+                if torch.cuda.is_available():
+                    blob["rng_cuda"] = torch.cuda.get_rng_state()
+                if self.scaler is not None and self.scaler.is_enabled():
+                    blob["scaler"] = self.scaler.state_dict()
+                fd_opt, tmp_opt_name = tempfile.mkstemp(dir=local_path.parent, prefix=f".{opt_path.name}.", suffix=".tmp")
+                os.close(fd_opt)
+                tmp_opt = Path(tmp_opt_name)
+                torch.save(blob, str(tmp_opt))
+                meta["opt_sha256"] = sha256_file(tmp_opt)
+
+            fd_local, tmp_local_name = tempfile.mkstemp(dir=local_path.parent, prefix=f".{local_path.name}.", suffix=".tmp")
+            os.close(fd_local)
+            tmp_local = Path(tmp_local_name)
+            save_file(lora_state, str(tmp_local), metadata=meta)
+            if tmp_opt is not None:
+                os.replace(tmp_opt, opt_path)
+                tmp_opt = None
+            os.replace(tmp_local, local_path)
+            tmp_local = None
+        except BaseException:
+            if tmp_opt is not None:
+                tmp_opt.unlink(missing_ok=True)
+            if tmp_local is not None:
+                tmp_local.unlink(missing_ok=True)
+            raise
 
     def load_ckpt(self, uri: str, expected_sha: str, dst: Path) -> None:
         if self.is_smoke:
             return
-        from safetensors import safe_open
-        from safetensors.torch import load_file
 
         repo_id = _require_env("HF_CKPT_REPO")
         hf_token = _require_env("HF_TOKEN")
@@ -395,6 +471,11 @@ class UnslothQLoRATrainer:
         from pathlib import PurePosixPath
         if not rel or rel.startswith("/") or ".." in PurePosixPath(rel).parts:
             raise RuntimeError(f"Invalid checkpoint relative path: {rel!r}")
+        if hf_hub_download is None:
+            raise RuntimeError("huggingface_hub is required to download checkpoints")
+        from safetensors import safe_open
+        from safetensors.torch import load_file
+
         downloaded = Path(hf_hub_download(repo_id=repo_id, filename=rel, repo_type="model", token=hf_token))
         if sha256_file(downloaded) != expected_sha:
             raise RuntimeError(f"SHA-256 mismatch on {uri}")
@@ -421,7 +502,23 @@ class UnslothQLoRATrainer:
 
         if self.initialized:
             state = load_file(str(downloaded))
-            self.model.load_state_dict(state, strict=False)
+            ckpt_lora_keys = {k for k in state if "lora_" in k}
+            result = self.model.load_state_dict(state, strict=False)
+            missing_lora = [k for k in getattr(result, "missing_keys", ()) if "lora_" in k]
+            unexpected_lora = [k for k in getattr(result, "unexpected_keys", ()) if "lora_" in k]
+            matched_lora = ckpt_lora_keys - set(unexpected_lora)
+            if not matched_lora:
+                raise RuntimeError(
+                    f"Resume checkpoint {downloaded} matched zero lora_ keys "
+                    f"(missing={len(missing_lora)}, unexpected={len(unexpected_lora)})"
+                )
+            if missing_lora or unexpected_lora:
+                print(
+                    f"[train_unsloth] Resume load_state_dict warning for {downloaded}: "
+                    f"missing_lora={missing_lora}, unexpected_lora={unexpected_lora}",
+                    file=sys.stderr,
+                    flush=True,
+                )
             if opt_downloaded is not None and opt_downloaded.exists() and self.optimizer is not None:
                 self._apply_opt_state(opt_downloaded)
         else:
@@ -442,6 +539,11 @@ class UnslothQLoRATrainer:
             return None
         resolved_val = self._resolve_dataset_path(str(val_path))
         if not resolved_val.exists():
+            print(
+                f"[train_unsloth] eval_val: val_dataset_path does not exist: {val_path}",
+                file=sys.stderr,
+                flush=True,
+            )
             return None
         import torch
 
@@ -452,6 +554,7 @@ class UnslothQLoRATrainer:
         self.model.eval()
         losses: list[float] = []
         skipped_none = 0
+        skipped_nonfinite = 0
         try:
             amp_dtype = torch.bfloat16 if (self.device == "cuda" and torch.cuda.is_bf16_supported()) else torch.float16
             with torch.inference_mode():
@@ -478,11 +581,19 @@ class UnslothQLoRATrainer:
                     v = float(out.loss.detach().cpu())
                     if math.isfinite(v):
                         losses.append(v)
+                    else:
+                        skipped_nonfinite += 1
         finally:
             self.model.train()
         if skipped_none:
             print(
                 f"[train_unsloth] eval_val skipped {skipped_none} sample(s) with loss=None.",
+                file=sys.stderr,
+                flush=True,
+            )
+        if skipped_nonfinite:
+            print(
+                f"[train_unsloth] eval_val skipped {skipped_nonfinite} sample(s) with non-finite loss (NaN/Inf).",
                 file=sys.stderr,
                 flush=True,
             )
@@ -496,6 +607,8 @@ class UnslothQLoRATrainer:
 
 
 def run_qlora_worker(backend: str = "local_4060", max_wall_seconds: int = 34200, job_id: str | None = None) -> None:
+    if HfApi is None or CommitOperationAdd is None:
+        raise RuntimeError("huggingface_hub is required to run QLoRA worker uploads")
     trainer = UnslothQLoRATrainer()
     api = HfApi(token=_require_env("HF_TOKEN"))
     repo_id = _require_env("HF_CKPT_REPO")
@@ -513,6 +626,13 @@ def run_qlora_worker(backend: str = "local_4060", max_wall_seconds: int = 34200,
                 ],
             )
         else:
+            from safetensors import safe_open
+            with safe_open(str(local_path), framework="pt", device="cpu") as sf:
+                meta = sf.metadata() or {}
+            if meta.get("opt_sha256"):
+                raise FileNotFoundError(
+                    f"Missing required optimizer sidecar {opt_path} (expected opt_sha256={meta['opt_sha256']})"
+                )
             api.upload_file(path_or_fileobj=str(local_path), path_in_repo=f"ckpts/{remote_key}", repo_id=repo_id, repo_type="model")
         return f"hf://{repo_id}/ckpts/{remote_key}"
 

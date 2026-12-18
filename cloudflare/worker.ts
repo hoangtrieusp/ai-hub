@@ -77,6 +77,7 @@ const SECURITY_HEADERS: Readonly<Record<string, string>> = {
   "X-Frame-Options": "DENY",
   "Referrer-Policy": "no-referrer",
   "Cache-Control": "no-store",
+  "Strict-Transport-Security": "max-age=31536000; includeSubDomains",
 };
 
 function json(data: unknown, status = 200): Response {
@@ -117,8 +118,9 @@ async function constantTimeEqual(a: string, b: string | undefined): Promise<bool
 
 async function checkAuth(request: Request, env: Env, requireAdmin: boolean): Promise<boolean> {
   const auth = request.headers.get("Authorization") ?? "";
-  if (!auth.startsWith("Bearer ")) return false;
-  const token = auth.slice(7);
+  const schemeMatch = /^bearer\s+(.+)$/i.exec(auth);
+  if (!schemeMatch) return false;
+  const token = schemeMatch[1];
   if (!token || token.length > MAX_AUTH_TOKEN_LEN) return false;
   const [isAdmin, isWorker] = await Promise.all([
     constantTimeEqual(token, env.HUB_ADMIN_TOKEN),
@@ -134,9 +136,39 @@ async function readJsonObject(
   if (cl !== null && Number(cl) > MAX_BODY_BYTES) {
     return { ok: false, response: json({ error: "Payload too large" }, 413) };
   }
-  const raw = await request.text();
-  if (new TextEncoder().encode(raw).byteLength > MAX_BODY_BYTES) {
-    return { ok: false, response: json({ error: "Payload too large" }, 413) };
+  let raw: string;
+  if (request.body) {
+    const reader = request.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let totalBytes = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) {
+          totalBytes += value.byteLength;
+          if (totalBytes > MAX_BODY_BYTES) {
+            await reader.cancel();
+            return { ok: false, response: json({ error: "Payload too large" }, 413) };
+          }
+          chunks.push(value);
+        }
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    const merged = new Uint8Array(totalBytes);
+    let offset = 0;
+    for (const chunk of chunks) {
+      merged.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    raw = new TextDecoder().decode(merged);
+  } else {
+    raw = await request.text();
+    if (new TextEncoder().encode(raw).byteLength > MAX_BODY_BYTES) {
+      return { ok: false, response: json({ error: "Payload too large" }, 413) };
+    }
   }
   let parsed: unknown;
   try {
@@ -184,9 +216,16 @@ async function sendGeminiAlert(
   eventTitle: string,
   details: Record<string, unknown>
 ): Promise<void> {
-  if (!env.ALERT_WEBHOOK_URL || !env.ALERT_WEBHOOK_SECRET) return;
+  if (!env.ALERT_WEBHOOK_URL || !env.ALERT_WEBHOOK_SECRET) {
+    console.warn("sendGeminiAlert skipped: ALERT_WEBHOOK_URL or ALERT_WEBHOOK_SECRET missing");
+    return;
+  }
+  if (!env.ALERT_WEBHOOK_URL.startsWith("https://")) {
+    console.error("sendGeminiAlert rejected: ALERT_WEBHOOK_URL must use https://");
+    return;
+  }
   try {
-    await fetch(env.ALERT_WEBHOOK_URL, {
+    const resp = await fetch(env.ALERT_WEBHOOK_URL, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -195,9 +234,19 @@ async function sendGeminiAlert(
         timestamp: new Date().toISOString(),
         data: details,
       }),
-      signal: AbortSignal.timeout(5000),
+      signal: AbortSignal.timeout(10000),
     });
-  } catch {
+    const bodyText = await resp.text().catch(() => "");
+    if (!resp.ok || /Forbidden|Busy|Rate Limited|Email Error|Quota Reserved|Bad Request|Payload Too Large/i.test(bodyText)) {
+      console.error(
+        `sendGeminiAlert delivery failure: status=${resp.status} body=${sanitizeUntrusted(bodyText.slice(0, 200), 200)}`
+      );
+    }
+  } catch (err) {
+    console.error(
+      "sendGeminiAlert error:",
+      err instanceof Error ? `${err.name}: ${err.message}` : "unknown"
+    );
   }
 }
 
@@ -231,7 +280,8 @@ async function getPoolUsedCents(db: D1Database, pool: string | null, backend: st
 
 function csvCell(val: unknown): string {
   let s = String(val ?? "");
-  if (/^[=+\-@\t\r]/.test(s)) {
+  const isPlainNumber = /^-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?$/.test(s);
+  if (!isPlainNumber && /^[=+\-@\t\r]/.test(s)) {
     s = "'" + s;
   }
   if (/[,"\r\n]/.test(s)) {
@@ -331,32 +381,33 @@ export default {
         .all();
 
       const stmts: D1PreparedStatement[] = [];
+      let reservedTrialStudyId: string | null = null;
       if (body.study_id) {
         const studyId = String(body.study_id);
         if (!isSafeId(studyId)) {
           return json({ error: "Invalid study_id" }, 400);
         }
+        await env.DB.prepare(
+          `INSERT OR IGNORE INTO studies (study_id, project, base_config_json) VALUES (?, ?, '{}')`
+        )
+          .bind(studyId, project)
+          .run();
+        const verifiedStudy = await env.DB.prepare(`SELECT project FROM studies WHERE study_id = ?`)
+          .bind(studyId)
+          .first<{ project: string }>();
+        if (verifiedStudy && verifiedStudy.project !== project) {
+          return json({ error: "study_id belongs to another project" }, 409);
+        }
         if (stage === "proxy_search") {
-          const studyRow = await env.DB.prepare(
-            `SELECT trials_spawned, max_trials FROM studies WHERE study_id = ?`
+          const reserveRes = await env.DB.prepare(
+            `UPDATE studies SET trials_spawned = trials_spawned + 1 WHERE study_id = ? AND project = ? AND trials_spawned < max_trials`
           )
-            .bind(studyId)
-            .first<{ trials_spawned: number; max_trials: number }>();
-          if (studyRow && studyRow.trials_spawned >= studyRow.max_trials) {
+            .bind(studyId, project)
+            .run();
+          if (Number(reserveRes.meta?.changes ?? 0) !== 1) {
             return json({ error: "study_max_trials_reached" }, 409);
           }
-        }
-        stmts.push(
-          env.DB.prepare(
-            `INSERT OR IGNORE INTO studies (study_id, project, base_config_json) VALUES (?, ?, '{}')`
-          ).bind(studyId, project)
-        );
-        if (stage === "proxy_search") {
-          stmts.push(
-            env.DB.prepare(
-              `UPDATE studies SET trials_spawned = trials_spawned + 1 WHERE study_id = ? AND trials_spawned < max_trials`
-            ).bind(studyId)
-          );
+          reservedTrialStudyId = studyId;
         }
         if (body.promote_study === true || (stage === "train" && jobId.endsWith("-promoted"))) {
           stmts.push(
@@ -396,6 +447,17 @@ export default {
       try {
         await env.DB.batch(stmts);
       } catch (err: unknown) {
+        if (reservedTrialStudyId) {
+          try {
+            await env.DB.prepare(
+              `UPDATE studies SET trials_spawned = MAX(0, trials_spawned - 1) WHERE study_id = ?`
+            )
+              .bind(reservedTrialStudyId)
+              .run();
+          } catch (rollbackErr) {
+            console.error("Failed to roll back trials_spawned:", rollbackErr instanceof Error ? rollbackErr.name : "unknown");
+          }
+        }
         const msg = String(err ?? "");
         if (/UNIQUE|PRIMARY KEY/i.test(msg)) {
           return json({ error: "job_id_already_exists" }, 409);
@@ -492,7 +554,7 @@ export default {
         .run();
 
       const latestCkpt = await env.DB.prepare(
-        `SELECT * FROM checkpoints WHERE job_id = ? AND ckpt_type = 'full_state' AND tier != 'deleted' ORDER BY step DESC LIMIT 1`
+        `SELECT * FROM checkpoints WHERE job_id = ? AND ckpt_type = 'full_state' AND tier NOT IN ('deleting', 'deleted') ORDER BY step DESC, created_at DESC, ckpt_id DESC LIMIT 1`
       )
         .bind(claimed.job_id)
         .first<Record<string, unknown>>();
@@ -574,7 +636,7 @@ export default {
     }
 
     if (request.method === "POST" && path === "/checkpoints") {
-      const sha = String(body.sha256 ?? "");
+      const sha = String(body.sha256 ?? "").toLowerCase();
       const uri = String(body.storage_uri ?? "");
       const step = safeInt(body.step, -1, 0, 100000000);
       const workerId = String(body.worker_instance_id ?? "");
@@ -619,13 +681,13 @@ export default {
       const valLoss = safeFiniteReal(body.val_loss);
       const gradNorm = safeFiniteReal(body.grad_norm);
 
-      const ckptStmts: D1PreparedStatement[] = [
-        env.DB.prepare(
-          `INSERT OR IGNORE INTO checkpoints
-             (ckpt_id, job_id, step, ckpt_type, tier, storage_uri, sha256, size_bytes, data_cursor_seed, data_cursor_idx, dataset_len, dataset_sha256, val_loss, grad_norm, is_best, metrics_json, backend_used)
-           SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?
-           WHERE EXISTS (SELECT 1 FROM jobs WHERE job_id = ? AND worker_instance_id = ? AND status IN ('running', 'paused', 'cancelled', 'pruned'))`
-        ).bind(
+      const insertRes = await env.DB.prepare(
+        `INSERT OR IGNORE INTO checkpoints
+           (ckpt_id, job_id, step, ckpt_type, tier, storage_uri, sha256, size_bytes, data_cursor_seed, data_cursor_idx, dataset_len, dataset_sha256, val_loss, grad_norm, is_best, metrics_json, backend_used)
+         SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?
+         WHERE EXISTS (SELECT 1 FROM jobs WHERE job_id = ? AND worker_instance_id = ? AND status IN ('running', 'paused', 'cancelled', 'pruned'))`
+      )
+        .bind(
           ckptId,
           jobId,
           step,
@@ -644,41 +706,47 @@ export default {
           jobRow.running_backend ?? String(body.backend_used ?? "unknown"),
           jobId,
           workerId
-        ),
-        env.DB.prepare(
-          `UPDATE checkpoints
-           SET is_best = CASE
-             WHEN ckpt_id = (
-               SELECT c2.ckpt_id FROM checkpoints c2
-               WHERE c2.job_id = ? AND c2.tier != 'deleted' AND c2.val_loss IS NOT NULL
-               ORDER BY c2.val_loss ASC, c2.step DESC, c2.ckpt_id DESC
-               LIMIT 1
-             ) THEN 1
-             ELSE 0
-           END
-           WHERE job_id = ? AND EXISTS (SELECT 1 FROM jobs WHERE job_id = ? AND worker_instance_id = ? AND status IN ('running', 'paused', 'cancelled', 'pruned'))`
-        ).bind(jobId, jobId, jobId, workerId),
-        env.DB.prepare(
-          `UPDATE jobs
-           SET current_step = MAX(current_step, ?),
-               best_val_loss = (SELECT MIN(c.val_loss) FROM checkpoints c WHERE c.job_id = ? AND c.tier != 'deleted' AND c.val_loss IS NOT NULL),
-               updated_at = unixepoch()
-           WHERE job_id = ? AND worker_instance_id = ? AND status IN ('running', 'paused', 'cancelled', 'pruned')`
-        ).bind(step, jobId, jobId, workerId),
-      ];
-      const ckptBatchRes = await env.DB.batch(ckptStmts);
-      const insertedRows = Number(ckptBatchRes[0]?.meta?.changes ?? 0);
+        )
+        .run();
+      const insertedRows = Number(insertRes.meta?.changes ?? 0);
       if (insertedRows === 0) {
         const existing = await env.DB.prepare(
           `SELECT sha256, is_best FROM checkpoints WHERE job_id = ? AND ckpt_id = ?`
         )
           .bind(jobId, ckptId)
           .first<{ sha256: string; is_best: number }>();
-        if (existing && existing.sha256 === sha) {
+        if (existing && existing.sha256.toLowerCase() === sha) {
           return json({ committed: true, idempotent: true, ckpt_id: ckptId, is_best: existing.is_best === 1 });
         }
         return json({ committed: false, error: "checkpoint_conflict_or_stale_worker" }, 409);
       }
+
+      await env.DB.batch([
+        env.DB.prepare(
+          `UPDATE checkpoints
+           SET is_best = CASE
+             WHEN ckpt_id = (
+               SELECT c2.ckpt_id FROM checkpoints c2
+               WHERE c2.job_id = ? AND c2.ckpt_type = ? AND c2.tier NOT IN ('deleting', 'deleted') AND c2.val_loss IS NOT NULL
+               ORDER BY c2.val_loss ASC, c2.step DESC, c2.ckpt_id DESC
+               LIMIT 1
+             ) THEN 1
+             ELSE 0
+           END
+           WHERE job_id = ? AND ckpt_type = ? AND EXISTS (SELECT 1 FROM jobs WHERE job_id = ? AND worker_instance_id = ? AND status IN ('running', 'paused', 'cancelled', 'pruned'))`
+        ).bind(jobId, ckptType, jobId, ckptType, jobId, workerId),
+        env.DB.prepare(
+          `UPDATE jobs
+           SET current_step = MAX(current_step, ?),
+               best_val_loss = COALESCE(
+                 (SELECT MIN(c.val_loss) FROM checkpoints c WHERE c.job_id = ? AND c.ckpt_type = 'full_state' AND c.tier NOT IN ('deleting', 'deleted') AND c.val_loss IS NOT NULL),
+                 (SELECT MIN(c.val_loss) FROM checkpoints c WHERE c.job_id = ? AND c.ckpt_type = ? AND c.tier NOT IN ('deleting', 'deleted') AND c.val_loss IS NOT NULL)
+               ),
+               updated_at = unixepoch()
+           WHERE job_id = ? AND worker_instance_id = ? AND status IN ('running', 'paused', 'cancelled', 'pruned')`
+        ).bind(step, jobId, jobId, ckptType, jobId, workerId),
+      ]);
+
       const bestRow = await env.DB.prepare(
         `SELECT is_best FROM checkpoints WHERE job_id = ? AND step = ? AND ckpt_type = ?`
       ).bind(jobId, step, ckptType).first<{ is_best: number }>();
@@ -688,7 +756,7 @@ export default {
         const oldR2 = await env.DB.prepare(
           `SELECT ckpt_id, storage_uri FROM checkpoints
            WHERE job_id = ? AND ckpt_type = 'full_state' AND tier = 'r2' AND is_best = 0
-           ORDER BY step DESC LIMIT 20 OFFSET 2`
+           ORDER BY step DESC LIMIT 5 OFFSET 2`
         )
           .bind(jobId)
           .all<{ ckpt_id: string; storage_uri: string }>();
@@ -696,8 +764,36 @@ export default {
           const key = extractSafeR2Key(row.storage_uri, jobId);
           if (!key) continue;
           try {
-            await env.BUCKET.delete(key);
-            await env.DB.prepare(`UPDATE checkpoints SET tier = 'deleted' WHERE ckpt_id = ? AND is_best = 0 AND tier = 'r2'`)
+            const claimGc = await env.DB.prepare(
+              `UPDATE checkpoints
+               SET tier = 'deleting'
+               WHERE ckpt_id = ?
+                 AND is_best = 0
+                 AND tier = 'r2'
+                 AND NOT EXISTS (
+                   SELECT 1 FROM checkpoints c_shared
+                   WHERE c_shared.storage_uri = checkpoints.storage_uri
+                     AND c_shared.ckpt_id != checkpoints.ckpt_id
+                     AND c_shared.tier != 'deleted'
+                 )`
+            )
+              .bind(row.ckpt_id)
+              .run();
+            if (Number(claimGc.meta?.changes ?? 0) !== 1) continue;
+            try {
+              await env.BUCKET.delete(key);
+            } catch (delErr) {
+              await env.DB.prepare(
+                `UPDATE checkpoints SET tier = 'r2' WHERE ckpt_id = ? AND tier = 'deleting'`
+              )
+                .bind(row.ckpt_id)
+                .run()
+                .catch(() => {});
+              throw delErr;
+            }
+            await env.DB.prepare(
+              `UPDATE checkpoints SET tier = 'deleted' WHERE ckpt_id = ? AND is_best = 0 AND tier = 'deleting'`
+            )
               .bind(row.ckpt_id)
               .run();
           } catch (gcErr) {
@@ -720,8 +816,14 @@ export default {
       const elapsed = safeInt(body.elapsed_sec, 0, 0, 3600);
       const costCents = safeInt(body.cost_cents, 0, 0, 500);
       const safeErr = body.error ? sanitizeUntrusted(body.error, 300) : null;
-      const evalScore =
-        typeof body.eval_score === "number" && Number.isFinite(body.eval_score) ? body.eval_score : null;
+      let evalScore: number | null = null;
+      if (body.eval_score !== undefined && body.eval_score !== null) {
+        const parsedEval = safeFiniteReal(body.eval_score);
+        if (parsedEval === null) {
+          return json({ error: "Invalid eval_score (must be finite)" }, 400);
+        }
+        evalScore = parsedEval;
+      }
 
       await refreshExpiredQuotas(env.DB);
       const job = await env.DB.prepare(`SELECT * FROM jobs WHERE job_id = ?`)
@@ -879,7 +981,7 @@ export default {
                config_json = ?,
                target_backend = COALESCE(?, target_backend),
                updated_at = unixepoch()
-           WHERE job_id = ? AND status != 'running' AND worker_instance_id IS NULL`
+           WHERE job_id = ? AND status != 'running' AND status != 'completed' AND worker_instance_id IS NULL`
         )
           .bind(JSON.stringify(cfg), targetBackend, jobId)
           .run();
@@ -955,12 +1057,13 @@ export default {
       const rows = res.results ?? [];
 
       if (aggregate) {
-        const groups = new Map<string, Record<string, unknown>[]>();
+        const groups = new Map<string, { trial_id: string; rows: Record<string, unknown>[] }>();
         for (const r of rows) {
-          const key = String(r.job_id ?? "").replace(/-s\d+$/, "");
-          const arr = groups.get(key) ?? [];
-          arr.push(r);
-          groups.set(key, arr);
+          const baseId = String(r.job_id ?? "").replace(/-s\d+$/, "");
+          const key = `${String(r.project ?? "")}\0${String(r.study_id ?? "")}\0${String(r.stage ?? "")}\0${baseId}`;
+          const entry = groups.get(key) ?? { trial_id: baseId, rows: [] };
+          entry.rows.push(r);
+          groups.set(key, entry);
         }
         const meanStd = (vals: number[]) => {
           if (!vals.length) return { mean: null, std: null };
@@ -969,9 +1072,9 @@ export default {
           const v = vals.reduce((a, b) => a + (b - m) ** 2, 0) / denom;
           return { mean: Number(m.toFixed(4)), std: vals.length > 1 ? Number(Math.sqrt(v).toFixed(4)) : 0 };
         };
-        const aggRows = Array.from(groups.entries())
+        const aggRows = Array.from(groups.values())
           .slice(0, 200)
-          .map(([trial_id, grp]) => {
+          .map(({ trial_id, rows: grp }) => {
             const losses = grp.map((x) => x.best_val_loss).filter((v): v is number => typeof v === "number" && Number.isFinite(v));
             const evals = grp.map((x) => x.eval_score).filter((v): v is number => typeof v === "number" && Number.isFinite(v));
             const ls = meanStd(losses);
@@ -1006,9 +1109,9 @@ export default {
           return textResponse(lines.join("\n"), "text/plain; charset=utf-8");
         }
         if (fmt === "csv") {
-          const header = "trial_id,stage,n_seeds,lr,lora_r,mean_val_loss,std_val_loss,mean_eval_score,std_eval_score";
+          const header = "trial_id,study_id,project,stage,n_seeds,lr,lora_r,mean_val_loss,std_val_loss,mean_eval_score,std_eval_score";
           const lines = aggRows.map((a) =>
-            [a.trial_id, a.stage, a.n_seeds, a.lr, a.lora_r, a.mean_val_loss, a.std_val_loss, a.mean_eval_score, a.std_eval_score].map(csvCell).join(",")
+            [a.trial_id, a.study_id, a.project, a.stage, a.n_seeds, a.lr, a.lora_r, a.mean_val_loss, a.std_val_loss, a.mean_eval_score, a.std_eval_score].map(csvCell).join(",")
           );
           return textResponse([header, ...lines].join("\n"), "text/csv; charset=utf-8");
         }
@@ -1077,7 +1180,8 @@ export default {
                JOIN jobs dp ON d.parent_job_id = dp.job_id
                WHERE d.job_id = j.job_id AND dp.status != 'completed'
              )
-           ORDER BY j.priority DESC, j.created_at ASC`
+           ORDER BY j.priority DESC, j.created_at ASC
+           LIMIT 100`
         ).all(),
         env.DB.prepare(
           `SELECT job_id, study_id, project, stage, status, target_backend, current_step, max_steps, best_val_loss, eval_score, config_json, updated_at
@@ -1142,7 +1246,10 @@ export default {
          SET active_sessions = (
            SELECT COUNT(*) FROM jobs WHERE jobs.running_backend = backend_quotas.backend AND jobs.worker_instance_id IS NOT NULL
          ),
-         updated_at = unixepoch()`
+         updated_at = unixepoch()
+         WHERE active_sessions != (
+           SELECT COUNT(*) FROM jobs WHERE jobs.running_backend = backend_quotas.backend AND jobs.worker_instance_id IS NOT NULL
+         )`
       ).run();
     } catch (err) {
       console.error("scheduled active_sessions reconciliation failed:", err);
@@ -1157,13 +1264,34 @@ export default {
     }
 
     try {
-      await Promise.allSettled(
-        zombieResults
-          .filter((z) => z.status === "failed")
-          .map((z) => sendGeminiAlert(env, `ZOMBIE FATAL ${z.job_id}`, { job_id: z.job_id }))
-      );
+      await env.DB.prepare(
+        `UPDATE checkpoints SET tier = 'r2' WHERE tier = 'deleting' AND created_at < unixepoch() - 600`
+      ).run();
     } catch (err) {
-      console.error("scheduled zombie alert failed:", err);
+      console.error("scheduled stuck R2 GC sweep failed:", err);
+    }
+
+    const fatalZombies = zombieResults.filter((z) => z.status === "failed");
+    if (fatalZombies.length > 0) {
+      if (!env.ALERT_WEBHOOK_URL || !env.ALERT_WEBHOOK_SECRET) {
+        console.warn(
+          `scheduled zombie alerts skipped (${fatalZombies.length} fatal): ALERT_WEBHOOK_URL or ALERT_WEBHOOK_SECRET missing`
+        );
+      } else {
+        const toAlert = fatalZombies.slice(0, 5);
+        for (const z of toAlert) {
+          try {
+            await sendGeminiAlert(env, `ZOMBIE FATAL ${z.job_id}`, { job_id: z.job_id });
+          } catch (err) {
+            console.error("scheduled zombie alert failed:", err);
+          }
+        }
+        if (fatalZombies.length > toAlert.length) {
+          console.warn(
+            `scheduled zombie alerts capped: sent ${toAlert.length}/${fatalZombies.length}`
+          );
+        }
+      }
     }
   },
 };

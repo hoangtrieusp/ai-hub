@@ -33,7 +33,7 @@ def _hub_req(path: str, method: str = "GET", payload: dict[str, Any] | None = No
     parsed = urllib.parse.urlparse(base_url)
     is_local = (
         parsed.scheme == "http"
-        and parsed.hostname == "127.0.0.1"
+        and parsed.hostname in ("127.0.0.1", "localhost")
         and parsed.username is None
         and parsed.password is None
     )
@@ -48,7 +48,7 @@ def _hub_req(path: str, method: str = "GET", payload: dict[str, Any] | None = No
         "Content-Type": "application/json",
         "User-Agent": "AI-Hub-AutoResearch/2.0",
     }
-    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    data = json.dumps(payload, allow_nan=False).encode("utf-8") if payload is not None else None
     for attempt in range(3):
         req = urllib.request.Request(url, data=data, headers=headers, method=method)
         try:
@@ -68,6 +68,8 @@ def _hub_req(path: str, method: str = "GET", payload: dict[str, Any] | None = No
 
 
 def _bounded_job_id(prefix: str, suffix: str, max_len: int = 64) -> str:
+    if len(suffix) >= max_len:
+        return suffix[-max_len:]
     head = prefix[: max(1, max_len - len(suffix))].rstrip("-")
     return f"{head}{suffix}"
 
@@ -122,25 +124,40 @@ def choose_optimal_backend(stage: str, model_id: str, quotas: list[dict[str, Any
 def mup_transfer_config(proxy_config: dict[str, Any], base_width: int, target_width: int, target_model_id: str) -> dict[str, Any]:
     if base_width <= 0 or target_width <= 0:
         raise ValueError("base_width and target_width must be positive")
+    raw_lr = float(proxy_config.get("lr", 2e-4))
+    if not math.isfinite(raw_lr) or raw_lr <= 0:
+        raise ValueError(f"proxy_config lr must be finite and > 0 (got {raw_lr!r})")
     width_mult = target_width / base_width
     promoted = dict(proxy_config)
     promoted["model_id"] = target_model_id
     promoted["mup_base_width"] = base_width
     promoted["mup_target_width"] = target_width
     promoted["mup_width_mult"] = round(width_mult, 4)
-    promoted["lr"] = max(1e-10, round(float(proxy_config.get("lr", 2e-4)) / width_mult, 8))
+    if proxy_config.get("mup_lr_prescaled"):
+        print(
+            "[auto_research] Warning: proxy_config already has mup_lr_prescaled=True; skipping LR rescaling to avoid double-scaling.",
+            file=sys.stderr,
+            flush=True,
+        )
+        promoted["lr"] = max(1e-10, round(raw_lr, 10))
+    else:
+        scaled_lr = raw_lr / width_mult
+        promoted["lr"] = 1e-10 if scaled_lr < 1e-10 else round(scaled_lr, 10)
     promoted["mup_lr_prescaled"] = True
     return promoted
 
 
 def mutate_hyperparams(base_config: dict[str, Any], ace_lessons: list[dict[str, Any]], seed: int | None = None) -> dict[str, Any]:
+    raw_lr = float(base_config.get("lr", 2e-4))
+    if not math.isfinite(raw_lr) or raw_lr <= 0:
+        raise ValueError(f"base_config lr must be finite and > 0 (got {raw_lr!r})")
     rng = random.Random(seed)
     bad_sigs = {l.get("config_signature", "") for l in ace_lessons if l.get("outcome") in ("oom", "nan_spike")}
 
     for _ in range(20):
         cand = dict(base_config)
         lr_factor = math.exp(rng.uniform(-0.35, 0.35))
-        cand["lr"] = max(1e-10, round(float(base_config.get("lr", 2e-4)) * lr_factor, 7))
+        cand["lr"] = max(1e-10, round(raw_lr * lr_factor, 7))
         cand["weight_decay"] = rng.choice([0.0, 0.01, 0.05])
         cand["lora_r"] = rng.choice([8, 16, 32])
         sig = f"bs={cand.get('global_batch_size', 16)},lr={cand['lr']},seq={cand.get('seq_len', 1024)}"
@@ -223,8 +240,12 @@ def promote_best_trial_to_cloud(
         for ex_row in exp.get("rows", []):
             if ex_row.get("stage") == "train" and ex_row.get("status") not in ("failed", "cancelled", "pruned"):
                 return {"status": "already_promoted", "job_id": ex_row.get("job_id", jid), "job": ex_row}
-    except Exception:
-        pass
+    except Exception as exc:
+        print(
+            f"[auto_research] Warning: /export idempotency check failed for study {study_id}: {exc}",
+            file=sys.stderr,
+            flush=True,
+        )
     try:
         existing = _hub_req(f"/jobs/{urllib.parse.quote(jid, safe='')}")
         ex_job = existing.get("job")
@@ -269,13 +290,14 @@ def _row_rank_key(x: dict[str, Any]) -> tuple[int, float, float]:
     return (0 if ev is not None else 1, -ev if ev is not None else 0.0, ls if ls is not None else float("inf"))
 
 
-def _trial_rank_key(group: list[dict[str, Any]]) -> tuple[int, float, float]:
+def _trial_rank_key(group: list[dict[str, Any]]) -> tuple[int, int, float, float]:
     evals = [v for v in (_finite_float(x.get("eval_score")) for x in group) if v is not None]
     losses = [v for v in (_finite_float(x.get("best_val_loss")) for x in group) if v is not None]
     has_eval_rank = 0 if evals else 1
+    missing_evals = len(group) - len(evals)
     mean_eval = -(sum(evals) / len(evals)) if evals else 0.0
     mean_loss = (sum(losses) / len(losses)) if losses else float("inf")
-    return (has_eval_rank, mean_eval, mean_loss)
+    return (has_eval_rank, missing_evals, mean_eval, mean_loss)
 
 
 def auto_promote_from_status(
@@ -304,7 +326,7 @@ def auto_promote_from_status(
         j for j in rows
         if (
             j.get("study_id") == study_id
-            if j.get("study_id") is not None
+            if j.get("study_id")
             else bool(re.match(rf"^{re.escape(study_id)}-t\d+(?:-s\d+)?$", str(j.get("job_id", ""))))
         )
         and j.get("stage") == "proxy_search"
@@ -353,7 +375,7 @@ def auto_promote_from_status(
             except json.JSONDecodeError as exc:
                 raise RuntimeError(f"Invalid config_json for job {best['job_id']}: {exc}") from exc
     if not isinstance(winner_cfg, dict):
-        winner_cfg = {"lr": base_lr}
+        raise RuntimeError(f"Missing config_json for winning job {best['job_id']}")
 
     winner_cfg["winner_job_id"] = best["job_id"]
     winner_cfg["winner_loss"] = best.get("best_val_loss")
@@ -402,6 +424,8 @@ def main() -> None:
 
     args = parser.parse_args()
     if args.cmd == "sweep":
+        if not math.isfinite(args.lr) or args.lr <= 0:
+            parser.error("--lr must be finite and > 0")
         cfg: dict[str, Any] = {"model_id": args.model, "lr": args.lr, "seq_len": 1024}
         if args.dataset:
             cfg["dataset_path"] = args.dataset

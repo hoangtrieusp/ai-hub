@@ -23,8 +23,7 @@ from engines.train_unsloth import run_qlora_worker
 def _ensure_env(name: str, secret: bool = True) -> None:
     if (os.environ.get(name) or "").strip():
         return
-    is_notebook = "ipykernel" in sys.modules or bool(os.environ.get("COLAB_RELEASE_TAG"))
-    if not sys.stdin.isatty() and not is_notebook:
+    if not sys.stdin.isatty():
         raise RuntimeError(f"Missing required environment variable in non-interactive mode: {name}")
     try:
         val = (getpass.getpass(f"Enter {name}: ") if secret else input(f"Enter {name}: ")).strip()
@@ -35,13 +34,33 @@ def _ensure_env(name: str, secret: bool = True) -> None:
     os.environ[name] = val
 
 
+def _log_gpu_status() -> None:
+    try:
+        import torch  # type: ignore[import-not-found]
+    except ImportError:
+        return
+    if not torch.cuda.is_available():
+        if os.environ.get("AI_HUB_ALLOW_CPU") == "1":
+            print("[MOLAB] WARNING: torch is installed but CUDA is not available; AI_HUB_ALLOW_CPU=1 set.", flush=True)
+            return
+        raise RuntimeError("torch is installed but CUDA is not available (set AI_HUB_ALLOW_CPU=1 to override).")
+    try:
+        name = torch.cuda.get_device_name(0)
+        vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024 ** 3)
+        print(f"[MOLAB] CUDA GPU ready: {name} ({vram_gb:.1f} GB VRAM)", flush=True)
+    except Exception:
+        print("[MOLAB] CUDA GPU available.", flush=True)
+
+
 def main() -> None:
+    os.environ.setdefault("ZERO_STEP_TIMEOUT_SEC", "600")
     _ensure_env("AI_HUB_URL", secret=False)
     _ensure_env("AI_HUB_WORKER_TOKEN", secret=True)
     _ensure_env("HF_TOKEN", secret=True)
     _ensure_env("HF_CKPT_REPO", secret=False)
+    _log_gpu_status()
     validate_worker_env()
-    run_qlora_worker(backend="molab_gpu", max_wall_seconds=parse_wall_seconds(41400))
+    run_qlora_worker(backend="molab_96g", max_wall_seconds=parse_wall_seconds(41400))
 
 
 if __name__ == "__main__":

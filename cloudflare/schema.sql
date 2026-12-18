@@ -59,7 +59,7 @@ CREATE TABLE IF NOT EXISTS checkpoints (
     job_id TEXT NOT NULL REFERENCES jobs(job_id) ON DELETE CASCADE,
     step INTEGER NOT NULL,
     ckpt_type TEXT NOT NULL DEFAULT 'full_state' CHECK (ckpt_type IN ('lora_only', 'full_state', 'dataset', 'merged', 'gguf', 'control_vector', 'eval')),
-    tier TEXT NOT NULL DEFAULT 'hf_xet' CHECK (tier IN ('r2', 'hf_xet', 'kaggle', 'deleted')),
+    tier TEXT NOT NULL DEFAULT 'hf_xet' CHECK (tier IN ('r2', 'hf_xet', 'kaggle', 'deleting', 'deleted')),
     storage_uri TEXT NOT NULL,
     sha256 TEXT NOT NULL,
     size_bytes INTEGER NOT NULL DEFAULT 0,
@@ -136,3 +136,5 @@ CREATE INDEX IF NOT EXISTS idx_jobs_status_hb ON jobs(status, last_heartbeat_at)
 CREATE INDEX IF NOT EXISTS idx_jobs_updated_at ON jobs(updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_jobs_parent ON jobs(parent_job_id);
 CREATE INDEX IF NOT EXISTS idx_ckpt_gc ON checkpoints(job_id, tier, is_best, step DESC);
+CREATE INDEX IF NOT EXISTS idx_ckpt_storage_uri ON checkpoints(storage_uri);
+CREATE INDEX IF NOT EXISTS idx_ace_created_at ON ace_memory(created_at DESC);

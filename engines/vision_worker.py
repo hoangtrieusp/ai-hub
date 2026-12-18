@@ -37,7 +37,15 @@ from worker_wrapper import run_resilient_job
 
 
 _SAFE_ID_RE = re.compile(r"^[a-zA-Z0-9._-]{1,64}$")
-_STEP_RE = re.compile(r"\bstep\s*[=:\s]\s*(\d+)\b", re.IGNORECASE)
+_STEP_RE = re.compile(
+    r"\b(?:step|epoch|iter(?:ation)?|batch)\s*"
+    r"(?:"
+    r"=\s*(\d+)"
+    r"|\[\s*(\d+)\s*(?:/\s*\d+)?\s*\]"
+    r"|[:\s]\s*(\d+)(?:\s*/\s*\d+|\s*,|\s*$|(?:\s*[:;|\-]|\s+)\s*(?:of|loss|lr|grad|val|eval|train|acc|dice|mem|tok|sec|ms|it/s|s/it|done|batch|step|epoch|iter(?:ation)?)\b)"
+    r")",
+    re.IGNORECASE,
+)
 _STRIP_ENV_KEYS = {"AI_HUB_ADMIN_TOKEN", "AI_HUB_WORKER_TOKEN"}
 _BLOCKED_OVERRIDE_KEYS = {
     "LD_PRELOAD",
@@ -48,23 +56,66 @@ _BLOCKED_OVERRIDE_KEYS = {
     "AI_HUB_WORKER_TOKEN",
     "AI_HUB_ADMIN_TOKEN",
     "HF_TOKEN",
+    "AI_HUB_ALLOW_SLOW_INIT",
+    "ZERO_STEP_TIMEOUT_SEC",
+    "AI_HUB_CACHE_DIR",
+    "HF_HOME",
+    "TORCH_HOME",
+    "HF_CKPT_REPO",
+    "CUDA_VISIBLE_DEVICES",
+    "PYTHONHOME",
+    "PYTHONSTARTUP",
 }
 
 
 def _safe_extract_zip(zip_path: str | Path, dest_dir: Path, max_bytes: int = 2 * 1024**3) -> None:
     dest_root = dest_dir.resolve()
-    total_size = 0
+    dest_root.mkdir(parents=True, exist_ok=True)
+    header_total = 0
     with zipfile.ZipFile(zip_path, "r") as zf:
-        for info in zf.infolist():
+        infos = zf.infolist()
+        for info in infos:
+            if "\\" in info.filename:
+                raise ValueError(f"Unsafe backslash in bundle path: {info.filename}")
             if (info.external_attr >> 16) & 0o170000 == 0o120000:
                 raise ValueError(f"Refusing symlink in bundle: {info.filename}")
             target = (dest_root / info.filename).resolve()
             if not target.is_relative_to(dest_root):
                 raise ValueError(f"Unsafe path in bundle: {info.filename}")
-            total_size += info.file_size
-            if total_size > max_bytes:
+            header_total += info.file_size
+            if header_total > max_bytes:
                 raise ValueError("Bundle exceeds max uncompressed size")
-        zf.extractall(dest_root)
+
+        if header_total > 0:
+            free_bytes = shutil.disk_usage(dest_root).free
+            headroom = 16 * 1024 * 1024
+            if free_bytes < header_total + headroom:
+                raise OSError(
+                    f"Insufficient disk space to extract bundle: need ~{header_total + headroom} bytes, "
+                    f"have {free_bytes} bytes"
+                )
+
+        written_total = 0
+        for info in infos:
+            target = (dest_root / info.filename).resolve()
+            if info.is_dir():
+                target.mkdir(parents=True, exist_ok=True)
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                with zf.open(info, "r") as src, target.open("wb") as dst:
+                    while True:
+                        chunk = src.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        written_total += len(chunk)
+                        if written_total > max_bytes:
+                            raise ValueError("Bundle exceeds max uncompressed size")
+                        dst.write(chunk)
+            except BaseException:
+                if target != dest_root:
+                    target.unlink(missing_ok=True)
+                raise
 
 
 def _extract_metric(report_path: Path, metric_key: str) -> float | None:
@@ -125,6 +176,16 @@ def _terminate_process_group(proc: subprocess.Popen[str], grace_s: float = 10.0)
     try:
         if os.name == "posix":
             os.killpg(proc.pid, signal.SIGKILL)
+        elif os.name == "nt":
+            try:
+                subprocess.run(
+                    ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    check=False,
+                )
+            except OSError:
+                proc.kill()
         else:
             proc.kill()
     except OSError:
@@ -142,6 +203,11 @@ def _retry_call(fn: Callable[[], Any], label: str, max_attempts: int = 3, base_d
             return fn()
         except Exception as exc:
             last_exc = exc
+            status = getattr(getattr(exc, "response", None), "status_code", None)
+            if status is None:
+                status = getattr(exc, "code", None)
+            if isinstance(exc, ValueError) or status in (401, 403, 404):
+                raise
             if attempt < max_attempts:
                 delay = min(30.0, base_delay * (2 ** (attempt - 1)))
                 print(f"[AI-HUB VISION] {label} failed (attempt {attempt}/{max_attempts}): {exc}; retrying in {delay:.1f}s", flush=True)
@@ -154,8 +220,11 @@ def _parse_step_from_line(line: str) -> int | None:
     m = _STEP_RE.search(line)
     if not m:
         return None
+    raw = m.group(1) or m.group(2) or m.group(3)
+    if raw is None:
+        return None
     try:
-        return int(m.group(1))
+        return int(raw)
     except ValueError:
         return None
 
@@ -167,11 +236,14 @@ def _run_subprocess_monitored(
     log_path: Path,
     max_wall_seconds: int | None = None,
     zero_step_timeout_sec: int | None = None,
+    idle_timeout_sec: int | None = None,
     should_stop: Callable[[], bool] | None = None,
 ) -> int:
     start_ts = time.monotonic()
     last_output_ts = start_ts
     max_seen_step = 0
+    exit_seen_ts: float | None = None
+    log_write_failed = False
 
     popen_kwargs: dict[str, Any] = {
         "cwd": str(cwd),
@@ -223,11 +295,26 @@ def _run_subprocess_monitored(
                         f"Vision subprocess stayed at step 0 for {int(now - start_ts)}s "
                         f"(ZERO_STEP_TIMEOUT_SEC={zero_step_timeout_sec})"
                     )
+                if (
+                    idle_timeout_sec is not None
+                    and idle_timeout_sec > 0
+                    and (now - last_output_ts) >= idle_timeout_sec
+                ):
+                    _terminate_process_group(proc)
+                    raise TimeoutError(
+                        f"Vision subprocess produced no output for {int(now - last_output_ts)}s "
+                        f"(IDLE_OUTPUT_TIMEOUT_SEC={idle_timeout_sec})"
+                    )
                 try:
                     item = out_q.get(timeout=0.5)
                 except queue.Empty:
-                    if eof and proc.poll() is not None:
-                        break
+                    if proc.poll() is not None:
+                        if eof:
+                            break
+                        if exit_seen_ts is None:
+                            exit_seen_ts = time.monotonic()
+                        elif (time.monotonic() - exit_seen_ts) >= 5.0:
+                            break
                     continue
                 if item is None:
                     eof = True
@@ -240,9 +327,14 @@ def _run_subprocess_monitored(
                     max_seen_step = step_val
                 sys.stdout.write(item)
                 sys.stdout.flush()
-                lf.write(item)
-                if "\r" in item:
-                    lf.flush()
+                if not log_write_failed:
+                    try:
+                        lf.write(item)
+                        if "\r" in item:
+                            lf.flush()
+                    except OSError as exc:
+                        log_write_failed = True
+                        print(f"[AI-HUB VISION] WARNING: log write failed ({exc}); continuing without file log", file=sys.stderr, flush=True)
         try:
             return proc.wait(timeout=30.0)
         except subprocess.TimeoutExpired:
@@ -256,6 +348,7 @@ def _run_subprocess_monitored(
 def _run_vision_stage(
     config: dict[str, Any],
     *,
+    stage: str | None = None,
     max_wall_seconds: int = 42000,
     should_stop: Callable[[], bool] | None = None,
     cache_commit_fn: Callable[[], None] | None = None,
@@ -263,6 +356,7 @@ def _run_vision_stage(
     if HfApi is None or hf_hub_download is None:
         raise RuntimeError("huggingface_hub is required for vision_worker")
 
+    stage_start_ts = time.monotonic()
     hf_repo = os.environ["HF_CKPT_REPO"]
     hf_token = os.environ["HF_TOKEN"]
     bundle_hf_path = str(config["bundle_hf_path"])
@@ -305,25 +399,44 @@ def _run_vision_stage(
     ]
     env = _sanitize_child_env(os.environ, config.get("env"), output_dir=output_dir)
 
-    raw_zero_timeout = str(env.get("ZERO_STEP_TIMEOUT_SEC", "300")).strip()
-    try:
-        zero_step_timeout_sec = int(raw_zero_timeout) if raw_zero_timeout else 0
-    except ValueError:
-        zero_step_timeout_sec = 300
+    effective_stage = (stage if stage is not None else str(config.get("stage") or "train")).strip().lower()
+    if effective_stage == "eval":
+        zero_step_timeout_sec = 0
+    else:
+        raw_zero_timeout = str(env.get("ZERO_STEP_TIMEOUT_SEC", "300")).strip()
+        try:
+            zero_step_timeout_sec = int(raw_zero_timeout) if raw_zero_timeout else 0
+        except ValueError:
+            zero_step_timeout_sec = 300
     if env.get("AI_HUB_ALLOW_SLOW_INIT") == "1":
         zero_step_timeout_sec = 0
 
+    raw_idle_timeout = str(env.get("IDLE_OUTPUT_TIMEOUT_SEC", "0")).strip()
+    try:
+        idle_timeout_sec = int(raw_idle_timeout) if raw_idle_timeout else 0
+    except ValueError:
+        idle_timeout_sec = 0
+
+    elapsed_prep = time.monotonic() - stage_start_ts
+    remaining_wall = max(30, int(max_wall_seconds - elapsed_prep))
+
     log_path = output_dir / "run.log"
-    print(f"[AI-HUB VISION] Executing: {' '.join(cmd)} (cwd={work_dir}, zero_step_timeout={zero_step_timeout_sec}s)", flush=True)
+    print(
+        f"[AI-HUB VISION] Executing: {' '.join(cmd)} "
+        f"(cwd={work_dir}, max_wall={remaining_wall}s, zero_step_timeout={zero_step_timeout_sec}s, idle_timeout={idle_timeout_sec}s)",
+        flush=True,
+    )
     rc = -1
+    upload_exc: Exception | None = None
     try:
         rc = _run_subprocess_monitored(
             cmd=cmd,
             cwd=work_dir,
             env=env,
             log_path=log_path,
-            max_wall_seconds=max_wall_seconds,
+            max_wall_seconds=remaining_wall,
             zero_step_timeout_sec=zero_step_timeout_sec,
+            idle_timeout_sec=idle_timeout_sec,
             should_stop=should_stop,
         )
     finally:
@@ -347,10 +460,13 @@ def _run_vision_stage(
                     max_attempts=3,
                 )
         except Exception as up_exc:
-            print(f"[AI-HUB VISION] Artifact upload warning: {up_exc}", flush=True)
+            upload_exc = up_exc
+            print(f"[AI-HUB VISION] ERROR: Artifact upload failed for {hf_repo}/runs/{job_tag}: {up_exc}", file=sys.stderr, flush=True)
 
     if rc != 0:
         raise RuntimeError(f"Vision job {job_tag} failed with exit code {rc}")
+    if upload_exc is not None:
+        raise RuntimeError(f"Artifact upload failed for {hf_repo}/runs/{job_tag}: {upload_exc}") from upload_exc
 
     metric_file = config.get("metric_file")
     metric_key = config.get("metric_key")
@@ -374,15 +490,21 @@ def run_vision_worker(
     cache_commit_fn: Callable[[], None] | None = None,
 ) -> None:
     worker_id = f"{backend}-vis-{socket.gethostname()}"
-    stage_fn = lambda cfg: _run_vision_stage(
-        cfg,
-        max_wall_seconds=max_wall_seconds,
-        cache_commit_fn=cache_commit_fn,
-    )
+    def _make_stage_fn(stage_name: str):
+        def stage_fn(cfg: dict[str, Any], should_stop: Callable[[], bool] | None = None) -> float | None:
+            return _run_vision_stage(
+                cfg,
+                stage=stage_name,
+                max_wall_seconds=max_wall_seconds,
+                should_stop=should_stop,
+                cache_commit_fn=cache_commit_fn,
+            )
+        return stage_fn
+
     handlers = {
-        "train": stage_fn,
-        "eval": stage_fn,
-        "proxy_search": stage_fn,
+        "train": _make_stage_fn("train"),
+        "eval": _make_stage_fn("eval"),
+        "proxy_search": _make_stage_fn("proxy_search"),
     }
     run_resilient_job(
         backend=backend,

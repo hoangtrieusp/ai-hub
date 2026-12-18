@@ -10,10 +10,10 @@ import io
 import json
 import os
 import re
-import shutil
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
@@ -49,24 +49,54 @@ KAGGLE_PROFILES = {
 
 _LAST_KAGGLE_PUSH: dict[str, float] = {}
 _LAST_TRIGGER_TS: dict[str, float] = {}
+_LOCAL_PROCS: list[subprocess.Popen[Any]] = []
+_LAST_DISPATCH_ERRORS = 0
 KAGGLE_PUSH_COOLDOWN_SEC = 90.0
 TRIGGER_COOLDOWN_SEC = 90.0
+_CREATE_NO_WINDOW = 0x08000000
+_ALWAYS_STRIP_ENV = frozenset({"AI_HUB_ADMIN_TOKEN", "ALERT_WEBHOOK_SECRET", "ALERT_WEBHOOK_URL"})
+_VALID_MODAL_BACKENDS = frozenset({"modal_l4", "modal_a100"})
+_VALID_MODAL_ENGINES = frozenset({"", "qlora", "llm", "vision"})
 
 
 def set_windows_keep_awake(enable: bool) -> None:
     if os.name == "nt":
-        ES_CONTINUOUS = 0x80000000
-        ES_SYSTEM_REQUIRED = 0x00000001
-        flags = (ES_CONTINUOUS | ES_SYSTEM_REQUIRED) if enable else ES_CONTINUOUS
-        k32 = ctypes.windll.kernel32
-        k32.SetThreadExecutionState.argtypes = [ctypes.c_uint32]
-        k32.SetThreadExecutionState.restype = ctypes.c_uint32
-        k32.SetThreadExecutionState(flags)
+        try:
+            ES_CONTINUOUS = 0x80000000
+            ES_SYSTEM_REQUIRED = 0x00000001
+            flags = (ES_CONTINUOUS | ES_SYSTEM_REQUIRED) if enable else ES_CONTINUOUS
+            k32 = ctypes.windll.kernel32
+            k32.SetThreadExecutionState.argtypes = [ctypes.c_uint32]
+            k32.SetThreadExecutionState.restype = ctypes.c_uint32
+            k32.SetThreadExecutionState(flags)
+        except Exception:
+            pass
+
+
+def _cli_subprocess_kwargs() -> dict[str, Any]:
+    if os.name == "nt":
+        return {"creationflags": _CREATE_NO_WINDOW}
+    return {}
+
+
+def _reap_local_procs() -> None:
+    alive: list[subprocess.Popen[Any]] = []
+    for proc in _LOCAL_PROCS:
+        try:
+            if proc.poll() is None:
+                alive.append(proc)
+        except Exception:
+            pass
+    _LOCAL_PROCS[:] = alive
 
 
 def _hub_get(hub_url: str, token: str, path: str) -> bytes:
     parsed = urllib.parse.urlparse(hub_url)
-    if not (parsed.scheme == "https" or (parsed.scheme == "http" and parsed.hostname == "127.0.0.1")):
+    if not parsed.hostname:
+        raise ValueError("AI_HUB_URL must include a valid hostname")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("AI_HUB_URL must not contain embedded credentials")
+    if not (parsed.scheme == "https" or (parsed.scheme == "http" and parsed.hostname in ("127.0.0.1", "localhost"))):
         raise ValueError("AI_HUB_URL must use https://")
     req = urllib.request.Request(
         f"{hub_url.rstrip('/')}{path}",
@@ -76,8 +106,21 @@ def _hub_get(hub_url: str, token: str, path: str) -> bytes:
         },
         method="GET",
     )
-    with urllib.request.urlopen(req, timeout=20) as resp:
-        return resp.read()
+    for attempt in range(2):
+        try:
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                return resp.read()
+        except urllib.error.HTTPError as exc:
+            if attempt == 0 and exc.code in (502, 503, 504):
+                time.sleep(1.0)
+                continue
+            raise
+        except (urllib.error.URLError, TimeoutError):
+            if attempt == 0:
+                time.sleep(1.0)
+                continue
+            raise
+    raise RuntimeError("Unreachable retry loop in _hub_get")
 
 
 def get_hub_status(hub_url: str, token: str) -> dict[str, Any]:
@@ -92,8 +135,15 @@ def export_research_report(hub_url: str, token: str, project: str = "", fmt: str
     return _hub_get(hub_url, token, f"/export?{qs}").decode("utf-8")
 
 
-def clean_subprocess_env() -> dict[str, str]:
-    return {k: v for k, v in os.environ.items() if k != "AI_HUB_ADMIN_TOKEN"}
+def clean_subprocess_env(strip_worker_secrets: bool = False) -> dict[str, str]:
+    drop = set(_ALWAYS_STRIP_ENV)
+    if strip_worker_secrets:
+        drop.add("AI_HUB_WORKER_TOKEN")
+    env = {k: v for k, v in os.environ.items() if k not in drop}
+    if os.name == "nt":
+        env["PYTHONUTF8"] = "1"
+        env["PYTHONIOENCODING"] = "utf-8"
+    return env
 
 
 def kaggle_kernel_is_idle(slug: str) -> bool:
@@ -104,22 +154,74 @@ def kaggle_kernel_is_idle(slug: str) -> bool:
             text=True,
             encoding="utf-8",
             errors="replace",
-            env=clean_subprocess_env(),
+            env=clean_subprocess_env(strip_worker_secrets=True),
             timeout=30,
             check=False,
+            **_cli_subprocess_kwargs(),
         )
-    except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
+    except (subprocess.TimeoutExpired, FileNotFoundError, OSError) as exc:
+        print(f"[DISPATCH] Error checking Kaggle kernel status for {slug}: {exc}")
         return False
-    out = ((res.stdout or "") + "\n" + (res.stderr or "")).upper()
+    stdout = (res.stdout or "").upper()
+    out = stdout + "\n" + (res.stderr or "").upper()
     if re.search(r"\bHTTP\s*404\b|\b404\s*[-:]?\s*(?:CLIENT\s+ERROR|NOT\s+FOUND)\b|KERNEL\s+.*\bNOT\s+FOUND\b", out):
+        print(f"[DISPATCH] WARNING: Kaggle kernel {slug!r} returned 404 (not found); treating as idle for initial push.")
         return True
     if res.returncode != 0:
         return False
     if any(err in out for err in ("401", "403", "UNAUTHORIZED", "FORBIDDEN", "EXCEPTION", "TIMED OUT")):
         return False
-    if any(s in out for s in ("QUEUED", "RUNNING", "CANCELREQUESTED", "CANCEL_REQUESTED")):
+    if re.search(
+        r'HAS\s+STATUS\s+"(?:KERNELWORKERSTATUS\.)?(?:QUEUED|RUNNING|CANCELREQUESTED|CANCEL_REQUESTED)"'
+        r'|\bKERNELWORKERSTATUS\.(?:QUEUED|RUNNING|CANCELREQUESTED|CANCEL_REQUESTED)\b',
+        out,
+    ):
         return False
-    return bool(re.search(r"\b(?:COMPLETE|ERROR|CANCEL_ACKNOWLEDGED)\b", out))
+    if re.search(
+        r'HAS\s+STATUS\s+"(?:KERNELWORKERSTATUS\.)?(?:COMPLETE|ERROR|CANCEL_ACKNOWLEDGED|NEW)"'
+        r'|\bKERNELWORKERSTATUS\.(?:COMPLETE|ERROR|CANCEL_ACKNOWLEDGED|NEW)\b',
+        stdout,
+    ):
+        return True
+    return bool(re.fullmatch(r"\s*(?:COMPLETE|ERROR|CANCEL_ACKNOWLEDGED|NEW)\s*", stdout))
+
+
+def _split_future_imports(entry_code: str) -> tuple[list[str], list[str]]:
+    lines = entry_code.splitlines(keepends=True)
+    future_lines: list[str] = []
+    body_lines: list[str] = []
+    in_header = True
+    in_docstring = False
+    doc_delim = ""
+
+    for ln in lines:
+        if not in_header:
+            body_lines.append(ln)
+            continue
+        stripped = ln.strip()
+        if in_docstring:
+            body_lines.append(ln)
+            if doc_delim in stripped:
+                in_docstring = False
+            continue
+        if not stripped or stripped.startswith("#"):
+            body_lines.append(ln)
+            continue
+        if stripped.startswith("from __future__ import "):
+            future_lines.append(ln)
+            continue
+        if not any(b.strip() and not b.strip().startswith("#") for b in body_lines) and (
+            stripped.startswith('"""') or stripped.startswith("'''")
+        ):
+            doc_delim = stripped[:3]
+            body_lines.append(ln)
+            if stripped.count(doc_delim) < 2:
+                in_docstring = True
+            continue
+        in_header = False
+        body_lines.append(ln)
+
+    return future_lines, body_lines
 
 
 def _build_kaggle_bundle(kdir: Path, entry_script: Path, deps: list[tuple[Path, str]]) -> str:
@@ -140,17 +242,14 @@ def _build_kaggle_bundle(kdir: Path, entry_script: Path, deps: list[tuple[Path, 
         "from pathlib import Path\n"
         "_BUNDLE_DIR = Path('/tmp/ai_hub_kaggle_bundle')\n"
         "_BUNDLE_DIR.mkdir(parents=True, exist_ok=True)\n"
+        "for _stale_py in _BUNDLE_DIR.rglob('*.py'):\n"
+        "    _stale_py.unlink(missing_ok=True)\n"
         f"with zipfile.ZipFile(io.BytesIO(base64.b64decode({b64!r}))) as _zf:\n"
         "    _zf.extractall(_BUNDLE_DIR)\n"
         "if str(_BUNDLE_DIR) not in sys.path:\n"
         "    sys.path.insert(0, str(_BUNDLE_DIR))\n\n"
     )
-    future_lines, body_lines = [], []
-    for ln in entry_code.splitlines(keepends=True):
-        if ln.startswith("from __future__ import ") and not body_lines:
-            future_lines.append(ln)
-        else:
-            body_lines.append(ln)
+    future_lines, body_lines = _split_future_imports(entry_code)
     bundled_src = "".join(future_lines) + bootstrap + "".join(body_lines)
     compile(bundled_src, bundle_name, "exec")
     (kdir / bundle_name).write_text(bundled_src, encoding="utf-8")
@@ -191,26 +290,39 @@ def trigger_kaggle(backend: str) -> bool:
     }
     (kdir / "kernel-metadata.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
     print(f"[DISPATCH] Pushing {prof['id']} ({prof['machine_shape']})...")
-    subprocess.run(["kaggle", "kernels", "push", "-p", str(kdir)], env=clean_subprocess_env(), check=True, timeout=120)
+    subprocess.run(
+        ["kaggle", "kernels", "push", "-p", str(kdir)],
+        env=clean_subprocess_env(strip_worker_secrets=True),
+        stdin=subprocess.DEVNULL,
+        check=True,
+        timeout=120,
+        **_cli_subprocess_kwargs(),
+    )
     _LAST_KAGGLE_PUSH[backend] = time.monotonic()
     return True
 
 
 def trigger_modal(backend: str, engine: str = "llm") -> bool:
+    if backend not in _VALID_MODAL_BACKENDS:
+        raise ValueError(f"Unknown Modal backend: {backend!r} (expected one of {sorted(_VALID_MODAL_BACKENDS)})")
+    norm_engine = (engine or "").strip().lower()
+    if norm_engine not in _VALID_MODAL_ENGINES:
+        raise ValueError(f"Unknown Modal engine: {engine!r} (expected one of {sorted(_VALID_MODAL_ENGINES)})")
     last_ts = _LAST_TRIGGER_TS.get(backend)
     if last_ts is not None and (time.monotonic() - last_ts) < TRIGGER_COOLDOWN_SEC:
         print(f"[DISPATCH] Skip {backend}: within launch cooldown window.")
         return False
     fn = "run_a100" if backend == "modal_a100" else "run_l4"
-    script = "modal_vision.py" if engine == "vision" else "modal_worker.py"
+    script = "modal_vision.py" if norm_engine == "vision" else "modal_worker.py"
     print(f"[DISPATCH] Launching Modal detached worker {script}::{fn}...")
     subprocess.run(
         ["modal", "run", "--detach", f"{script}::{fn}"],
         cwd=REPO_ROOT,
-        env=clean_subprocess_env(),
+        env=clean_subprocess_env(strip_worker_secrets=True),
         stdin=subprocess.DEVNULL,
         check=True,
         timeout=120,
+        **_cli_subprocess_kwargs(),
     )
     _LAST_TRIGGER_TS[backend] = time.monotonic()
     return True
@@ -234,7 +346,15 @@ def trigger_gh_actions(job_id: str, stage: str, input_jsonl: str = "") -> bool:
     if input_jsonl:
         cmd.extend(["-f", f"input_jsonl={input_jsonl}"])
     print(f"[DISPATCH] Triggering GitHub Actions for {job_id} ({stage})...")
-    subprocess.run(cmd, cwd=REPO_ROOT, env=clean_subprocess_env(), stdin=subprocess.DEVNULL, timeout=60, check=True)
+    subprocess.run(
+        cmd,
+        cwd=REPO_ROOT,
+        env=clean_subprocess_env(strip_worker_secrets=True),
+        stdin=subprocess.DEVNULL,
+        timeout=60,
+        check=True,
+        **_cli_subprocess_kwargs(),
+    )
     _LAST_TRIGGER_TS[cd_key] = time.monotonic()
     return True
 
@@ -245,7 +365,7 @@ def _pid_alive(pid: int) -> bool:
     if os.name == "nt":
         from ctypes import wintypes
 
-        k32 = ctypes.windll.kernel32
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
         k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
         k32.OpenProcess.restype = wintypes.HANDLE
         k32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
@@ -254,7 +374,7 @@ def _pid_alive(pid: int) -> bool:
         k32.CloseHandle.restype = wintypes.BOOL
         handle = k32.OpenProcess(0x1000, False, pid)
         if not handle:
-            return False
+            return ctypes.get_last_error() == 5
         code = wintypes.DWORD()
         ok = k32.GetExitCodeProcess(handle, ctypes.byref(code))
         k32.CloseHandle(handle)
@@ -269,16 +389,37 @@ def _pid_alive(pid: int) -> bool:
 
 
 def trigger_local_4060(job_id: str | None = None) -> bool:
+    _reap_local_procs()
     lock_file = REPO_ROOT / ".local_4060.pid"
     if lock_file.exists():
+        can_unlink = False
         try:
-            pid = int(lock_file.read_text(encoding="utf-8").strip())
-            if _pid_alive(pid):
-                print(f"[DISPATCH] Local GPU already busy (PID {pid}).")
+            raw_pid = lock_file.read_text(encoding="utf-8").strip()
+            if not raw_pid:
+                age = time.time() - lock_file.stat().st_mtime
+                if age < 5.0:
+                    print("[DISPATCH] Local GPU lock being initialized.")
+                    return False
+                can_unlink = True
+            else:
+                try:
+                    pid = int(raw_pid)
+                except ValueError:
+                    print(f"[DISPATCH] Invalid local GPU lock contents {raw_pid!r}; leaving lock intact.")
+                    return False
+                if _pid_alive(pid):
+                    print(f"[DISPATCH] Local GPU already busy (PID {pid}).")
+                    return False
+                can_unlink = True
+        except (PermissionError, OSError, UnicodeDecodeError) as exc:
+            print(f"[DISPATCH] Transient/permission error reading local GPU lock: {exc}; refusing to unlink.")
+            return False
+        if can_unlink:
+            try:
+                lock_file.unlink(missing_ok=True)
+            except OSError as exc:
+                print(f"[DISPATCH] Could not remove stale local GPU lock: {exc}")
                 return False
-        except Exception:
-            pass
-        lock_file.unlink(missing_ok=True)
     try:
         fd = os.open(str(lock_file), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
     except FileExistsError:
@@ -291,21 +432,40 @@ def trigger_local_4060(job_id: str | None = None) -> bool:
     if job_id:
         cmd.extend(["--job-id", job_id])
     print(f"[DISPATCH] Starting local GPU (8GB+ VRAM) worker subprocess (log: {log_path})...")
-    popen_kwargs: dict[str, Any] = {"cwd": REPO_ROOT, "env": clean_subprocess_env(), "stdin": subprocess.DEVNULL}
+    popen_kwargs: dict[str, Any] = {
+        "cwd": REPO_ROOT,
+        "env": clean_subprocess_env(strip_worker_secrets=False),
+        "stdin": subprocess.DEVNULL,
+    }
     if os.name == "nt":
-        popen_kwargs["creationflags"] = 0x00000200
+        CREATE_NEW_PROCESS_GROUP = 0x00000200
+        popen_kwargs["creationflags"] = _CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
     else:
         popen_kwargs["start_new_session"] = True
+    proc: subprocess.Popen[Any] | None = None
+    tmp_lock = lock_file.with_name(f".local_4060.pid.tmp.{os.getpid()}")
     try:
+        os.close(fd)
+        fd = -1
         with log_path.open("a", encoding="utf-8") as lf:
             proc = subprocess.Popen(cmd, stdout=lf, stderr=subprocess.STDOUT, **popen_kwargs)
-        os.write(fd, str(proc.pid).encode("utf-8"))
-        os.close(fd)
+        _LOCAL_PROCS.append(proc)
+        tmp_lock.write_text(str(proc.pid), encoding="utf-8")
+        os.replace(tmp_lock, lock_file)
     except Exception:
-        try:
-            os.close(fd)
-        except OSError:
-            pass
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if proc is not None:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+            if proc in _LOCAL_PROCS:
+                _LOCAL_PROCS.remove(proc)
+        tmp_lock.unlink(missing_ok=True)
         lock_file.unlink(missing_ok=True)
         raise
     return True
@@ -335,6 +495,9 @@ def _resolve_gate_eval_score(job: dict[str, Any], cfg: dict[str, Any]) -> float 
 
 
 def dispatch_once(hub_url: str, admin_token: str, cloud_only: bool = False, min_eval_score: float | None = None) -> None:
+    global _LAST_DISPATCH_ERRORS
+    _LAST_DISPATCH_ERRORS = 0
+    _reap_local_procs()
     state = get_hub_status(hub_url, admin_token)
     quotas = {q["backend"]: dict(q) for q in state.get("quotas", [])}
     runnable = [j for j in state.get("runnable", []) if j["status"] in ("queued", "preempted")]
@@ -343,6 +506,7 @@ def dispatch_once(hub_url: str, admin_token: str, cloud_only: bool = False, min_
         return
 
     pushed_kaggle: set[str] = set()
+    dispatch_errors = 0
     for job in runnable:
         cfg = _parse_job_config(job)
         if min_eval_score is not None and job.get("stage") == "train":
@@ -354,69 +518,120 @@ def dispatch_once(hub_url: str, admin_token: str, cloud_only: bool = False, min_
         def _has_quota(be: str) -> tuple[bool, str]:
             qb = quotas.get(be, {})
             raw_mc = qb.get("max_concurrent")
-            mc = 1 if raw_mc is None else int(raw_mc)
-            if mc <= 0 or qb.get("active_sessions", 0) >= mc:
+            if raw_mc is None:
+                mc = 1
+            else:
+                try:
+                    mc = int(raw_mc)
+                except (TypeError, ValueError):
+                    return False, "invalid max_concurrent"
+            if mc <= 0 or (qb.get("active_sessions") or 0) >= mc:
                 return False, "at concurrency cap"
-            if qb.get("weekly_limit_sec") is not None and qb.get("used_sec", 0) >= qb["weekly_limit_sec"] - 600:
+            if qb.get("weekly_limit_sec") is not None and (qb.get("used_sec") or 0) >= qb["weekly_limit_sec"] - 600:
                 return False, "hit weekly time cap"
-            if qb.get("monthly_limit_sec") is not None and qb.get("used_sec", 0) >= qb["monthly_limit_sec"] - 300:
+            if qb.get("monthly_limit_sec") is not None and (qb.get("used_sec") or 0) >= qb["monthly_limit_sec"] - 300:
                 return False, "hit monthly time cap"
             if qb.get("monthly_limit_cents") is not None:
                 pool = qb.get("budget_pool")
-                pool_cents = sum(v.get("used_cents", 0) for v in quotas.values() if v.get("budget_pool") == pool) if pool else qb.get("used_cents", 0)
+                if pool:
+                    pool_cents = sum((v.get("used_cents") or 0) for v in quotas.values() if v.get("budget_pool") == pool)
+                else:
+                    pool_cents = qb.get("used_cents") or 0
                 if pool_cents >= qb["monthly_limit_cents"]:
                     return False, "hit monthly budget cap"
             return True, ""
 
-        backend = job["target_backend"]
+        target_backend = job["target_backend"]
         fb = job.get("fallback_backend")
-        fb_allowed = bool(fb) and not (cloud_only and fb == "local_4060")
-        if fb_allowed and (job["status"] == "preempted" or (cloud_only and backend == "local_4060")):
-            fb_ok, _ = _has_quota(fb)
-            if fb_ok and fb not in pushed_kaggle:
-                backend = fb
+        fb_allowed = (
+            job.get("status") == "preempted"
+            and bool(fb)
+            and fb != target_backend
+            and not (cloud_only and fb == "local_4060")
+        )
 
-        if backend in pushed_kaggle:
-            if fb_allowed and fb != backend and fb not in pushed_kaggle and _has_quota(fb)[0]:
-                backend = fb
-            else:
-                print(f"[DISPATCH] Skip {job['job_id']}: {backend} already pushed in this tick.")
-                continue
+        candidates: list[str] = []
+        if not (cloud_only and target_backend == "local_4060"):
+            candidates.append(target_backend)
+        if fb_allowed:
+            candidates.append(fb)
 
-        q = quotas.setdefault(backend, {"active_sessions": 0, "max_concurrent": 1})
-        ok_q, reason_q = _has_quota(backend)
-        if not ok_q:
-            if fb_allowed and fb != backend and fb not in pushed_kaggle and _has_quota(fb)[0]:
-                backend = fb
-                q = quotas.setdefault(backend, {"active_sessions": 0, "max_concurrent": 1})
-            else:
-                print(f"[DISPATCH] Skip {job['job_id']}: {backend} {reason_q}.")
-                continue
-
-        dispatched = False
-        try:
-            if backend in ("kaggle_t4", "kaggle_tpu"):
-                dispatched = trigger_kaggle(backend)
-                if dispatched:
-                    pushed_kaggle.add(backend)
-            elif backend in ("modal_l4", "modal_a100"):
-                dispatched = trigger_modal(backend, engine=str(cfg.get("engine", "llm")))
-            elif backend == "gh_actions":
-                input_jsonl = str(cfg.get("input_jsonl") or cfg.get("dataset_path") or "").strip()
-                dispatched = trigger_gh_actions(job["job_id"], job["stage"], input_jsonl=input_jsonl)
-            elif backend == "local_4060":
-                if cloud_only:
-                    print(f"[DISPATCH] Skip {job['job_id']}: local_4060 skipped in --cloud-only mode.")
-                    continue
-                dispatched = trigger_local_4060(job["job_id"])
-            else:
-                print(f"[DISPATCH] Skip {job['job_id']}: unsupported backend {backend}.")
-        except Exception as exc:
-            print(f"[DISPATCH] Failed {job['job_id']} on {backend}: {exc}")
+        if not candidates:
+            print(f"[DISPATCH] Skip {job['job_id']}: {target_backend} skipped in --cloud-only mode.")
             continue
 
-        if dispatched:
-            q["active_sessions"] = q.get("active_sessions", 0) + 1
+        attempted = False
+        for backend in candidates:
+            if backend == "kaggle_tpu" and str(cfg.get("model_id") or "").strip() != "smoke-test":
+                print(
+                    f"[DISPATCH] WARNING: Skip {job['job_id']} on kaggle_tpu: "
+                    f"model_id {cfg.get('model_id')!r} is unsupported (smoke-test only)."
+                )
+                continue
+            if backend in pushed_kaggle:
+                print(f"[DISPATCH] Skip {job['job_id']} on {backend}: already pushed in this tick.")
+                if backend == target_backend:
+                    break
+                continue
+            if backend in ("kaggle_t4", "kaggle_tpu"):
+                last_push = _LAST_KAGGLE_PUSH.get(backend)
+                if last_push is not None and (time.monotonic() - last_push) < KAGGLE_PUSH_COOLDOWN_SEC:
+                    print(f"[DISPATCH] Skip {job['job_id']} on {backend}: within push cooldown window.")
+                    if backend == target_backend:
+                        break
+                    continue
+            elif backend in ("modal_l4", "modal_a100"):
+                last_ts = _LAST_TRIGGER_TS.get(backend)
+                if last_ts is not None and (time.monotonic() - last_ts) < TRIGGER_COOLDOWN_SEC:
+                    print(f"[DISPATCH] Skip {job['job_id']} on {backend}: within launch cooldown window.")
+                    if backend == target_backend:
+                        break
+                    continue
+            elif backend == "gh_actions":
+                last_ts = _LAST_TRIGGER_TS.get(f"gh_actions:{job['job_id']}")
+                if last_ts is not None and (time.monotonic() - last_ts) < TRIGGER_COOLDOWN_SEC:
+                    print(f"[DISPATCH] Skip {job['job_id']} on {backend}: within launch cooldown window.")
+                    if backend == target_backend:
+                        break
+                    continue
+            q = quotas.setdefault(backend, {"active_sessions": 0, "max_concurrent": 1})
+            ok_q, reason_q = _has_quota(backend)
+            if not ok_q:
+                print(f"[DISPATCH] Skip {job['job_id']} on {backend}: {reason_q}.")
+                continue
+
+            attempted = True
+            dispatched = False
+            try:
+                if backend in ("kaggle_t4", "kaggle_tpu"):
+                    dispatched = trigger_kaggle(backend)
+                    if dispatched:
+                        pushed_kaggle.add(backend)
+                elif backend in ("modal_l4", "modal_a100"):
+                    dispatched = trigger_modal(backend, engine=str(cfg.get("engine") or "llm"))
+                elif backend == "gh_actions":
+                    input_jsonl = str(cfg.get("input_jsonl") or cfg.get("dataset_path") or "").strip()
+                    dispatched = trigger_gh_actions(job["job_id"], job["stage"], input_jsonl=input_jsonl)
+                elif backend == "local_4060":
+                    dispatched = trigger_local_4060(job["job_id"])
+                else:
+                    print(f"[DISPATCH] Skip {job['job_id']}: unsupported backend {backend}.")
+                    continue
+            except Exception as exc:
+                dispatch_errors += 1
+                print(f"[DISPATCH] Failed {job['job_id']} on {backend}: {exc}")
+                continue
+
+            if dispatched:
+                q["active_sessions"] = (q.get("active_sessions") or 0) + 1
+                break
+
+        if not attempted:
+            continue
+
+    _LAST_DISPATCH_ERRORS = dispatch_errors
+    if dispatch_errors > 0:
+        print(f"[DISPATCH] Summary: {dispatch_errors} dispatch error(s) encountered.")
 
 
 def filter_jobs_by_mode(jobs: list[dict[str, Any]], mode: str) -> list[dict[str, Any]]:
@@ -448,13 +663,17 @@ def watch_loop(hub_url: str, admin_token: str, interval: int = 10, mode: str = "
             print(f"=== AI-HUB LIVE STATUS [MODE: {mode.upper()}] ({time.strftime('%H:%M:%S')}) ===")
             print("\n[QUOTAS]")
             for q in state.get("quotas", []):
-                print(f"  {q['backend']:11s} | active={q['active_sessions']}/{q['max_concurrent']} | sec={q['used_sec']} | cents={q['used_cents']}")
+                print(
+                    f"  {q.get('backend',''):11s} | active={q.get('active_sessions', 0)}/{q.get('max_concurrent', '?')} "
+                    f"| sec={q.get('used_sec', 0)} | cents={q.get('used_cents', 0)}"
+                )
             jobs = filter_jobs_by_mode(state.get("recent_jobs", []), mode)
             print(f"\n[JOBS - {mode.upper()} ({len(jobs)})]")
             for j in jobs[:12]:
                 print(
-                    f"  {j['job_id']:20s} | {j.get('project',''):14s} | {j['stage']:12s} | {j['status']:9s} | "
-                    f"{j['target_backend']:10s} | step={j['current_step']}/{j['max_steps']} | loss={j['best_val_loss']} | eval={j.get('eval_score')}"
+                    f"  {j.get('job_id',''):20s} | {j.get('project',''):14s} | {j.get('stage',''):12s} | {j.get('status',''):9s} | "
+                    f"{j.get('target_backend',''):10s} | step={j.get('current_step', 0)}/{j.get('max_steps', 0)} "
+                    f"| loss={j.get('best_val_loss')} | eval={j.get('eval_score')}"
                 )
         except Exception as exc:
             print(f"[WATCH] Transient error: {exc}")
@@ -471,6 +690,9 @@ def main() -> None:
     parser.add_argument("--export", nargs="?", const="", default=None, help="Export non-smoke jobs for a project (optional project name)")
     parser.add_argument("--format", choices=["md", "csv", "json", "tex"], default="md", help="Export format")
     args = parser.parse_args()
+
+    if args.loop < 0:
+        parser.error("--loop must be >= 0")
 
     hub_url = os.environ.get("AI_HUB_URL", "").strip()
     admin_token = os.environ.get("AI_HUB_ADMIN_TOKEN", "").strip()
@@ -499,6 +721,8 @@ def main() -> None:
             set_windows_keep_awake(False)
     else:
         dispatch_once(hub_url, admin_token, cloud_only=args.cloud_only, min_eval_score=args.min_eval_score)
+        if _LAST_DISPATCH_ERRORS > 0:
+            raise SystemExit(1)
 
 
 if __name__ == "__main__":

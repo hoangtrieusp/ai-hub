@@ -9,3 +9,9 @@ crons = ["*/2 * * * *"]
 binding = "DB"
 database_name = "ai-hub-db"
 database_id = "b0d3dad1-79e7-48e4-9887-36507ac7b4b5"
+
+# Optional R2 checkpoint bucket binding for automatic r2:// garbage collection.
+# Only uncomment after creating the bucket with: wrangler r2 bucket create <YOUR_BUCKET_NAME>
+# [[r2_buckets]]
+# binding = "BUCKET"
+# bucket_name = "<YOUR_BUCKET_NAME>"

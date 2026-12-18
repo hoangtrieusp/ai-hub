@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: 2026 Hoàng Triều <https://github.com/hoangtrieusp>
+# SPDX-License-Identifier: Apache-2.0
+
 from __future__ import annotations
 
 import json
@@ -350,3 +353,78 @@ def test_load_ckpt_opt_sidecar_and_409_reaped(monkeypatch: pytest.MonkeyPatch, t
 
     assert [p for p, _ in recorded if p == "/checkpoints"] == ["/checkpoints"]
     assert not any(p == "/jobs/finish" for p, _ in recorded)
+
+
+def test_zero_step_abort_via_hb_loop(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    import threading
+    import worker_wrapper
+
+    monkeypatch.setenv("AI_HUB_URL", "https://hub.example.internal")
+    monkeypatch.setenv("AI_HUB_WORKER_TOKEN", "w-tok")
+    monkeypatch.setenv("CKPT_TMP_DIR", str(tmp_path))
+    monkeypatch.setenv("ZERO_STEP_TIMEOUT_SEC", "5")
+
+    recorded: list[tuple[str, dict[str, Any]]] = []
+    claim = {
+        "job": {
+            "job_id": "job-zstep",
+            "stage": "train",
+            "config_json": json.dumps({"global_batch_size": 2, "seq_len": 8}),
+            "max_steps": 2,
+        },
+        "latest_checkpoint": None,
+    }
+
+    hb_checked = threading.Event()
+    orig_wait = threading.Event.wait
+    orig_monotonic = time.monotonic
+    base_ts = orig_monotonic()
+    wait_calls = [0]
+    abort_args: list[tuple[Any, ...]] = []
+    real_abort_fn = worker_wrapper._should_abort_zero_step
+
+    def _fake_wait(self: threading.Event, timeout: float | None = None) -> bool:
+        if timeout == 60:
+            wait_calls[0] += 1
+            return wait_calls[0] > 1
+        return orig_wait(self, timeout=timeout)
+
+    def _fake_monotonic() -> float:
+        return base_ts + (10.0 if wait_calls[0] >= 1 else 0.0)
+
+    def _spy_abort(*args: Any, **kwargs: Any) -> bool:
+        abort_args.append(args)
+        try:
+            return real_abort_fn(*args, **kwargs)
+        finally:
+            hb_checked.set()
+
+    def _slow_step(cfg: dict[str, Any], step: int, idxs: list[int]) -> tuple[float, float]:
+        hb_checked.wait(timeout=1.0)
+        return (0.5, 0.2)
+
+    with (
+        patch("worker_wrapper.HubClient.post", side_effect=_make_hub_router(claim, recorded)),
+        patch.object(threading.Event, "wait", _fake_wait),
+        patch("worker_wrapper.time.monotonic", side_effect=_fake_monotonic),
+        patch("worker_wrapper._should_abort_zero_step", side_effect=_spy_abort),
+    ):
+        run_resilient_job(
+            backend="modal_l4",
+            worker_instance_id="w-zstep",
+            train_step_fn=_slow_step,
+            save_ckpt_fn=lambda path, step: path.write_bytes(b"ckpt"),
+            upload_ckpt_fn=lambda local_path, remote_key: f"hf://repo/{remote_key}",
+            dataset_len=10,
+            ckpt_every_steps=1,
+        )
+
+    assert len(abort_args) >= 1, "_should_abort_zero_step was never called by _hb_loop"
+    cur_step_arg, elapsed_arg, timeout_arg = abort_args[0]
+    assert cur_step_arg == 0 and elapsed_arg >= 5.0 and timeout_arg == 5, (
+        f"Expected (current_step=0, elapsed_sec>=5.0, timeout_sec=5), got {abort_args[0]!r}"
+    )
+    finishes = [pl for p, pl in recorded if p == "/jobs/finish"]
+    assert len(finishes) == 1
+    assert finishes[0]["outcome"] == "preempted"
+    assert finishes[0]["error"] == "zero_step_timeout_5s"

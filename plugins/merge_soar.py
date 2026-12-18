@@ -7,6 +7,7 @@ import argparse
 import math
 import os
 import re
+import sys
 import tempfile
 from pathlib import Path
 
@@ -24,6 +25,8 @@ def _trim_and_orthogonalize(tensors: list, weights: list[float], trim_density: f
         if abs(weights[idx]) < 1e-12:
             continue
         t = tensors[idx].float()
+        if not torch.isfinite(t).all():
+            raise ValueError(f"Non-finite tensor detected in adapter index {idx}")
         if flat_basis:
             if trim_density == 0.0:
                 t = torch.zeros_like(t)
@@ -38,13 +41,14 @@ def _trim_and_orthogonalize(tensors: list, weights: list[float], trim_density: f
         vec = t.reshape(-1).clone()
         for b in flat_basis:
             vec = vec - torch.dot(vec, b) * b
-        if not torch.isfinite(t).all():
-            raise ValueError(f"Non-finite tensor detected in adapter index {idx}")
         norm = torch.linalg.vector_norm(vec)
-        if torch.isfinite(norm) and norm > 1e-12:
+        if not torch.isfinite(norm):
+            raise ValueError(f"Non-finite orthogonalized norm in adapter index {idx}")
+        if norm > 1e-12:
             flat_basis.append(vec / norm)
-        if torch.isfinite(norm):
-            acc = acc + vec.reshape(t.shape) * weights[idx]
+        acc = acc + vec.reshape(t.shape) * weights[idx]
+    if not torch.isfinite(acc).all():
+        raise ValueError("Non-finite accumulated tensor after orthogonal merge")
     return acc
 
 
@@ -94,6 +98,12 @@ def orthogonal_merge_safetensors(
         for k in keys:
             if sd[k].shape != loaded[0][k].shape:
                 raise ValueError(f"Shape mismatch on key {k}: {sd[k].shape} != {loaded[0][k].shape}")
+            if sd[k].dtype != loaded[0][k].dtype:
+                print(
+                    f"[merge_soar] Warning: dtype mismatch on key {k}: {sd[k].dtype} (adapter {adapter_paths[idx]}) != {loaded[0][k].dtype} (adapter {adapter_paths[0]})",
+                    file=sys.stderr,
+                    flush=True,
+                )
 
     merged: dict[str, torch.Tensor] = {}
     handled: set[str] = set()
@@ -123,8 +133,14 @@ def orthogonal_merge_safetensors(
             a_new = torch.zeros_like(loaded[0][k], dtype=torch.float32)
             b_new[:, :r_eff] = u[:, :r_eff] * sqrt_s.unsqueeze(0)
             a_new[:r_eff, :] = sqrt_s.unsqueeze(1) * vh[:r_eff, :]
-            merged[b_key] = b_new.to(loaded[0][b_key].dtype).contiguous()
-            merged[k] = a_new.to(loaded[0][k].dtype).contiguous()
+            out_b = b_new.to(loaded[0][b_key].dtype).contiguous()
+            out_a = a_new.to(loaded[0][k].dtype).contiguous()
+            if not torch.isfinite(out_b).all():
+                raise ValueError(f"Non-finite merged tensor after cast on key {b_key} (dtype={out_b.dtype})")
+            if not torch.isfinite(out_a).all():
+                raise ValueError(f"Non-finite merged tensor after cast on key {k} (dtype={out_a.dtype})")
+            merged[b_key] = out_b
+            merged[k] = out_a
             handled.add(k)
             handled.add(b_key)
             continue
@@ -149,7 +165,10 @@ def orthogonal_merge_safetensors(
             continue
 
         acc = _trim_and_orthogonalize([sd[k] for sd in loaded], w, trim_density)
-        merged[k] = acc.to(loaded[0][k].dtype).contiguous()
+        out_t = acc.to(loaded[0][k].dtype).contiguous()
+        if not torch.isfinite(out_t).all():
+            raise ValueError(f"Non-finite merged tensor after cast on key {k} (dtype={out_t.dtype})")
+        merged[k] = out_t
         handled.add(k)
 
     output_path = Path(output_path)

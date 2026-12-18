@@ -6,8 +6,11 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
+import sys
 import tempfile
 import urllib.error
+import urllib.parse
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -25,12 +28,30 @@ except ImportError:
 REPO_ROOT = Path(__file__).resolve().parent
 load_dotenv(REPO_ROOT / ".env")
 
-from dispatch import dispatch_once
-
-
 _SKIP_DIRS = {"__pycache__", ".git", ".venv", "venv", ".mypy_cache", ".pytest_cache", "node_modules"}
-_SKIP_FILES = {".env", ".env.local", ".DS_Store"}
+_SKIP_FILES = {".env", ".env.local", ".DS_Store", "credentials.json", ".netrc"}
+_SKIP_SUFFIXES = {".pem", ".key"}
+_VALID_FALLBACKS = {"modal_l4", "modal_a100", "kaggle_t4", "local_4060", "none", ""}
 _MAX_BUNDLE_BYTES = 500 * 1024 * 1024
+_SAFE_ID_RE = re.compile(r"^[a-zA-Z0-9._-]{1,64}$")
+
+
+def _validate_job_id(job_id: str) -> None:
+    if not _SAFE_ID_RE.match(job_id) or job_id in (".", "..") or ".." in job_id:
+        raise ValueError(f"Invalid job_id: {job_id!r}")
+
+
+def _validate_hub_url(url: str) -> str:
+    cleaned = url.strip().rstrip("/")
+    parsed = urllib.parse.urlparse(cleaned)
+    if parsed.username or parsed.password:
+        raise ValueError(f"AI_HUB_URL must not contain credentials: {url!r}")
+    is_local_http = parsed.scheme == "http" and parsed.hostname in ("localhost", "127.0.0.1", "::1")
+    if parsed.scheme != "https" and not is_local_http:
+        raise ValueError(f"AI_HUB_URL must use https:// (or localhost http://): {url!r}")
+    if not parsed.hostname:
+        raise ValueError(f"Invalid AI_HUB_URL: {url!r}")
+    return cleaned
 
 
 def _require_env(name: str) -> str:
@@ -44,10 +65,18 @@ def _zip_dir(src_dir: Path, dest_zip: Path, max_bytes: int = _MAX_BUNDLE_BYTES) 
     total_bytes = 0
     with zipfile.ZipFile(dest_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         for p in sorted(src_dir.rglob("*")):
-            if p.is_symlink() or not p.is_file():
+            if p.is_symlink():
+                print(f"[SUBMIT] WARNING: Skipping symlink in bundle: {p}", file=sys.stderr, flush=True)
+                continue
+            if not p.is_file():
                 continue
             rel = p.relative_to(src_dir)
-            if any(part in _SKIP_DIRS for part in rel.parts) or p.name in _SKIP_FILES or p.name.startswith(".env."):
+            if (
+                any(part in _SKIP_DIRS for part in rel.parts)
+                or p.name in _SKIP_FILES
+                or p.name.startswith(".env.")
+                or p.suffix.lower() in _SKIP_SUFFIXES
+            ):
                 continue
             size = p.stat().st_size
             total_bytes += size
@@ -84,13 +113,46 @@ def submit_job(
     fallback_backend: str = "",
     auto_dispatch: bool = True,
 ) -> dict:
+    _validate_job_id(job_id)
+    if max_steps <= 0:
+        raise ValueError(f"max_steps must be > 0, got {max_steps}")
+    fb = (fallback_backend or "").strip()
+    if fb not in _VALID_FALLBACKS:
+        raise ValueError(f"Invalid fallback backend {fallback_backend!r}; expected one of {sorted(_VALID_FALLBACKS)}")
+    if not entrypoint or not all(str(a).strip() for a in entrypoint):
+        raise ValueError("entrypoint must be a non-empty command")
+    if not bundle.exists():
+        raise FileNotFoundError(f"Bundle path does not exist: {bundle}")
+    if not bundle.is_dir() and not zipfile.is_zipfile(bundle):
+        raise ValueError(f"Bundle file is not a valid readable .zip archive: {bundle}")
+
     if HfApi is None:
         raise RuntimeError("Install huggingface_hub to use submit_vision.py")
 
     hf_repo = _require_env("HF_CKPT_REPO")
     hf_token = _require_env("HF_TOKEN")
-    hub_url = _require_env("AI_HUB_URL").rstrip("/")
+    hub_url = _validate_hub_url(_require_env("AI_HUB_URL"))
     admin_token = _require_env("AI_HUB_ADMIN_TOKEN")
+
+    # Best-effort preflight check to avoid overwriting an existing bundle if job_id already exists
+    check_req = urllib.request.Request(
+        f"{hub_url}/jobs/{urllib.parse.quote(job_id, safe='')}",
+        headers={
+            "Authorization": f"Bearer {admin_token}",
+            "User-Agent": "AI-Hub-Submit/2.0",
+        },
+        method="GET",
+    )
+    try:
+        with urllib.request.urlopen(check_req, timeout=10) as check_resp:
+            if check_resp.status == 200:
+                raise RuntimeError(f"Job {job_id!r} already exists on {hub_url}; aborting before bundle upload")
+    except urllib.error.HTTPError as exc:
+        if exc.code in (401, 403):
+            body = exc.read().decode("utf-8", errors="replace")[:500]
+            raise RuntimeError(f"Preflight auth failed (HTTP {exc.code}) on {hub_url}: {body}") from exc
+    except urllib.error.URLError:
+        pass
 
     bundle_hf_path = f"bundles/{job_id}.zip"
     if bundle.is_dir():
@@ -105,6 +167,11 @@ def submit_job(
                 commit_message=f"bundle {job_id}",
             )
     else:
+        bundle_size = bundle.stat().st_size
+        if bundle_size > _MAX_BUNDLE_BYTES:
+            raise ValueError(
+                f"Bundle exceeds max size limit ({_MAX_BUNDLE_BYTES // (1024 * 1024)} MB): {bundle}"
+            )
         HfApi(token=hf_token).upload_file(
             path_or_fileobj=str(bundle),
             path_in_repo=bundle_hf_path,
@@ -129,7 +196,7 @@ def submit_job(
         "project": project,
         "stage": stage,
         "target_backend": backend,
-        "fallback_backend": fallback_backend or None,
+        "fallback_backend": None if fb in ("", "none") else fb,
         "max_steps": max_steps,
         "config": config,
     }
@@ -153,25 +220,32 @@ def submit_job(
     print(f"[SUBMIT] Enqueued job {job_id} on {backend}: {res}", flush=True)
 
     if auto_dispatch:
+        from dispatch import dispatch_once
         print(f"[SUBMIT] Dispatching {job_id}...", flush=True)
         dispatch_once(hub_url, admin_token)
     return res
 
 
 def download_artifacts(job_id: str, dest: Path) -> Path:
+    _validate_job_id(job_id)
+    dest_root = dest.resolve()
+    out = (dest_root / "runs" / job_id).resolve()
+    if not out.is_relative_to(dest_root):
+        raise ValueError(f"Artifact path escapes dest: {out}")
     if snapshot_download is None:
         raise RuntimeError("Install huggingface_hub to use submit_vision.py")
     hf_repo = _require_env("HF_CKPT_REPO")
     hf_token = _require_env("HF_TOKEN")
-    dest.mkdir(parents=True, exist_ok=True)
+    dest_root.mkdir(parents=True, exist_ok=True)
     snapshot_download(
         repo_id=hf_repo,
         repo_type="model",
         token=hf_token,
         allow_patterns=f"runs/{job_id}/**",
-        local_dir=str(dest),
+        local_dir=str(dest_root),
     )
-    out = dest / "runs" / job_id
+    if not out.exists() or not any(p.is_file() for p in out.rglob("*")):
+        raise RuntimeError(f"No artifacts matched runs/{job_id}/** in {hf_repo}")
     print(f"[DOWNLOAD] Saved artifacts to {out}", flush=True)
     return out
 
@@ -184,7 +258,7 @@ def main() -> None:
     p_sub.add_argument("--job-id", required=True)
     p_sub.add_argument("--project", default="hntrack")
     p_sub.add_argument("--backend", default="modal_a100", choices=["modal_a100", "modal_l4"])
-    p_sub.add_argument("--fallback", default="modal_l4")
+    p_sub.add_argument("--fallback", default=None)
     p_sub.add_argument("--bundle", required=True, help="Local directory or .zip file")
     p_sub.add_argument("--entrypoint", nargs="+", required=True)
     p_sub.add_argument("--stage", default="train")
@@ -213,7 +287,11 @@ def main() -> None:
             metric_file=args.metric_file,
             metric_key=args.metric_key,
             extra_env=_parse_extra_env(args.env),
-            fallback_backend=args.fallback,
+            fallback_backend=(
+                ""
+                if args.fallback is None
+                else ("" if args.fallback == args.backend else args.fallback)
+            ),
             auto_dispatch=not args.no_dispatch,
         )
     elif args.cmd == "download":
