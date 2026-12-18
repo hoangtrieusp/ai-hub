@@ -21,9 +21,21 @@ from engines.train_unsloth import run_qlora_worker
 
 
 def _ensure_env(name: str, secret: bool = True) -> None:
-    if (os.environ.get(name) or "").strip():
+    existing = (os.environ.get(name) or "").strip()
+    if existing:
+        os.environ[name] = existing
         return
-    if not sys.stdin.isatty():
+    # P1-37: Prefer Google Colab userdata secrets when available.
+    try:
+        from google.colab import userdata  # type: ignore[import-not-found]
+        colab_val = (userdata.get(name) or "").strip()
+        if colab_val:
+            os.environ[name] = colab_val
+            return
+    except Exception:
+        pass
+    is_interactive = sys.stdin.isatty() or ("ipykernel" in sys.modules)
+    if not is_interactive:
         raise RuntimeError(f"Missing required environment variable in non-interactive mode: {name}")
     try:
         val = (getpass.getpass(f"Enter {name}: ") if secret else input(f"Enter {name}: ")).strip()
@@ -60,7 +72,8 @@ def main() -> None:
     _ensure_env("HF_CKPT_REPO", secret=False)
     _log_gpu_status()
     validate_worker_env()
-    run_qlora_worker(backend="molab_96g", max_wall_seconds=parse_wall_seconds(41400))
+    # P2-23: Clamp wall clock below MoLab/Colab 12h (43200s) session limit.
+    run_qlora_worker(backend="molab_96g", max_wall_seconds=min(parse_wall_seconds(41400), 42600))
 
 
 if __name__ == "__main__":

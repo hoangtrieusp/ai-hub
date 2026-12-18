@@ -9,6 +9,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
 COMMENT_PREFIXES: dict[str, str] = {
     ".py": "#",
     ".ts": "//",
@@ -28,20 +30,21 @@ HEADER_SCAN_LINES = 10
 def get_tracked_files() -> list[Path]:
     result = subprocess.run(
         ["git", "ls-files", "-z"],
+        cwd=str(REPO_ROOT),
         check=True,
         capture_output=True,
         text=True,
         encoding="utf-8",
     )
-    return [Path(p) for p in result.stdout.split("\0") if p]
+    return [REPO_ROOT / p for p in result.stdout.split("\0") if p]
 
 
 def check_file_header(path: Path, prefix: str) -> list[str]:
     try:
-        with path.open("r", encoding="utf-8") as fh:
+        with path.open("r", encoding="utf-8-sig") as fh:
             lines = [fh.readline().rstrip("\r\n") for _ in range(HEADER_SCAN_LINES)]
-    except OSError as exc:
-        return [f"{path}: unable to read file ({exc})"]
+    except (OSError, UnicodeDecodeError) as exc:
+        return [f"{path}: unable to read file as UTF-8 ({exc})"]
 
     stripped_comments: list[str] = []
     for line in lines:
@@ -59,7 +62,7 @@ def check_file_header(path: Path, prefix: str) -> list[str]:
 def main() -> int:
     failures: list[str] = []
     for root_file in REQUIRED_ROOT_FILES:
-        if not Path(root_file).is_file():
+        if not (REPO_ROOT / root_file).is_file():
             failures.append(f"{root_file}: required legal/attribution file is missing")
 
     checked_count = 0

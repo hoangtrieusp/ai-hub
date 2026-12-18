@@ -3,10 +3,15 @@
 
 from __future__ import annotations
 
+import json
+import os
 import sys
 import time
+from pathlib import Path
 
 import modal
+
+_REPO_ROOT = Path(__file__).resolve().parent
 
 app = modal.App("ai-hub-worker")
 
@@ -28,9 +33,9 @@ image = (
         "PYTHONUNBUFFERED": "1",
         "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
     })
-    .add_local_file("worker_wrapper.py", "/root/worker_wrapper.py")
-    .add_local_dir("engines", "/root/engines")
-    .add_local_dir("plugins", "/root/plugins")
+    .add_local_file(str(_REPO_ROOT / "worker_wrapper.py"), "/root/worker_wrapper.py")
+    .add_local_dir(str(_REPO_ROOT / "engines"), "/root/engines")
+    .add_local_dir(str(_REPO_ROOT / "plugins"), "/root/plugins")
 )
 
 prefetch_image = (
@@ -42,6 +47,15 @@ prefetch_image = (
         "PYTHONUNBUFFERED": "1",
     })
 )
+
+_ENV_KEYS_TO_STRIP = ("AI_HUB_URL", "AI_HUB_WORKER_TOKEN", "HF_TOKEN", "HF_CKPT_REPO")
+
+
+def _strip_worker_env() -> None:
+    for key in _ENV_KEYS_TO_STRIP:
+        val = os.environ.get(key)
+        if val is not None:
+            os.environ[key] = val.strip()
 
 
 @app.function(
@@ -59,15 +73,15 @@ def prefetch_hf(
     ignore_patterns: list[str] | None = None,
 ) -> str:
     """CPU-only Hugging Face cache pre-warm into Modal persistent Volume."""
-    import os
     from huggingface_hub import constants as hf_constants, snapshot_download
 
+    started_ts = time.monotonic()
+    # P1-38: Do NOT include LocalEntryNotFoundError in permanent_errors so retry + hf_transfer fallback runs.
     try:
-        from huggingface_hub.errors import LocalEntryNotFoundError, RevisionNotFoundError
+        from huggingface_hub.errors import RevisionNotFoundError
         permanent_errors: tuple[type[BaseException], ...] = (
             ValueError,
             RevisionNotFoundError,
-            LocalEntryNotFoundError,
         )
     except ImportError:
         permanent_errors = (ValueError,)
@@ -104,7 +118,9 @@ def prefetch_hf(
             except Exception as exc:
                 last_exc = exc
                 status = getattr(getattr(exc, "response", None), "status_code", None)
-                if isinstance(exc, permanent_errors) or status in (400, 401, 403, 404, 422, 451):
+                # P1-96: JSONDecodeError and UnicodeDecodeError inherit from ValueError; treat them as transient.
+                is_transient_decode = isinstance(exc, (json.JSONDecodeError, UnicodeDecodeError))
+                if (not is_transient_decode and isinstance(exc, permanent_errors)) or status in (400, 401, 403, 404, 422, 451):
                     break
                 if attempt < 3:
                     time.sleep(min(30, 2 ** attempt))
@@ -116,6 +132,8 @@ def prefetch_hf(
         _failed = True
         raise
     finally:
+        elapsed_sec = max(1, int(time.monotonic() - started_ts))
+        print(f"[modal_worker] prefetch_hf({repo_id}) elapsed_sec={elapsed_sec}", flush=True)
         if orig_hf_transfer is None:
             os.environ.pop("HF_HUB_ENABLE_HF_TRANSFER", None)
         else:
@@ -130,24 +148,30 @@ def prefetch_hf(
                 raise RuntimeError(f"hf_cache.commit failed: {exc}") from exc
 
 
-def _run_backend(backend: str) -> None:
+def _run_backend(backend: str, max_wall_cap: int, job_id: str | None = None) -> None:
+    started_ts = time.monotonic()
     if "/root" not in sys.path:
         sys.path.insert(0, "/root")
+    _strip_worker_env()
     try:
         hf_cache.reload()
     except Exception as exc:
         print(f"[modal_worker] hf_cache.reload warning: {exc}", file=sys.stderr, flush=True)
     from worker_wrapper import parse_wall_seconds, validate_worker_env
     from engines.train_unsloth import run_qlora_worker
+
     _failed = False
     try:
         validate_worker_env()
-        max_wall = min(parse_wall_seconds(82800), 85800)
-        run_qlora_worker(backend=backend, max_wall_seconds=max_wall)
+        default_wall = min(max_wall_cap, 13800 if backend == "modal_a100" else 42000)
+        max_wall = min(parse_wall_seconds(default_wall), max_wall_cap)
+        run_qlora_worker(backend=backend, max_wall_seconds=max_wall, job_id=job_id)
     except BaseException:
         _failed = True
         raise
     finally:
+        elapsed_sec = max(1, int(time.monotonic() - started_ts))
+        print(f"[modal_worker] {backend} container_elapsed_sec={elapsed_sec} job_id={job_id or 'auto'}", flush=True)
         try:
             hf_cache.commit()
         except Exception as exc:
@@ -161,22 +185,23 @@ def _run_backend(backend: str) -> None:
     gpu="L4",
     cpu=4.0,
     memory=32768,
-    timeout=86400,
+    timeout=43200,
     secrets=[modal.Secret.from_name("ai-hub-secrets")],
     volumes={"/root/.cache/huggingface": hf_cache},
 )
-def run_l4() -> None:
-    _run_backend("modal_l4")
+def run_l4(job_id: str | None = None) -> None:
+    _run_backend("modal_l4", max_wall_cap=42600, job_id=job_id)
 
 
+# P0-18: Cap A100 container timeout to 4h (14400s) so a hung container can never blow the monthly budget pool.
 @app.function(
     image=image,
     gpu="A100-40GB",
     cpu=8.0,
     memory=65536,
-    timeout=86400,
+    timeout=14400,
     secrets=[modal.Secret.from_name("ai-hub-secrets")],
     volumes={"/root/.cache/huggingface": hf_cache},
 )
-def run_a100() -> None:
-    _run_backend("modal_a100")
+def run_a100(job_id: str | None = None) -> None:
+    _run_backend("modal_a100", max_wall_cap=13800, job_id=job_id)

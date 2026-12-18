@@ -17,6 +17,12 @@ def _trim_and_orthogonalize(tensors: list, weights: list[float], trim_density: f
 
     if not tensors:
         raise ValueError("tensors must not be empty")
+    if isinstance(trim_density, bool) or not isinstance(trim_density, (int, float)) or not math.isfinite(trim_density) or not (0.0 <= trim_density <= 1.0):
+        raise ValueError("trim_density must be a finite number in [0.0, 1.0]")
+    if len(weights) != len(tensors):
+        raise ValueError(f"weights length ({len(weights)}) must match tensors ({len(tensors)})")
+    if any(isinstance(x, bool) or not isinstance(x, (int, float)) or not math.isfinite(x) for x in weights):
+        raise ValueError("all weights must be finite numbers")
 
     acc = torch.zeros_like(tensors[0].float())
     flat_basis: list = []
@@ -32,19 +38,23 @@ def _trim_and_orthogonalize(tensors: list, weights: list[float], trim_density: f
                 t = torch.zeros_like(t)
             elif trim_density < 1.0:
                 flat_abs = t.abs().reshape(-1)
-                if flat_abs.numel() > 1_000_000:
-                    step_s = max(1, flat_abs.numel() // 1_000_000)
-                    flat_abs = flat_abs[::step_s]
-                thresh = torch.quantile(flat_abs, 1.0 - trim_density)
-                t = torch.where(t.abs() >= thresh, t, torch.zeros_like(t))
+                if flat_abs.numel() > 0:
+                    if flat_abs.numel() > 1_000_000:
+                        step_s = max(1, flat_abs.numel() // 1_000_000)
+                        flat_abs = flat_abs[::step_s]
+                    thresh = torch.quantile(flat_abs, 1.0 - trim_density)
+                    t = torch.where(t.abs() >= thresh, t, torch.zeros_like(t))
 
         vec = t.reshape(-1).clone()
-        for b in flat_basis:
-            vec = vec - torch.dot(vec, b) * b
+        orig_norm = torch.linalg.vector_norm(vec)
+        # 2-pass Modified Gram-Schmidt (DGKS re-orthogonalization) to prevent float32 loss of orthogonality.
+        for _ in range(2):
+            for b in flat_basis:
+                vec = vec - torch.dot(vec, b) * b
         norm = torch.linalg.vector_norm(vec)
         if not torch.isfinite(norm):
             raise ValueError(f"Non-finite orthogonalized norm in adapter index {idx}")
-        if norm > 1e-12:
+        if idx + 1 < len(tensors) and norm > max(1e-12, 1e-5 * orig_norm.item()):
             flat_basis.append(vec / norm)
         acc = acc + vec.reshape(t.shape) * weights[idx]
     if not torch.isfinite(acc).all():
@@ -79,15 +89,15 @@ def orthogonal_merge_safetensors(
 
     if not adapter_paths:
         raise ValueError("adapter_paths must not be empty")
-    if not math.isfinite(trim_density) or not (0.0 <= trim_density <= 1.0):
+    if isinstance(trim_density, bool) or not isinstance(trim_density, (int, float)) or not math.isfinite(trim_density) or not (0.0 <= trim_density <= 1.0):
         raise ValueError("trim_density must be a finite value in [0.0, 1.0]")
     w = weights if weights is not None else [1.0 / len(adapter_paths)] * len(adapter_paths)
     if len(w) != len(adapter_paths):
         raise ValueError(f"weights length ({len(w)}) must match adapter_paths ({len(adapter_paths)})")
-    if not all(math.isfinite(x) for x in w):
-        raise ValueError("all weights must be finite")
-    if abs(sum(w)) < 1e-12:
-        raise ValueError("sum of weights must be non-zero")
+    if any(isinstance(x, bool) or not isinstance(x, (int, float)) or not math.isfinite(x) for x in w):
+        raise ValueError("all weights must be finite numbers")
+    if not any(abs(x) >= 1e-12 for x in w):
+        raise ValueError("at least one weight must be non-zero")
 
     loaded = [load_file(str(p)) for p in adapter_paths]
     keys = sorted(loaded[0].keys())
@@ -98,6 +108,11 @@ def orthogonal_merge_safetensors(
         for k in keys:
             if sd[k].shape != loaded[0][k].shape:
                 raise ValueError(f"Shape mismatch on key {k}: {sd[k].shape} != {loaded[0][k].shape}")
+            if sd[k].is_floating_point() != loaded[0][k].is_floating_point():
+                raise ValueError(
+                    f"Floating/non-floating dtype mismatch on key {k}: "
+                    f"{sd[k].dtype} (adapter {adapter_paths[idx]}) vs {loaded[0][k].dtype} (adapter {adapter_paths[0]})"
+                )
             if sd[k].dtype != loaded[0][k].dtype:
                 print(
                     f"[merge_soar] Warning: dtype mismatch on key {k}: {sd[k].dtype} (adapter {adapter_paths[idx]}) != {loaded[0][k].dtype} (adapter {adapter_paths[0]})",
@@ -126,13 +141,18 @@ def orthogonal_merge_safetensors(
             rank = loaded[0][k].shape[0]
             deltas = [sd[b_key].float() @ sd[k].float() for sd in loaded]
             merged_delta = _trim_and_orthogonalize(deltas, w, trim_density)
-            u, s, vh = torch.linalg.svd(merged_delta, full_matrices=False)
-            r_eff = min(rank, s.shape[0])
-            sqrt_s = torch.sqrt(torch.clamp(s[:r_eff], min=0.0))
             b_new = torch.zeros_like(loaded[0][b_key], dtype=torch.float32)
             a_new = torch.zeros_like(loaded[0][k], dtype=torch.float32)
-            b_new[:, :r_eff] = u[:, :r_eff] * sqrt_s.unsqueeze(0)
-            a_new[:r_eff, :] = sqrt_s.unsqueeze(1) * vh[:r_eff, :]
+            if torch.any(merged_delta != 0):
+                try:
+                    u, s, vh = torch.linalg.svd(merged_delta, full_matrices=False)
+                except torch.linalg.LinAlgError:
+                    u, s, vh = torch.linalg.svd(merged_delta.double(), full_matrices=False)
+                    u, s, vh = u.float(), s.float(), vh.float()
+                r_eff = min(rank, s.shape[0])
+                sqrt_s = torch.sqrt(torch.clamp(s[:r_eff], min=0.0))
+                b_new[:, :r_eff] = u[:, :r_eff] * sqrt_s.unsqueeze(0)
+                a_new[:r_eff, :] = sqrt_s.unsqueeze(1) * vh[:r_eff, :]
             out_b = b_new.to(loaded[0][b_key].dtype).contiguous()
             out_a = a_new.to(loaded[0][k].dtype).contiguous()
             if not torch.isfinite(out_b).all():

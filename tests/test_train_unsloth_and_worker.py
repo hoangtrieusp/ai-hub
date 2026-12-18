@@ -426,5 +426,5 @@ def test_zero_step_abort_via_hb_loop(monkeypatch: pytest.MonkeyPatch, tmp_path: 
     )
     finishes = [pl for p, pl in recorded if p == "/jobs/finish"]
     assert len(finishes) == 1
-    assert finishes[0]["outcome"] == "preempted"
+    assert finishes[0]["outcome"] == "failed"
     assert finishes[0]["error"] == "zero_step_timeout_5s"

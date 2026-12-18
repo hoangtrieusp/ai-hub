@@ -10,11 +10,34 @@ export interface Env {
   ALERT_WEBHOOK_SECRET?: string;
 }
 
-const SAFE_ID_RE = /^[a-zA-Z0-9._-]{1,64}$/;
+const SAFE_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
 const VALID_CKPT_TYPES = new Set(["lora_only", "full_state", "dataset", "merged", "gguf", "control_vector", "eval"]);
+const MAX_PREEMPTS = 20;
+const BUDGET_RESERVE_CENTS_PER_SESSION = 10;
+const MAX_ACE_MEMORY_ROWS = 500;
+const MAX_CONFIG_JSON_BYTES = 32_768;
+const MAX_ALERT_BODY_BYTES = 4096;
 
-function isSafeId(val: string): boolean {
-  return SAFE_ID_RE.test(val) && val !== "." && !val.includes("..");
+const VISION_VALID_STAGES = new Set(["train", "eval", "proxy_search"]);
+const VISION_BLOCKED_BACKENDS = new Set(["kaggle_t4", "local_4060"]);
+
+function isSafeId(val: unknown): val is string {
+  return typeof val === "string" && SAFE_ID_RE.test(val) && !val.includes("..");
+}
+
+function redactSecrets(input: string): string {
+  return input
+    .replace(/\b(Bearer\s+)[A-Za-z0-9._~+/=-]+/gi, "$1[REDACTED]")
+    .replace(/\bhf_[A-Za-z0-9]{8,}\b/g, "hf_[REDACTED]")
+    .replace(/\bgsk_[A-Za-z0-9_-]{8,}\b/g, "gsk_[REDACTED]")
+    .replace(/\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{16,}\b/g, "[REDACTED_GH_TOKEN]")
+    .replace(/\bgithub_pat_[A-Za-z0-9_]{20,}\b/g, "[REDACTED_GH_TOKEN]")
+    .replace(/\bsk-[A-Za-z0-9_-]{16,}\b/g, "sk-[REDACTED]")
+    .replace(/(https?:\/\/)([^:@\s/]+:[^@\s/]+)@/gi, "$1[REDACTED]@")
+    .replace(
+      /([?&;\s"'(](?:access_token|api_?key|token|key|secret|password|auth)\s*[:=]\s*)([^\s&"',;}\])]+)/gi,
+      "$1[REDACTED]"
+    );
 }
 
 function safeFiniteReal(val: unknown): number | null {
@@ -46,8 +69,11 @@ function texEsc(v: unknown): string {
     "#": "\\#",
     "$": "\\$",
   };
-  return String(v ?? "-").replace(/[\\{}^~_%&#$]/g, (c) => map[c] ?? c);
+  return String(v ?? "-")
+    .replace(/\r\n|\r|\n/g, " ")
+    .replace(/[\\{}^~_%&#$]/g, (c) => map[c] ?? c);
 }
+
 const SHA256_RE = /^[a-f0-9]{64}$/i;
 const VALID_STAGES = new Set(["data_prep", "proxy_search", "train", "eval", "merge", "steer"]);
 const VALID_BACKENDS = new Set([
@@ -184,10 +210,15 @@ async function readJsonObject(
 
 function sanitizeUntrusted(input: unknown, maxLen = 300): string {
   const raw = String(input ?? "");
-  return raw
-    .replace(/\x1b\[[0-9;]*m/g, "")
-    .replace(/[\r\n\t]+/g, " ")
-    .replace(/[<>]/g, "")
+  return redactSecrets(
+    raw
+      .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "")
+      .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "")
+      .replace(/\x1b[@-Z\\-_]/g, "")
+      .replace(/[\r\n\t]+/g, " ")
+      .replace(/[\x00-\x1f\x7f-\x9f]/g, "")
+      .replace(/[<>]/g, "")
+  )
     .trim()
     .slice(0, maxLen);
 }
@@ -200,16 +231,85 @@ function isPlainObject(v: unknown): v is Record<string, unknown> {
   return true;
 }
 
+function parseStrictInt(val: unknown, min: number, max: number): number | null {
+  if (
+    val === null ||
+    val === undefined ||
+    typeof val === "boolean" ||
+    Array.isArray(val) ||
+    (typeof val === "string" && val.trim() === "")
+  ) {
+    return null;
+  }
+  const n = Number(val);
+  if (!Number.isFinite(n)) return null;
+  const floored = Math.floor(n);
+  if (floored < min || floored > max) return null;
+  return floored;
+}
+
 function safeInt(val: unknown, fallback: number, min: number, max: number): number {
-  if (val === null || val === undefined || typeof val === "boolean" || Array.isArray(val) || (typeof val === "string" && val.trim() === "")) {
+  const parsed = parseStrictInt(val, min, max);
+  return parsed === null ? fallback : parsed;
+}
+
+function clampSeed(val: unknown, fallback = 42): number {
+  if (
+    val === null ||
+    val === undefined ||
+    typeof val === "boolean" ||
+    Array.isArray(val) ||
+    (typeof val === "string" && val.trim() === "")
+  ) {
     return fallback;
   }
   const n = Number(val);
   if (!Number.isFinite(n)) return fallback;
-  return Math.min(max, Math.max(min, Math.floor(n)));
+  return (Math.trunc(n) & 0x7fffffff) >>> 0;
+}
+
+function estimateBackendCents(backend: string | null, elapsedSec: number): number {
+  if (!backend || elapsedSec <= 0) return 0;
+  if (backend === "modal_a100") return Math.ceil((elapsedSec * 6) / 60);
+  if (backend === "modal_l4") return Math.ceil((elapsedSec * 2) / 60);
+  return 0;
 }
 
 const VALID_OUTCOMES = new Set(["completed", "cancelled", "paused", "pruned", "preempted", "failed"]);
+
+async function readBoundedText(resp: Response, maxBytes = MAX_ALERT_BODY_BYTES): Promise<string> {
+  if (!resp.body) {
+    return (await resp.text().catch(() => "")).slice(0, maxBytes);
+  }
+  const reader = resp.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (total < maxBytes) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        const remaining = maxBytes - total;
+        const slice = value.byteLength > remaining ? value.subarray(0, remaining) : value;
+        chunks.push(slice);
+        total += slice.byteLength;
+        if (total >= maxBytes) {
+          await reader.cancel().catch(() => {});
+          break;
+        }
+      }
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const c of chunks) {
+    merged.set(c, offset);
+    offset += c.byteLength;
+  }
+  return new TextDecoder().decode(merged);
+}
 
 async function sendGeminiAlert(
   env: Env,
@@ -224,29 +324,60 @@ async function sendGeminiAlert(
     console.error("sendGeminiAlert rejected: ALERT_WEBHOOK_URL must use https://");
     return;
   }
-  try {
-    const resp = await fetch(env.ALERT_WEBHOOK_URL, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        secret: env.ALERT_WEBHOOK_SECRET,
-        subject: `[AI-HUB] ${sanitizeUntrusted(eventTitle, 80)}`,
-        timestamp: new Date().toISOString(),
-        data: details,
-      }),
-      signal: AbortSignal.timeout(10000),
-    });
-    const bodyText = await resp.text().catch(() => "");
-    if (!resp.ok || /Forbidden|Busy|Rate Limited|Email Error|Quota Reserved|Bad Request|Payload Too Large/i.test(bodyText)) {
-      console.error(
-        `sendGeminiAlert delivery failure: status=${resp.status} body=${sanitizeUntrusted(bodyText.slice(0, 200), 200)}`
-      );
+  const safeDetails: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(details)) {
+    safeDetails[k] = typeof v === "string" ? sanitizeUntrusted(v, 300) : v;
+  }
+  const payload = JSON.stringify({
+    secret: env.ALERT_WEBHOOK_SECRET,
+    subject: `[AI-HUB] ${sanitizeUntrusted(eventTitle, 80)}`,
+    timestamp: new Date().toISOString(),
+    data: safeDetails,
+  });
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const resp = await fetch(env.ALERT_WEBHOOK_URL, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: payload,
+        redirect: "manual",
+        signal: AbortSignal.timeout(8000),
+      });
+      if (resp.status >= 300 && resp.status < 400) {
+        console.error(`sendGeminiAlert rejected redirect status=${resp.status}`);
+        return;
+      }
+      const contentType = (resp.headers.get("Content-Type") ?? "").toLowerCase();
+      const bodyText = await readBoundedText(resp, MAX_ALERT_BODY_BYTES);
+      const isHtml =
+        contentType.includes("text/html") ||
+        /^\s*<!doctype\s+html/i.test(bodyText) ||
+        /<html[\s>]/i.test(bodyText);
+      const isBusyRetry = /Busy\s*-\s*Retry/i.test(bodyText) || resp.status === 429 || resp.status === 503;
+
+      if (isBusyRetry && attempt === 0) {
+        await new Promise((r) => setTimeout(r, 1000));
+        continue;
+      }
+      if (
+        !resp.ok ||
+        isHtml ||
+        /Forbidden|Busy|Rate Limited|Email Error|Quota Reserved|Bad Request|Payload Too Large/i.test(bodyText)
+      ) {
+        console.error(
+          `sendGeminiAlert delivery failure: status=${resp.status} html=${isHtml} body=${sanitizeUntrusted(bodyText.slice(0, 200), 200)}`
+        );
+      }
+      return;
+    } catch (err) {
+      const errMsg = redactSecrets(err instanceof Error ? `${err.name}: ${err.message}` : "unknown");
+      if (attempt === 0) {
+        await new Promise((r) => setTimeout(r, 500));
+        continue;
+      }
+      console.error("sendGeminiAlert error:", errMsg);
     }
-  } catch (err) {
-    console.error(
-      "sendGeminiAlert error:",
-      err instanceof Error ? `${err.name}: ${err.message}` : "unknown"
-    );
   }
 }
 
@@ -256,11 +387,58 @@ async function refreshExpiredQuotas(db: D1Database): Promise<void> {
       `UPDATE backend_quotas
        SET used_sec = 0,
            used_cents = 0,
-           reset_at = reset_at + ((unixepoch() - reset_at) / reset_period_sec + 1) * reset_period_sec,
+           reset_at = CASE
+             WHEN reset_period_sec >= 2500000 THEN CAST(strftime('%s', date('now', 'start of month', '+1 month')) AS INTEGER)
+             WHEN reset_period_sec = 604800 THEN CAST(strftime('%s', date('now', '+1 day', 'weekday 1')) AS INTEGER)
+             ELSE reset_at + ((unixepoch() - reset_at) / reset_period_sec + 1) * reset_period_sec
+           END,
            updated_at = unixepoch()
-       WHERE reset_period_sec > 0 AND reset_at > 0 AND unixepoch() >= reset_at`
+       WHERE reset_period_sec > 0 AND reset_at > 0 AND (
+         unixepoch() >= reset_at
+         OR (
+           budget_pool IS NOT NULL AND EXISTS (
+             SELECT 1 FROM backend_quotas b2
+             WHERE b2.budget_pool = backend_quotas.budget_pool
+               AND b2.reset_period_sec > 0
+               AND b2.reset_at > 0
+               AND unixepoch() >= b2.reset_at
+           )
+         )
+       )`
     )
     .run();
+}
+
+async function cascadeFailedDependencies(db: D1Database): Promise<number> {
+  let totalCancelled = 0;
+  for (let depth = 0; depth < 5; depth++) {
+    const res = await db
+      .prepare(
+        `UPDATE jobs
+         SET status = 'cancelled',
+             last_error = COALESCE(last_error, 'parent_job_terminal_failure'),
+             updated_at = unixepoch()
+         WHERE status = 'queued'
+           AND (
+             EXISTS (
+               SELECT 1 FROM jobs p
+               WHERE p.job_id = jobs.parent_job_id
+                 AND p.status IN ('failed', 'cancelled', 'pruned')
+             )
+             OR EXISTS (
+               SELECT 1 FROM job_dependencies d
+               JOIN jobs dp ON d.parent_job_id = dp.job_id
+               WHERE d.job_id = jobs.job_id
+                 AND dp.status IN ('failed', 'cancelled', 'pruned')
+             )
+           )`
+      )
+      .run();
+    const changed = Number(res.meta?.changes ?? 0);
+    totalCancelled += changed;
+    if (changed === 0) break;
+  }
+  return totalCancelled;
 }
 
 async function getPoolUsedCents(db: D1Database, pool: string | null, backend: string): Promise<number> {
@@ -281,8 +459,11 @@ async function getPoolUsedCents(db: D1Database, pool: string | null, backend: st
 function csvCell(val: unknown): string {
   let s = String(val ?? "");
   const isPlainNumber = /^-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?$/.test(s);
-  if (!isPlainNumber && /^[=+\-@\t\r]/.test(s)) {
-    s = "'" + s;
+  if (!isPlainNumber) {
+    s = s.replace(/([\r\n]+)([=+\-@])/g, "$1'$2");
+    if (/^[=+\-@\t\r\n]/.test(s)) {
+      s = "'" + s;
+    }
   }
   if (/[,"\r\n]/.test(s)) {
     return `"${s.replace(/"/g, '""')}"`;
@@ -291,16 +472,16 @@ function csvCell(val: unknown): string {
 }
 
 export default {
-  async fetch(request: Request, env: Env): Promise<Response> {
+  async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     try {
-      return await this.handleFetch(request, env);
+      return await this.handleFetch(request, env, ctx);
     } catch (err) {
       console.error("Unhandled worker error:", err instanceof Error ? err.name : "unknown");
       return json({ error: "Internal server error" }, 500);
     }
   },
 
-  async handleFetch(request: Request, env: Env): Promise<Response> {
+  async handleFetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
     const path = url.pathname;
 
@@ -319,20 +500,32 @@ export default {
     }
 
     if (request.method === "POST" && path === "/jobs") {
-      const jobId = String(body.job_id ?? "");
-      const project = String(body.project ?? "");
-      const stage = String(body.stage ?? "train");
-      const targetBackend = String(body.target_backend ?? "");
-      const rawFallback = body.fallback_backend != null ? String(body.fallback_backend).trim() : "";
-      const fallbackBackend = rawFallback !== "" ? rawFallback : null;
+      if (typeof body.job_id !== "string" || typeof body.project !== "string") {
+        return json({ error: "job_id and project must be strings" }, 400);
+      }
+      const jobId = body.job_id;
+      const project = body.project;
+      const stage = body.stage === undefined ? "train" : body.stage;
+      const targetBackend = body.target_backend;
+      if (typeof stage !== "string" || typeof targetBackend !== "string") {
+        return json({ error: "stage and target_backend must be strings" }, 400);
+      }
+      let fallbackBackend: string | null = null;
+      if (body.fallback_backend !== undefined && body.fallback_backend !== null) {
+        if (typeof body.fallback_backend !== "string") {
+          return json({ error: "Invalid fallback_backend" }, 400);
+        }
+        const trimmed = body.fallback_backend.trim();
+        fallbackBackend = trimmed !== "" ? trimmed : null;
+      }
 
       if (!isSafeId(jobId) || !isSafeId(project)) {
         return json({ error: "Invalid job_id or project" }, 400);
       }
-      if (body.study_id != null && (typeof body.study_id !== "string" || !isSafeId(body.study_id))) {
+      if (body.study_id != null && !isSafeId(body.study_id)) {
         return json({ error: "Invalid study_id" }, 400);
       }
-      if (body.parent_job_id != null && (typeof body.parent_job_id !== "string" || !isSafeId(body.parent_job_id))) {
+      if (body.parent_job_id != null && !isSafeId(body.parent_job_id)) {
         return json({ error: "Invalid parent_job_id" }, 400);
       }
       if (body.parent_job_id === jobId) {
@@ -342,7 +535,7 @@ export default {
         if (
           !Array.isArray(body.parent_job_ids) ||
           body.parent_job_ids.length > 50 ||
-          !body.parent_job_ids.every((id: unknown) => typeof id === "string" && isSafeId(id) && id !== jobId)
+          !body.parent_job_ids.every((id: unknown) => isSafeId(id) && id !== jobId)
         ) {
           return json({ error: "Invalid parent_job_ids" }, 400);
         }
@@ -357,21 +550,38 @@ export default {
         return json({ error: "Invalid fallback_backend" }, 400);
       }
 
-      if (body.study_id) {
-        const existingStudy = await env.DB.prepare(`SELECT project FROM studies WHERE study_id = ?`)
-          .bind(body.study_id)
-          .first<{ project: string }>();
-        if (existingStudy && existingStudy.project !== project) {
-          return json({ error: "study_id belongs to another project" }, 409);
+      let maxSteps = 1;
+      if (body.max_steps !== undefined && body.max_steps !== null) {
+        const parsedMaxSteps = parseStrictInt(body.max_steps, 1, 10000000);
+        if (parsedMaxSteps === null) {
+          return json({ error: "Invalid max_steps (must be integer >= 1)" }, 400);
         }
+        maxSteps = parsedMaxSteps;
       }
+      const priority = safeInt(body.priority, 50, -1000, 1000);
 
       if (body.config !== undefined && !isPlainObject(body.config)) {
         return json({ error: "config must be a JSON object" }, 400);
       }
       const config = (body.config ?? {}) as Record<string, unknown>;
-      const modelFamily = sanitizeUntrusted(config.model_id ?? "unknown", 64);
+      const configJson = JSON.stringify(config);
+      if (configJson.length > MAX_CONFIG_JSON_BYTES) {
+        return json({ error: "config_json exceeds 32KB limit" }, 400);
+      }
 
+      if (config.engine === "vision") {
+        if (!VISION_VALID_STAGES.has(stage)) {
+          return json({ error: "Vision engine only supports train, eval, or proxy_search stages" }, 400);
+        }
+        if (
+          VISION_BLOCKED_BACKENDS.has(targetBackend) ||
+          (fallbackBackend !== null && VISION_BLOCKED_BACKENDS.has(fallbackBackend))
+        ) {
+          return json({ error: "Vision engine does not support kaggle_t4 or local_4060" }, 400);
+        }
+      }
+
+      const modelFamily = sanitizeUntrusted(config.model_id ?? "unknown", 64);
       const lessons = await env.DB.prepare(
         `SELECT outcome, lesson_summary FROM ace_memory
          WHERE model_family = ? AND backend = ?
@@ -380,84 +590,114 @@ export default {
         .bind(modelFamily, targetBackend)
         .all();
 
+      const studyId: string | null = body.study_id ?? null;
       const stmts: D1PreparedStatement[] = [];
-      let reservedTrialStudyId: string | null = null;
-      if (body.study_id) {
-        const studyId = String(body.study_id);
-        if (!isSafeId(studyId)) {
-          return json({ error: "Invalid study_id" }, 400);
-        }
-        await env.DB.prepare(
-          `INSERT OR IGNORE INTO studies (study_id, project, base_config_json) VALUES (?, ?, '{}')`
-        )
-          .bind(studyId, project)
-          .run();
-        const verifiedStudy = await env.DB.prepare(`SELECT project FROM studies WHERE study_id = ?`)
-          .bind(studyId)
-          .first<{ project: string }>();
-        if (verifiedStudy && verifiedStudy.project !== project) {
-          return json({ error: "study_id belongs to another project" }, 409);
-        }
+      let jobInsertIdx = 0;
+
+      if (studyId) {
+        stmts.push(
+          env.DB.prepare(
+            `INSERT OR IGNORE INTO studies (study_id, project, base_config_json) VALUES (?, ?, '{}')`
+          ).bind(studyId, project)
+        );
+        jobInsertIdx = stmts.length;
         if (stage === "proxy_search") {
-          const reserveRes = await env.DB.prepare(
-            `UPDATE studies SET trials_spawned = trials_spawned + 1 WHERE study_id = ? AND project = ? AND trials_spawned < max_trials`
-          )
-            .bind(studyId, project)
-            .run();
-          if (Number(reserveRes.meta?.changes ?? 0) !== 1) {
-            return json({ error: "study_max_trials_reached" }, 409);
-          }
-          reservedTrialStudyId = studyId;
+          stmts.push(
+            env.DB.prepare(
+              `INSERT INTO jobs (job_id, parent_job_id, study_id, project, stage, status, priority, target_backend, fallback_backend, config_json, max_steps)
+               SELECT ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?
+               WHERE EXISTS (
+                 SELECT 1 FROM studies
+                 WHERE study_id = ? AND project = ? AND status = 'running' AND trials_spawned < max_trials
+               )`
+            ).bind(
+              jobId,
+              body.parent_job_id ?? null,
+              studyId,
+              project,
+              stage,
+              priority,
+              targetBackend,
+              fallbackBackend,
+              configJson,
+              maxSteps,
+              studyId,
+              project
+            )
+          );
+          stmts.push(
+            env.DB.prepare(
+              `UPDATE studies
+               SET trials_spawned = trials_spawned + 1
+               WHERE study_id = ? AND project = ? AND status = 'running' AND trials_spawned < max_trials
+                 AND EXISTS (SELECT 1 FROM jobs WHERE job_id = ?)`
+            ).bind(studyId, project, jobId)
+          );
+        } else {
+          stmts.push(
+            env.DB.prepare(
+              `INSERT INTO jobs (job_id, parent_job_id, study_id, project, stage, status, priority, target_backend, fallback_backend, config_json, max_steps)
+               SELECT ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?
+               WHERE EXISTS (SELECT 1 FROM studies WHERE study_id = ? AND project = ?)`
+            ).bind(
+              jobId,
+              body.parent_job_id ?? null,
+              studyId,
+              project,
+              stage,
+              priority,
+              targetBackend,
+              fallbackBackend,
+              configJson,
+              maxSteps,
+              studyId,
+              project
+            )
+          );
         }
         if (body.promote_study === true || (stage === "train" && jobId.endsWith("-promoted"))) {
           stmts.push(
             env.DB.prepare(
-              `UPDATE studies SET status = 'promoted', promoted_job_id = ? WHERE study_id = ?`
-            ).bind(jobId, body.study_id)
+              `UPDATE studies SET status = 'promoted', promoted_job_id = ?
+               WHERE study_id = ? AND project = ? AND EXISTS (SELECT 1 FROM jobs WHERE job_id = ?)`
+            ).bind(jobId, studyId, project, jobId)
           );
         }
+      } else {
+        jobInsertIdx = stmts.length;
+        stmts.push(
+          env.DB.prepare(
+            `INSERT INTO jobs (job_id, parent_job_id, study_id, project, stage, status, priority, target_backend, fallback_backend, config_json, max_steps)
+             VALUES (?, ?, NULL, ?, ?, 'queued', ?, ?, ?, ?, ?)`
+          ).bind(
+            jobId,
+            body.parent_job_id ?? null,
+            project,
+            stage,
+            priority,
+            targetBackend,
+            fallbackBackend,
+            configJson,
+            maxSteps
+          )
+        );
       }
-      stmts.push(
-        env.DB.prepare(
-          `INSERT INTO jobs (job_id, parent_job_id, study_id, project, stage, status, priority, target_backend, fallback_backend, config_json, max_steps)
-           VALUES (?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?)`
-        ).bind(
-          jobId,
-          body.parent_job_id ?? null,
-          body.study_id ?? null,
-          project,
-          stage,
-          safeInt(body.priority, 50, -1000, 1000),
-          targetBackend,
-          fallbackBackend,
-          JSON.stringify(config),
-          safeInt(body.max_steps, 1, 1, 10000000)
-        )
-      );
 
       if (Array.isArray(body.parent_job_ids)) {
         for (const pid of body.parent_job_ids) {
           stmts.push(
             env.DB.prepare(
-              `INSERT OR IGNORE INTO job_dependencies (job_id, parent_job_id) VALUES (?, ?)`
-            ).bind(jobId, String(pid))
+              `INSERT OR IGNORE INTO job_dependencies (job_id, parent_job_id)
+               SELECT ?, ? WHERE EXISTS (SELECT 1 FROM jobs WHERE job_id = ?)`
+            ).bind(jobId, String(pid), jobId)
           );
         }
       }
+
+      let batchRes: D1Result[];
       try {
-        await env.DB.batch(stmts);
+        batchRes = await env.DB.batch(stmts);
       } catch (err: unknown) {
-        if (reservedTrialStudyId) {
-          try {
-            await env.DB.prepare(
-              `UPDATE studies SET trials_spawned = MAX(0, trials_spawned - 1) WHERE study_id = ?`
-            )
-              .bind(reservedTrialStudyId)
-              .run();
-          } catch (rollbackErr) {
-            console.error("Failed to roll back trials_spawned:", rollbackErr instanceof Error ? rollbackErr.name : "unknown");
-          }
-        }
         const msg = String(err ?? "");
         if (/UNIQUE|PRIMARY KEY/i.test(msg)) {
           return json({ error: "job_id_already_exists" }, 409);
@@ -467,19 +707,52 @@ export default {
         }
         throw err;
       }
+
+      if (Number(batchRes[jobInsertIdx]?.meta?.changes ?? 0) !== 1) {
+        if (studyId) {
+          const st = await env.DB.prepare(`SELECT project, status, trials_spawned, max_trials FROM studies WHERE study_id = ?`)
+            .bind(studyId)
+            .first<{ project: string; status: string; trials_spawned: number; max_trials: number }>();
+          if (st && st.project !== project) {
+            return json({ error: "study_id belongs to another project" }, 409);
+          }
+          if (st && (st.status !== "running" || st.trials_spawned >= st.max_trials)) {
+            return json({ error: "study_max_trials_reached" }, 409);
+          }
+        }
+        return json({ error: "job_insert_rejected" }, 409);
+      }
+
       return json({ status: "queued", job_id: jobId, ace_warnings: lessons.results });
     }
 
     if (request.method === "POST" && path === "/jobs/claim") {
-      const backend = String(body.backend ?? "");
-      const workerId = sanitizeUntrusted(body.worker_instance_id ?? "", 64);
-      const requestedJobId = body.job_id != null && String(body.job_id).trim() !== "" ? String(body.job_id).trim() : null;
-      if (!VALID_BACKENDS.has(backend) || !workerId) {
+      if (typeof body.backend !== "string" || typeof body.worker_instance_id !== "string") {
         return json({ error: "Invalid backend or worker_instance_id" }, 400);
       }
-      if (requestedJobId !== null && !isSafeId(requestedJobId)) {
-        return json({ error: "Invalid job_id" }, 400);
+      const backend = body.backend;
+      const rawWorkerId = body.worker_instance_id;
+      const workerId = sanitizeUntrusted(rawWorkerId, 64);
+      if (!VALID_BACKENDS.has(backend) || !workerId || workerId !== rawWorkerId) {
+        return json({ error: "Invalid backend or worker_instance_id" }, 400);
       }
+
+      let requestedJobId: string | null = null;
+      if (body.job_id !== undefined && body.job_id !== null && body.job_id !== "") {
+        if (!isSafeId(body.job_id)) {
+          return json({ error: "Invalid job_id" }, 400);
+        }
+        requestedJobId = body.job_id;
+      }
+
+      let requestedEngine: string | null = null;
+      if (body.engine !== undefined && body.engine !== null && body.engine !== "") {
+        if (!isSafeId(body.engine)) {
+          return json({ error: "Invalid engine" }, 400);
+        }
+        requestedEngine = body.engine;
+      }
+
       await refreshExpiredQuotas(env.DB);
 
       const quota = await env.DB.prepare(`SELECT * FROM backend_quotas WHERE backend = ?`)
@@ -502,56 +775,80 @@ export default {
         return json({ job: null, reason: "concurrency_or_time_quota" });
       }
 
-      const claimed = await env.DB.prepare(
-        `UPDATE jobs
-         SET status = 'running',
-             running_backend = ?,
-             worker_instance_id = ?,
-             last_heartbeat_at = unixepoch(),
-             updated_at = unixepoch()
-         WHERE job_id = (
-           SELECT j.job_id FROM jobs j
-           LEFT JOIN jobs p ON j.parent_job_id = p.job_id
-           WHERE j.status IN ('queued', 'preempted')
-             AND (? IS NULL OR j.job_id = ?)
-             AND (j.target_backend = ? OR (j.status = 'preempted' AND j.fallback_backend = ?))
-             AND (j.parent_job_id IS NULL OR p.status = 'completed')
-             AND NOT EXISTS (
-               SELECT 1 FROM job_dependencies d
-               JOIN jobs dp ON d.parent_job_id = dp.job_id
-               WHERE d.job_id = j.job_id AND dp.status != 'completed'
-             )
-           ORDER BY j.priority DESC, j.created_at ASC
-           LIMIT 1
-         )
-           AND status IN ('queued', 'preempted')
-           AND EXISTS (
-             SELECT 1 FROM backend_quotas q
-             WHERE q.backend = ?
-               AND (SELECT COUNT(*) FROM jobs r WHERE r.running_backend = q.backend AND r.worker_instance_id IS NOT NULL) < q.max_concurrent
-               AND (q.weekly_limit_sec IS NULL OR q.used_sec < q.weekly_limit_sec - 600)
-               AND (q.monthly_limit_sec IS NULL OR q.used_sec < q.monthly_limit_sec - 300)
-               AND (q.monthly_limit_cents IS NULL OR COALESCE((SELECT SUM(p.used_cents) FROM backend_quotas p WHERE (q.budget_pool IS NOT NULL AND p.budget_pool = q.budget_pool) OR (q.budget_pool IS NULL AND p.backend = q.backend)), 0) < q.monthly_limit_cents)
+      const claimBatch = await env.DB.batch([
+        env.DB.prepare(
+          `UPDATE jobs
+           SET status = 'running',
+               running_backend = ?,
+               worker_instance_id = ?,
+               started_at = unixepoch(),
+               last_heartbeat_at = unixepoch(),
+               last_reported_sec = 0,
+               updated_at = unixepoch()
+           WHERE job_id = (
+             SELECT j.job_id FROM jobs j
+             LEFT JOIN jobs p ON j.parent_job_id = p.job_id
+             WHERE j.status IN ('queued', 'preempted')
+               AND (? IS NULL OR j.job_id = ?)
+               AND (? IS NULL OR COALESCE(json_extract(j.config_json, '$.engine'), 'llm') = ?)
+               AND (j.target_backend = ? OR (j.status = 'preempted' AND j.fallback_backend = ?))
+               AND (j.parent_job_id IS NULL OR p.status = 'completed')
+               AND NOT EXISTS (
+                 SELECT 1 FROM job_dependencies d
+                 JOIN jobs dp ON d.parent_job_id = dp.job_id
+                 WHERE d.job_id = j.job_id AND dp.status != 'completed'
+               )
+             ORDER BY j.priority DESC, j.created_at ASC
+             LIMIT 1
            )
-         RETURNING *`
-      )
-        .bind(backend, workerId, requestedJobId, requestedJobId, backend, backend, backend)
-        .first<Record<string, unknown>>();
+             AND status IN ('queued', 'preempted')
+             AND EXISTS (
+               SELECT 1 FROM backend_quotas q
+               WHERE q.backend = ?
+                 AND q.active_sessions < q.max_concurrent
+                 AND (SELECT COUNT(*) FROM jobs r WHERE r.running_backend = q.backend AND r.worker_instance_id IS NOT NULL) < q.max_concurrent
+                 AND (q.weekly_limit_sec IS NULL OR q.used_sec < q.weekly_limit_sec - 600)
+                 AND (q.monthly_limit_sec IS NULL OR q.used_sec < q.monthly_limit_sec - 300)
+                 AND (
+                   q.monthly_limit_cents IS NULL
+                   OR (
+                     COALESCE((SELECT SUM(p.used_cents) FROM backend_quotas p WHERE (q.budget_pool IS NOT NULL AND p.budget_pool = q.budget_pool) OR (q.budget_pool IS NULL AND p.backend = q.backend)), 0)
+                     + (
+                       SELECT COUNT(*) * ${BUDGET_RESERVE_CENTS_PER_SESSION} FROM jobs r2
+                       JOIN backend_quotas q2 ON r2.running_backend = q2.backend
+                       WHERE r2.worker_instance_id IS NOT NULL
+                         AND ((q.budget_pool IS NOT NULL AND q2.budget_pool = q.budget_pool) OR (q.budget_pool IS NULL AND q2.backend = q.backend))
+                     )
+                   ) < q.monthly_limit_cents
+                 )
+             )
+           RETURNING *`
+        ).bind(
+          backend,
+          workerId,
+          requestedJobId,
+          requestedJobId,
+          requestedEngine,
+          requestedEngine,
+          backend,
+          backend,
+          backend
+        ),
+        env.DB.prepare(
+          `UPDATE backend_quotas
+           SET active_sessions = (
+             SELECT COUNT(*) FROM jobs WHERE running_backend = ? AND worker_instance_id IS NOT NULL
+           ),
+           updated_at = unixepoch()
+           WHERE backend = ?`
+        ).bind(backend, backend),
+      ]);
 
+      const claimedRows = (claimBatch[0]?.results ?? []) as Record<string, unknown>[];
+      const claimed = claimedRows.length > 0 ? claimedRows[0] : null;
       if (!claimed) {
         return json({ job: null, reason: "queue_empty" });
       }
-
-      await env.DB.prepare(
-        `UPDATE backend_quotas
-         SET active_sessions = (
-           SELECT COUNT(*) FROM jobs WHERE running_backend = ? AND worker_instance_id IS NOT NULL
-         ),
-         updated_at = unixepoch()
-         WHERE backend = ?`
-      )
-        .bind(backend, backend)
-        .run();
 
       const latestCkpt = await env.DB.prepare(
         `SELECT * FROM checkpoints WHERE job_id = ? AND ckpt_type = 'full_state' AND tier NOT IN ('deleting', 'deleted') ORDER BY step DESC, created_at DESC, ckpt_id DESC LIMIT 1`
@@ -563,52 +860,101 @@ export default {
     }
 
     if (request.method === "POST" && path === "/jobs/heartbeat") {
-      const jobId = String(body.job_id ?? "");
-      const workerId = String(body.worker_instance_id ?? "");
-      const step = safeInt(body.step, 0, 0, 10000000);
-      const elapsed = safeInt(body.elapsed_sec, 0, 0, 3600);
-      const costCents = safeInt(body.cost_cents, 0, 0, 500);
+      if (typeof body.job_id !== "string" || typeof body.worker_instance_id !== "string") {
+        return json({ error: "Invalid job_id or worker_instance_id" }, 400);
+      }
+      const jobId = body.job_id;
+      const workerId = body.worker_instance_id;
+      const step = parseStrictInt(body.step ?? 0, 0, 10000000);
+      const costCents = parseStrictInt(body.cost_cents ?? 0, 0, 500);
+      if (step === null || costCents === null) {
+        return json({ error: "Invalid step or cost_cents" }, 400);
+      }
 
       await refreshExpiredQuotas(env.DB);
 
       const jobRow = await env.DB.prepare(
-        `SELECT status, worker_instance_id, running_backend FROM jobs WHERE job_id = ?`
+        `SELECT status, worker_instance_id, running_backend, last_reported_sec FROM jobs WHERE job_id = ?`
       )
         .bind(jobId)
-        .first<{ status: string; worker_instance_id: string | null; running_backend: string | null }>();
+        .first<{ status: string; worker_instance_id: string | null; running_backend: string | null; last_reported_sec: number | null }>();
 
       if (!jobRow || jobRow.worker_instance_id !== workerId) {
         return json({ ok: false, action: "abort", reason: "stale_or_reaped_worker" }, 409);
       }
 
+      const prevReported = Number(jobRow.last_reported_sec ?? 0);
+      let elapsedDelta = 0;
+      let nextReported = prevReported;
+      if (body.cumulative_elapsed_sec !== undefined && body.cumulative_elapsed_sec !== null) {
+        const cumSec = parseStrictInt(body.cumulative_elapsed_sec, 0, 8640000);
+        if (cumSec === null) {
+          return json({ error: "Invalid cumulative_elapsed_sec" }, 400);
+        }
+        elapsedDelta = Math.min(3600, Math.max(0, cumSec - prevReported));
+        nextReported = Math.max(prevReported, cumSec);
+      } else {
+        const rawElapsed = parseStrictInt(body.elapsed_sec ?? 0, 0, 3600);
+        if (rawElapsed === null) {
+          return json({ error: "Invalid elapsed_sec" }, 400);
+        }
+        elapsedDelta = rawElapsed;
+        nextReported = prevReported + elapsedDelta;
+      }
+
+      const usedBackend = jobRow.running_backend ?? "";
+
       if (jobRow.status === "paused" || jobRow.status === "cancelled" || jobRow.status === "pruned") {
+        const stopStmts: D1PreparedStatement[] = [
+          env.DB.prepare(
+            `UPDATE jobs
+             SET last_heartbeat_at = unixepoch(),
+                 last_reported_sec = MAX(last_reported_sec, ?),
+                 updated_at = unixepoch()
+             WHERE job_id = ? AND worker_instance_id = ? AND status IN ('paused', 'cancelled', 'pruned')`
+          ).bind(nextReported, jobId, workerId),
+        ];
+        if (VALID_BACKENDS.has(usedBackend) && (elapsedDelta > 0 || costCents > 0)) {
+          stopStmts.push(
+            env.DB.prepare(
+              `UPDATE backend_quotas
+               SET used_sec = used_sec + ?, used_cents = used_cents + ?, updated_at = unixepoch()
+               WHERE backend = ? AND EXISTS (
+                 SELECT 1 FROM jobs WHERE job_id = ? AND worker_instance_id = ? AND status IN ('paused', 'cancelled', 'pruned')
+               )`
+            ).bind(elapsedDelta, costCents, usedBackend, jobId, workerId)
+          );
+        }
+        await env.DB.batch(stopStmts);
         return json({ ok: true, action: jobRow.status });
       }
       if (jobRow.status !== "running") {
         return json({ ok: false, action: "abort", reason: "job_not_running" }, 409);
       }
 
-      const usedBackend = jobRow.running_backend ?? "";
       if (!VALID_BACKENDS.has(usedBackend)) {
         return json({ ok: false, error: "Missing running_backend" }, 400);
       }
 
       const stmts: D1PreparedStatement[] = [
         env.DB.prepare(
-          `UPDATE jobs SET current_step = MAX(current_step, ?), last_heartbeat_at = unixepoch(), updated_at = unixepoch()
+          `UPDATE jobs
+           SET current_step = MAX(current_step, ?),
+               last_heartbeat_at = unixepoch(),
+               last_reported_sec = MAX(last_reported_sec, ?),
+               updated_at = unixepoch()
            WHERE job_id = ? AND worker_instance_id = ? AND status = 'running'`
-        ).bind(step, jobId, workerId),
+        ).bind(step, nextReported, jobId, workerId),
         env.DB.prepare(
           `UPDATE backend_quotas SET used_sec = used_sec + ?, used_cents = used_cents + ?, updated_at = unixepoch()
            WHERE backend = ? AND EXISTS (SELECT 1 FROM jobs WHERE job_id = ? AND worker_instance_id = ? AND status = 'running')`
-        ).bind(elapsed, costCents, usedBackend, jobId, workerId),
+        ).bind(elapsedDelta, costCents, usedBackend, jobId, workerId),
       ];
 
       const tLoss = safeFiniteReal(body.loss);
       const tGrad = safeFiniteReal(body.grad_norm);
       const tLr = safeFiniteReal(body.lr);
-      const tVram = body.vram_mb != null ? safeInt(body.vram_mb, -1, 0, 1048576) : null;
-      const tVramClean = tVram !== null && tVram >= 0 ? tVram : null;
+      const tVramClean = body.vram_mb != null ? parseStrictInt(body.vram_mb, 0, 1048576) : null;
       const tTps = safeFiniteReal(body.tokens_per_sec);
       if (tLoss !== null || tGrad !== null || tLr !== null || tVramClean !== null || tTps !== null) {
         stmts.push(
@@ -618,32 +964,72 @@ export default {
           ).bind(jobId, step, tLoss, tGrad, tLr, tVramClean, tTps, jobId, workerId)
         );
       }
-      await env.DB.batch(stmts);
+      const batchRes = await env.DB.batch(stmts);
+      if (Number(batchRes[0]?.meta?.changes ?? 0) === 0) {
+        const fresh = await env.DB.prepare(`SELECT status, worker_instance_id FROM jobs WHERE job_id = ?`)
+          .bind(jobId)
+          .first<{ status: string; worker_instance_id: string | null }>();
+        if (
+          fresh &&
+          fresh.worker_instance_id === workerId &&
+          (fresh.status === "paused" || fresh.status === "cancelled" || fresh.status === "pruned")
+        ) {
+          return json({ ok: true, action: fresh.status });
+        }
+        return json({ ok: false, action: "abort", reason: "stale_or_reaped_worker" }, 409);
+      }
 
       const quota = await env.DB.prepare(
-        `SELECT budget_pool, monthly_limit_cents FROM backend_quotas WHERE backend = ?`
+        `SELECT budget_pool, monthly_limit_cents, weekly_limit_sec, monthly_limit_sec, used_sec FROM backend_quotas WHERE backend = ?`
       )
         .bind(usedBackend)
-        .first<{ budget_pool: string | null; monthly_limit_cents: number | null }>();
+        .first<{
+          budget_pool: string | null;
+          monthly_limit_cents: number | null;
+          weekly_limit_sec: number | null;
+          monthly_limit_sec: number | null;
+          used_sec: number;
+        }>();
       if (quota?.monthly_limit_cents != null) {
         const poolUsed = await getPoolUsedCents(env.DB, quota.budget_pool, usedBackend);
         if (poolUsed >= quota.monthly_limit_cents) {
           return json({ ok: true, action: "preempt", reason: "monthly_budget_cap" });
         }
       }
+      if (quota?.weekly_limit_sec != null && quota.used_sec >= quota.weekly_limit_sec - 300) {
+        return json({ ok: true, action: "preempt", reason: "weekly_time_quota" });
+      }
+      if (quota?.monthly_limit_sec != null && quota.used_sec >= quota.monthly_limit_sec - 300) {
+        return json({ ok: true, action: "preempt", reason: "monthly_time_quota" });
+      }
 
       return json({ ok: true, action: "continue" });
     }
 
     if (request.method === "POST" && path === "/checkpoints") {
-      const sha = String(body.sha256 ?? "").toLowerCase();
-      const uri = String(body.storage_uri ?? "");
-      const step = safeInt(body.step, -1, 0, 100000000);
-      const workerId = String(body.worker_instance_id ?? "");
-      const ckptId = String(body.ckpt_id ?? "");
-      const ckptType = String(body.ckpt_type ?? "full_state");
-      const jobId = String(body.job_id ?? "");
-      if (step < 0 || !isSafeId(jobId) || !isSafeId(ckptId) || !VALID_CKPT_TYPES.has(ckptType)) {
+      if (
+        typeof body.sha256 !== "string" ||
+        typeof body.storage_uri !== "string" ||
+        typeof body.worker_instance_id !== "string" ||
+        typeof body.ckpt_id !== "string" ||
+        typeof body.job_id !== "string"
+      ) {
+        return json({ error: "Missing or non-string checkpoint identifiers" }, 400);
+      }
+      const sha = body.sha256.toLowerCase();
+      const uri = body.storage_uri;
+      const step = parseStrictInt(body.step, 0, 100000000);
+      const workerId = body.worker_instance_id;
+      const ckptId = body.ckpt_id;
+      const ckptType = body.ckpt_type === undefined ? "full_state" : body.ckpt_type;
+      const jobId = body.job_id;
+      if (
+        typeof ckptType !== "string" ||
+        step === null ||
+        !isSafeId(jobId) ||
+        !isSafeId(ckptId) ||
+        !VALID_CKPT_TYPES.has(ckptType)
+      ) {
         return json({ error: "Invalid step, job_id, ckpt_id, or ckpt_type" }, 400);
       }
       if (!SHA256_RE.test(sha) || !(uri.startsWith("hf://") || uri.startsWith("r2://") || uri.startsWith("kaggle://"))) {
@@ -655,16 +1041,33 @@ export default {
       if (!workerId) {
         return json({ error: "Missing worker_instance_id" }, 400);
       }
+
       let datasetLen: number | null = null;
-      if (body.dataset_len != null) {
-        datasetLen = safeInt(body.dataset_len, -1, 0, 1000000000000);
-        if (datasetLen < 0) return json({ error: "Invalid dataset_len" }, 400);
+      if (body.dataset_len !== undefined && body.dataset_len !== null) {
+        datasetLen = parseStrictInt(body.dataset_len, 0, 1000000000000);
+        if (datasetLen === null) return json({ error: "Invalid dataset_len" }, 400);
       }
       let datasetSha: string | null = null;
       if (body.dataset_sha256 != null && String(body.dataset_sha256).trim() !== "") {
         const ds = String(body.dataset_sha256).trim();
         if (!SHA256_RE.test(ds)) return json({ error: "Invalid dataset_sha256" }, 400);
         datasetSha = ds;
+      }
+
+      let normalizedMetricsJson: string | null = null;
+      if (body.metrics_json !== undefined && body.metrics_json !== null) {
+        if (typeof body.metrics_json === "string") {
+          try {
+            const parsedM = JSON.parse(body.metrics_json);
+            normalizedMetricsJson = JSON.stringify(parsedM);
+          } catch {
+            return json({ error: "Invalid metrics_json string" }, 400);
+          }
+        } else if (typeof body.metrics_json === "object") {
+          normalizedMetricsJson = JSON.stringify(body.metrics_json);
+        } else {
+          return json({ error: "Invalid metrics_json" }, 400);
+        }
       }
 
       const jobRow = await env.DB.prepare(
@@ -680,48 +1083,92 @@ export default {
       const tier = uri.startsWith("r2://") ? "r2" : uri.startsWith("kaggle://") ? "kaggle" : "hf_xet";
       const valLoss = safeFiniteReal(body.val_loss);
       const gradNorm = safeFiniteReal(body.grad_norm);
+      const sizeBytes = safeInt(body.size_bytes, 0, 0, 1099511627776);
+      const dataCursorSeed = clampSeed(body.data_cursor_seed, 42);
+      const dataCursorIdx = safeInt(body.data_cursor_idx, 0, 0, 2147483647);
+      const backendUsed = jobRow.running_backend ?? String(body.backend_used ?? "unknown");
 
-      const insertRes = await env.DB.prepare(
-        `INSERT OR IGNORE INTO checkpoints
-           (ckpt_id, job_id, step, ckpt_type, tier, storage_uri, sha256, size_bytes, data_cursor_seed, data_cursor_idx, dataset_len, dataset_sha256, val_loss, grad_norm, is_best, metrics_json, backend_used)
-         SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?
-         WHERE EXISTS (SELECT 1 FROM jobs WHERE job_id = ? AND worker_instance_id = ? AND status IN ('running', 'paused', 'cancelled', 'pruned'))`
+      const existingConflict = await env.DB.prepare(
+        `SELECT ckpt_id, sha256, is_best FROM checkpoints
+         WHERE (job_id = ? AND ckpt_id = ?) OR (job_id = ? AND step = ? AND ckpt_type = ?)
+         LIMIT 1`
       )
-        .bind(
-          ckptId,
-          jobId,
-          step,
-          ckptType,
-          tier,
-          uri,
-          sha,
-          safeInt(body.size_bytes, 0, 0, 1099511627776),
-          safeInt(body.data_cursor_seed, 42, 0, 2147483647),
-          safeInt(body.data_cursor_idx, 0, 0, 2147483647),
-          datasetLen,
-          datasetSha,
-          valLoss,
-          gradNorm,
-          body.metrics_json ? JSON.stringify(body.metrics_json) : null,
-          jobRow.running_backend ?? String(body.backend_used ?? "unknown"),
-          jobId,
-          workerId
-        )
-        .run();
-      const insertedRows = Number(insertRes.meta?.changes ?? 0);
-      if (insertedRows === 0) {
-        const existing = await env.DB.prepare(
-          `SELECT sha256, is_best FROM checkpoints WHERE job_id = ? AND ckpt_id = ?`
-        )
-          .bind(jobId, ckptId)
-          .first<{ sha256: string; is_best: number }>();
-        if (existing && existing.sha256.toLowerCase() === sha) {
-          return json({ committed: true, idempotent: true, ckpt_id: ckptId, is_best: existing.is_best === 1 });
+        .bind(jobId, ckptId, jobId, step, ckptType)
+        .first<{ ckpt_id: string; sha256: string; is_best: number }>();
+
+      const isPreemptOrFinal = ckptId.endsWith("_preempt") || ckptId.endsWith("_final");
+      let idempotentMatch = false;
+      let effectiveCkptId = ckptId;
+
+      const writeStmts: D1PreparedStatement[] = [];
+      if (existingConflict) {
+        if (existingConflict.sha256.toLowerCase() === sha) {
+          idempotentMatch = true;
+          effectiveCkptId = existingConflict.ckpt_id;
+        } else if (isPreemptOrFinal && existingConflict.ckpt_id !== ckptId) {
+          effectiveCkptId = existingConflict.ckpt_id;
+          writeStmts.push(
+            env.DB.prepare(
+              `UPDATE checkpoints
+               SET tier = ?, storage_uri = ?, sha256 = ?, size_bytes = ?, data_cursor_seed = ?, data_cursor_idx = ?,
+                   dataset_len = COALESCE(?, dataset_len), dataset_sha256 = COALESCE(?, dataset_sha256),
+                   val_loss = COALESCE(?, val_loss), grad_norm = COALESCE(?, grad_norm),
+                   metrics_json = COALESCE(?, metrics_json), backend_used = ?, deleting_at = NULL
+               WHERE ckpt_id = ? AND job_id = ?
+                 AND EXISTS (SELECT 1 FROM jobs WHERE job_id = ? AND worker_instance_id = ? AND status IN ('running', 'paused', 'cancelled', 'pruned'))`
+            ).bind(
+              tier,
+              uri,
+              sha,
+              sizeBytes,
+              dataCursorSeed,
+              dataCursorIdx,
+              datasetLen,
+              datasetSha,
+              valLoss,
+              gradNorm,
+              normalizedMetricsJson,
+              backendUsed,
+              existingConflict.ckpt_id,
+              jobId,
+              jobId,
+              workerId
+            )
+          );
+        } else {
+          return json({ committed: false, error: "checkpoint_conflict_or_stale_worker" }, 409);
         }
-        return json({ committed: false, error: "checkpoint_conflict_or_stale_worker" }, 409);
+      } else {
+        writeStmts.push(
+          env.DB.prepare(
+            `INSERT OR IGNORE INTO checkpoints
+               (ckpt_id, job_id, step, ckpt_type, tier, storage_uri, sha256, size_bytes, data_cursor_seed, data_cursor_idx, dataset_len, dataset_sha256, val_loss, grad_norm, is_best, metrics_json, backend_used)
+             SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?
+             WHERE EXISTS (SELECT 1 FROM jobs WHERE job_id = ? AND worker_instance_id = ? AND status IN ('running', 'paused', 'cancelled', 'pruned'))`
+          ).bind(
+            ckptId,
+            jobId,
+            step,
+            ckptType,
+            tier,
+            uri,
+            sha,
+            sizeBytes,
+            dataCursorSeed,
+            dataCursorIdx,
+            datasetLen,
+            datasetSha,
+            valLoss,
+            gradNorm,
+            normalizedMetricsJson,
+            backendUsed,
+            jobId,
+            workerId
+          )
+        );
       }
 
-      await env.DB.batch([
+      writeStmts.push(
         env.DB.prepare(
           `UPDATE checkpoints
            SET is_best = CASE
@@ -740,16 +1187,34 @@ export default {
            SET current_step = MAX(current_step, ?),
                best_val_loss = COALESCE(
                  (SELECT MIN(c.val_loss) FROM checkpoints c WHERE c.job_id = ? AND c.ckpt_type = 'full_state' AND c.tier NOT IN ('deleting', 'deleted') AND c.val_loss IS NOT NULL),
-                 (SELECT MIN(c.val_loss) FROM checkpoints c WHERE c.job_id = ? AND c.ckpt_type = ? AND c.tier NOT IN ('deleting', 'deleted') AND c.val_loss IS NOT NULL)
+                 (SELECT MIN(c.val_loss) FROM checkpoints c WHERE c.job_id = ? AND c.tier NOT IN ('deleting', 'deleted') AND c.val_loss IS NOT NULL),
+                 best_val_loss
                ),
                updated_at = unixepoch()
            WHERE job_id = ? AND worker_instance_id = ? AND status IN ('running', 'paused', 'cancelled', 'pruned')`
-        ).bind(step, jobId, jobId, ckptType, jobId, workerId),
-      ]);
+        ).bind(step, jobId, jobId, jobId, workerId)
+      );
+
+      const batchRes = await env.DB.batch(writeStmts);
+      if (!idempotentMatch && Number(batchRes[0]?.meta?.changes ?? 0) === 0) {
+        const raced = await env.DB.prepare(
+          `SELECT ckpt_id, sha256, is_best FROM checkpoints
+           WHERE (job_id = ? AND ckpt_id = ?) OR (job_id = ? AND step = ? AND ckpt_type = ?)
+           LIMIT 1`
+        )
+          .bind(jobId, ckptId, jobId, step, ckptType)
+          .first<{ ckpt_id: string; sha256: string; is_best: number }>();
+        if (raced && raced.sha256.toLowerCase() === sha) {
+          return json({ committed: true, idempotent: true, ckpt_id: raced.ckpt_id, is_best: raced.is_best === 1 });
+        }
+        return json({ committed: false, error: "checkpoint_conflict_or_stale_worker" }, 409);
+      }
 
       const bestRow = await env.DB.prepare(
         `SELECT is_best FROM checkpoints WHERE job_id = ? AND step = ? AND ckpt_type = ?`
-      ).bind(jobId, step, ckptType).first<{ is_best: number }>();
+      )
+        .bind(jobId, step, ckptType)
+        .first<{ is_best: number }>();
       const isBest = bestRow?.is_best === 1 ? 1 : 0;
 
       if (env.BUCKET && tier === "r2") {
@@ -766,7 +1231,7 @@ export default {
           try {
             const claimGc = await env.DB.prepare(
               `UPDATE checkpoints
-               SET tier = 'deleting'
+               SET tier = 'deleting', deleting_at = unixepoch()
                WHERE ckpt_id = ?
                  AND is_best = 0
                  AND tier = 'r2'
@@ -784,7 +1249,7 @@ export default {
               await env.BUCKET.delete(key);
             } catch (delErr) {
               await env.DB.prepare(
-                `UPDATE checkpoints SET tier = 'r2' WHERE ckpt_id = ? AND tier = 'deleting'`
+                `UPDATE checkpoints SET tier = 'r2', deleting_at = NULL WHERE ckpt_id = ? AND tier = 'deleting'`
               )
                 .bind(row.ckpt_id)
                 .run()
@@ -792,7 +1257,7 @@ export default {
               throw delErr;
             }
             await env.DB.prepare(
-              `UPDATE checkpoints SET tier = 'deleted' WHERE ckpt_id = ? AND is_best = 0 AND tier = 'deleting'`
+              `UPDATE checkpoints SET tier = 'deleted', deleting_at = NULL WHERE ckpt_id = ? AND is_best = 0 AND tier = 'deleting'`
             )
               .bind(row.ckpt_id)
               .run();
@@ -802,20 +1267,28 @@ export default {
         }
       }
 
-      return json({ committed: true, ckpt_id: ckptId, is_best: isBest === 1 });
+      return json({
+        committed: true,
+        ...(idempotentMatch ? { idempotent: true } : {}),
+        ckpt_id: effectiveCkptId,
+        is_best: isBest === 1,
+      });
     }
 
     if (request.method === "POST" && path === "/jobs/finish") {
-      const jobId = String(body.job_id ?? "");
-      const backend = String(body.backend ?? "");
-      const workerId = String(body.worker_instance_id ?? "");
-      const outcome = String(body.outcome ?? "failed");
-      if (!VALID_OUTCOMES.has(outcome)) {
+      if (typeof body.job_id !== "string" || typeof body.worker_instance_id !== "string") {
+        return json({ error: "Invalid job_id or worker_instance_id" }, 400);
+      }
+      const jobId = body.job_id;
+      const backend = typeof body.backend === "string" ? body.backend : "";
+      const workerId = body.worker_instance_id;
+      const outcome = body.outcome === undefined ? "failed" : body.outcome;
+      if (typeof outcome !== "string" || !VALID_OUTCOMES.has(outcome)) {
         return json({ error: "Invalid outcome" }, 400);
       }
       const elapsed = safeInt(body.elapsed_sec, 0, 0, 3600);
       const costCents = safeInt(body.cost_cents, 0, 0, 500);
-      const safeErr = body.error ? sanitizeUntrusted(body.error, 300) : null;
+      let safeErr = body.error ? sanitizeUntrusted(body.error, 300) : null;
       let evalScore: number | null = null;
       if (body.eval_score !== undefined && body.eval_score !== null) {
         const parsedEval = safeFiniteReal(body.eval_score);
@@ -832,16 +1305,24 @@ export default {
       if (!job) return json({ error: "Job not found" }, 404);
 
       let nextStatus: string;
+      let maxPreemptsExceeded = false;
       if (outcome === "cancelled" || job.status === "cancelled") {
         nextStatus = "cancelled";
-      } else if (outcome === "paused" || job.status === "paused") {
-        nextStatus = "paused";
       } else if (outcome === "pruned" || job.status === "pruned") {
         nextStatus = "pruned";
       } else if (outcome === "completed") {
         nextStatus = "completed";
+      } else if (outcome === "paused" || job.status === "paused") {
+        nextStatus = "paused";
       } else if (outcome === "preempted") {
-        nextStatus = "preempted";
+        if (job.preempt_count + 1 >= MAX_PREEMPTS) {
+          nextStatus = "failed";
+          maxPreemptsExceeded = true;
+          safeErr = safeErr ? `${safeErr} (max_preempts_exceeded)` : "max_preempts_exceeded";
+          safeErr = safeErr.slice(0, 300);
+        } else {
+          nextStatus = "preempted";
+        }
       } else {
         nextStatus = job.retry_count + 1 < job.max_retries ? "preempted" : "failed";
       }
@@ -852,116 +1333,194 @@ export default {
         job.status !== "paused" &&
         job.status !== "pruned";
       const nextRetry = shouldIncrementRetry ? job.retry_count + 1 : job.retry_count;
-      const nextPreempt = nextStatus === "preempted" && outcome === "preempted" ? job.preempt_count + 1 : job.preempt_count;
-
-      const res = await env.DB.prepare(
-        `UPDATE jobs
-         SET status = ?,
-             retry_count = ?,
-             preempt_count = ?,
-             eval_score = COALESCE(?, eval_score),
-             running_backend = NULL,
-             worker_instance_id = NULL,
-             last_error = COALESCE(?, last_error),
-             updated_at = unixepoch()
-         WHERE job_id = ? AND worker_instance_id = ? AND status = ?`
-      )
-        .bind(nextStatus, nextRetry, nextPreempt, evalScore, safeErr, jobId, workerId, job.status)
-        .run();
-
-      if (res.meta.changes === 0) {
-        return json({ ok: false, reason: "already_finished_or_reaped" }, 409);
-      }
+      const nextPreempt =
+        (nextStatus === "preempted" && outcome === "preempted") || maxPreemptsExceeded
+          ? job.preempt_count + 1
+          : job.preempt_count;
 
       const usedBackend = job.running_backend ?? backend;
-      await env.DB.prepare(
-        `UPDATE backend_quotas
-         SET active_sessions = (
-           SELECT COUNT(*) FROM jobs WHERE running_backend = ? AND worker_instance_id IS NOT NULL
-         ),
-         used_sec = used_sec + ?,
-         used_cents = used_cents + ?,
-         updated_at = unixepoch()
-         WHERE backend = ?`
-      )
-        .bind(usedBackend, elapsed, costCents, usedBackend)
-        .run();
+      const finishStmts: D1PreparedStatement[] = [];
+      const hasValidBackend = VALID_BACKENDS.has(usedBackend);
+      if (hasValidBackend) {
+        finishStmts.push(
+          env.DB.prepare(
+            `UPDATE backend_quotas
+             SET used_sec = used_sec + ?,
+                 used_cents = used_cents + ?,
+                 updated_at = unixepoch()
+             WHERE backend = ?
+               AND EXISTS (
+                 SELECT 1 FROM jobs
+                 WHERE job_id = ? AND worker_instance_id = ? AND status IN ('running', 'paused', 'cancelled', 'pruned')
+               )`
+          ).bind(elapsed, costCents, usedBackend, jobId, workerId)
+        );
+      }
+      const jobUpdIdx = finishStmts.length;
+      finishStmts.push(
+        env.DB.prepare(
+          `UPDATE jobs
+           SET status = CASE
+                 WHEN status = 'cancelled' THEN 'cancelled'
+                 WHEN status = 'pruned' THEN 'pruned'
+                 WHEN status = 'paused' AND ? != 'completed' THEN 'paused'
+                 ELSE ?
+               END,
+               retry_count = ?,
+               preempt_count = ?,
+               eval_score = COALESCE(?, eval_score),
+               running_backend = NULL,
+               worker_instance_id = NULL,
+               last_error = COALESCE(?, last_error),
+               updated_at = unixepoch()
+           WHERE job_id = ? AND worker_instance_id = ? AND status IN ('running', 'paused', 'cancelled', 'pruned')
+           RETURNING status`
+        ).bind(outcome, nextStatus, nextRetry, nextPreempt, evalScore, safeErr, jobId, workerId)
+      );
+      if (hasValidBackend) {
+        finishStmts.push(
+          env.DB.prepare(
+            `UPDATE backend_quotas
+             SET active_sessions = (
+               SELECT COUNT(*) FROM jobs WHERE running_backend = ? AND worker_instance_id IS NOT NULL
+             ),
+             updated_at = unixepoch()
+             WHERE backend = ?`
+          ).bind(usedBackend, usedBackend)
+        );
+      }
 
-      if (nextStatus === "completed") {
-        await sendGeminiAlert(env, `COMPLETED ${jobId} (${job.stage})`, {
-          job_id: jobId,
-          backend: usedBackend,
-          step: job.current_step,
-          best_val_loss: job.best_val_loss,
-          eval_score: evalScore ?? job.eval_score,
-        });
-      } else if (nextStatus === "failed") {
-        if (safeErr && body.model_family) {
-          const lower = safeErr.toLowerCase();
-          const memOutcome = lower.includes("out of memory")
+      const finishBatch = await env.DB.batch(finishStmts);
+      const updatedRows = (finishBatch[jobUpdIdx]?.results ?? []) as { status: string }[];
+      if (updatedRows.length === 0) {
+        return json({ ok: false, reason: "already_finished_or_reaped" }, 409);
+      }
+      const finalStatus = updatedRows[0].status;
+
+      if (finalStatus === "failed" || finalStatus === "cancelled" || finalStatus === "pruned") {
+        await cascadeFailedDependencies(env.DB);
+      }
+
+      if (finalStatus === "completed") {
+        ctx.waitUntil(
+          sendGeminiAlert(env, `COMPLETED ${jobId} (${job.stage})`, {
+            job_id: jobId,
+            backend: usedBackend,
+            step: job.current_step,
+            best_val_loss: job.best_val_loss,
+            eval_score: evalScore ?? job.eval_score,
+          })
+        );
+      } else if (finalStatus === "failed") {
+        if (safeErr) {
+          let derivedModelFamily = "unknown";
+          try {
+            const parsedCfg = JSON.parse(job.config_json || "{}");
+            if (isPlainObject(parsedCfg) && parsedCfg.model_id != null) {
+              derivedModelFamily = sanitizeUntrusted(parsedCfg.model_id, 64) || "unknown";
+            }
+          } catch {
+            derivedModelFamily = "unknown";
+          }
+          const memOutcome = /\b(out of memory|oom|cuda out of memory)\b/i.test(safeErr)
             ? "oom"
-            : lower.includes("nan")
+            : /\bnan\b/i.test(safeErr)
             ? "nan_spike"
+            : /\b(timeout|timed out|deadline|watchdog)\b/i.test(safeErr)
+            ? "timeout"
             : "regression";
-          await env.DB.prepare(
-            `INSERT OR IGNORE INTO ace_memory (lesson_id, model_family, backend, outcome, config_signature, lesson_summary)
-             VALUES (?, ?, ?, ?, ?, ?)`
-          )
-            .bind(
+          await env.DB.batch([
+            env.DB.prepare(
+              `INSERT OR IGNORE INTO ace_memory (lesson_id, model_family, backend, outcome, config_signature, lesson_summary)
+               VALUES (?, ?, ?, ?, ?, ?)`
+            ).bind(
               `${jobId}-${crypto.randomUUID()}`,
-              sanitizeUntrusted(body.model_family, 64),
-              usedBackend,
+              derivedModelFamily,
+              usedBackend || "unknown",
               memOutcome,
               sanitizeUntrusted(body.config_signature ?? "default", 120),
               safeErr
-            )
-            .run();
+            ),
+            env.DB.prepare(
+              `DELETE FROM ace_memory
+               WHERE lesson_id NOT IN (
+                 SELECT lesson_id FROM ace_memory ORDER BY created_at DESC LIMIT ${MAX_ACE_MEMORY_ROWS}
+               )`
+            ),
+          ]);
         }
-        await sendGeminiAlert(env, `FATAL ${jobId} on ${usedBackend}`, {
-          job_id: jobId,
-          backend: usedBackend,
-          retries: nextRetry,
-          untrusted_error_excerpt: safeErr,
-        });
+        ctx.waitUntil(
+          sendGeminiAlert(env, `FATAL ${jobId} on ${usedBackend}`, {
+            job_id: jobId,
+            backend: usedBackend,
+            retries: nextRetry,
+            preempts: nextPreempt,
+            untrusted_error_excerpt: safeErr,
+          })
+        );
       }
 
-      return json({ status: nextStatus, eval_score: evalScore ?? job.eval_score });
+      return json({ status: finalStatus, eval_score: evalScore ?? job.eval_score });
     }
 
     if (request.method === "POST" && path === "/command") {
-      const action = String(body.action ?? "");
-      const jobId = String(body.job_id ?? "");
-      if (!isSafeId(jobId)) {
-        return json({ error: "Invalid job_id" }, 400);
+      if (typeof body.action !== "string" || !isSafeId(body.job_id)) {
+        return json({ error: "Invalid action or job_id" }, 400);
       }
-      if (action === "pause" || action === "cancel") {
-        const st = action === "pause" ? "paused" : "cancelled";
-        const allowed = action === "pause" ? "('queued', 'preempted', 'running')" : "('queued', 'preempted', 'running', 'paused')";
-        const upd = await env.DB.prepare(`UPDATE jobs SET status = ?, updated_at = unixepoch() WHERE job_id = ? AND status IN ${allowed}`)
+      const action = body.action;
+      const jobId = body.job_id;
+      if (action === "pause" || action === "cancel" || action === "prune") {
+        const st = action === "pause" ? "paused" : action === "cancel" ? "cancelled" : "pruned";
+        const allowed =
+          action === "pause"
+            ? "('queued', 'preempted', 'running')"
+            : "('queued', 'preempted', 'running', 'paused')";
+        const upd = await env.DB.prepare(
+          `UPDATE jobs SET status = ?, updated_at = unixepoch() WHERE job_id = ? AND status IN ${allowed}`
+        )
           .bind(st, jobId)
           .run();
         if (upd.meta.changes === 0) {
-          const exists = await env.DB.prepare(`SELECT status FROM jobs WHERE job_id = ?`).bind(jobId).first<{ status: string }>();
+          const exists = await env.DB.prepare(`SELECT status FROM jobs WHERE job_id = ?`)
+            .bind(jobId)
+            .first<{ status: string }>();
           if (!exists) return json({ error: "Job not found" }, 404);
           return json({ error: `Cannot ${action} job in status ${exists.status}` }, 409);
+        }
+        if (st === "cancelled" || st === "pruned") {
+          await cascadeFailedDependencies(env.DB);
         }
         return json({ ok: true, job_id: jobId, status: st });
       }
       if (action === "retry") {
-        const targetBackend = body.target_backend != null ? String(body.target_backend) : null;
-        if (targetBackend !== null && !VALID_BACKENDS.has(targetBackend)) {
-          return json({ error: "Invalid target_backend" }, 400);
+        let targetBackend: string | null = null;
+        if (body.target_backend !== undefined && body.target_backend !== null) {
+          if (typeof body.target_backend !== "string" || !VALID_BACKENDS.has(body.target_backend)) {
+            return json({ error: "Invalid target_backend" }, 400);
+          }
+          targetBackend = body.target_backend;
         }
         if (body.patch !== undefined) {
           if (!isPlainObject(body.patch) || JSON.stringify(body.patch).length > 4096) {
             return json({ error: "Invalid or oversized patch" }, 400);
           }
         }
-        const job = await env.DB.prepare(`SELECT status, worker_instance_id, config_json FROM jobs WHERE job_id = ?`)
+        const job = await env.DB.prepare(
+          `SELECT status, stage, target_backend, worker_instance_id, config_json FROM jobs WHERE job_id = ?`
+        )
           .bind(jobId)
-          .first<{ status: string; worker_instance_id: string | null; config_json: string }>();
+          .first<{
+            status: string;
+            stage: string;
+            target_backend: string;
+            worker_instance_id: string | null;
+            config_json: string;
+          }>();
         if (!job) return json({ error: "Job not found" }, 404);
-        if (job.status === "running" || job.status === "completed" || job.worker_instance_id !== null) {
+        if (job.status === "completed") {
+          return json({ error: "Cannot retry completed job" }, 409);
+        }
+        if (job.status === "running" || job.worker_instance_id !== null) {
           return json({ error: "Cannot retry job with active worker" }, 409);
         }
         let parsedCfg: Record<string, unknown> = {};
@@ -972,10 +1531,24 @@ export default {
           parsedCfg = {};
         }
         const cfg = { ...parsedCfg, ...(body.patch ?? {}) };
+        const serializedCfg = JSON.stringify(cfg);
+        if (serializedCfg.length > MAX_CONFIG_JSON_BYTES) {
+          return json({ error: "Merged config_json exceeds 32KB limit" }, 400);
+        }
+        const effectiveBackend = targetBackend ?? job.target_backend;
+        if (cfg.engine === "vision") {
+          if (!VISION_VALID_STAGES.has(job.stage)) {
+            return json({ error: "Vision engine only supports train, eval, or proxy_search stages" }, 400);
+          }
+          if (VISION_BLOCKED_BACKENDS.has(effectiveBackend)) {
+            return json({ error: "Vision engine does not support kaggle_t4 or local_4060" }, 400);
+          }
+        }
         const upd = await env.DB.prepare(
           `UPDATE jobs
            SET status = 'queued',
                retry_count = 0,
+               preempt_count = 0,
                worker_instance_id = NULL,
                running_backend = NULL,
                config_json = ?,
@@ -983,10 +1556,10 @@ export default {
                updated_at = unixepoch()
            WHERE job_id = ? AND status != 'running' AND status != 'completed' AND worker_instance_id IS NULL`
         )
-          .bind(JSON.stringify(cfg), targetBackend, jobId)
+          .bind(serializedCfg, targetBackend, jobId)
           .run();
         if (upd.meta.changes === 0) {
-          return json({ error: "Cannot retry running job" }, 409);
+          return json({ error: "Cannot retry running or completed job" }, 409);
         }
         return json({ ok: true, job_id: jobId, status: "queued" });
       }
@@ -1014,11 +1587,17 @@ export default {
       const fmt = url.searchParams.get("format") ?? "json";
       const aggregate = url.searchParams.get("aggregate") === "true";
 
-      const where: string[] = [
-        `j.job_id NOT LIKE 'smoke%'`,
-        `(j.config_json IS NULL OR NOT json_valid(j.config_json) OR json_extract(j.config_json, '$.model_id') IS NOT 'smoke-test')`,
-      ];
+      const where: string[] = [];
       const binds: unknown[] = [];
+      if (!studyId) {
+        where.push(
+          `j.job_id NOT LIKE 'smoke%'`,
+          `(j.config_json IS NULL OR NOT json_valid(j.config_json) OR json_extract(j.config_json, '$.model_id') IS NOT 'smoke-test')`
+        );
+      }
+      if (aggregate) {
+        where.push(`j.status = 'completed'`);
+      }
       if (project) {
         where.push(`j.project = ?`);
         binds.push(project);
@@ -1027,19 +1606,33 @@ export default {
         where.push(`j.study_id = ?`);
         binds.push(studyId);
       }
+      const whereClause = where.length > 0 ? `WHERE ${where.join(" AND ")}` : "";
 
       const rowLimit = aggregate ? 2000 : 200;
-      const sql = `
+      const sql = aggregate
+        ? `
+        SELECT j.job_id, j.study_id, j.project, j.stage, j.status, j.target_backend, j.fallback_backend,
+               j.current_step, j.max_steps, j.best_val_loss, j.eval_score,
+               CASE WHEN json_valid(j.config_json) THEN json_extract(j.config_json, '$.model_id') END AS model_id,
+               CASE WHEN json_valid(j.config_json) THEN json_extract(j.config_json, '$.seed') END AS seed,
+               CASE WHEN json_valid(j.config_json) THEN json_extract(j.config_json, '$.lr') END AS lr,
+               CASE WHEN json_valid(j.config_json) THEN json_extract(j.config_json, '$.lora_r') END AS lora_r,
+               j.updated_at
+        FROM jobs j
+        ${whereClause}
+        ORDER BY j.updated_at DESC, j.job_id ASC
+        LIMIT ${rowLimit + 1}`
+        : `
         WITH selected_jobs AS (
-          SELECT j.job_id, j.study_id, j.project, j.stage, j.status, j.target_backend,
+          SELECT j.job_id, j.study_id, j.project, j.stage, j.status, j.target_backend, j.fallback_backend,
                  j.current_step, j.max_steps, j.best_val_loss, j.eval_score,
                  j.config_json, j.updated_at
           FROM jobs j
-          WHERE ${where.join(" AND ")}
+          ${whereClause}
           ORDER BY j.updated_at DESC, j.job_id ASC
-          LIMIT ${rowLimit}
+          LIMIT ${rowLimit + 1}
         )
-        SELECT j.job_id, j.study_id, j.project, j.stage, j.status, j.target_backend,
+        SELECT j.job_id, j.study_id, j.project, j.stage, j.status, j.target_backend, j.fallback_backend,
                j.current_step, j.max_steps, j.best_val_loss, j.eval_score,
                CASE WHEN json_valid(j.config_json) THEN json_extract(j.config_json, '$.model_id') END AS model_id,
                CASE WHEN json_valid(j.config_json) THEN json_extract(j.config_json, '$.seed') END AS seed,
@@ -1054,7 +1647,9 @@ export default {
         ORDER BY j.updated_at DESC, j.job_id ASC`;
 
       const res = await env.DB.prepare(sql).bind(...binds).all<Record<string, unknown>>();
-      const rows = res.results ?? [];
+      const fetchedRows = res.results ?? [];
+      let truncated = fetchedRows.length > rowLimit;
+      const rows = truncated ? fetchedRows.slice(0, rowLimit) : fetchedRows;
 
       if (aggregate) {
         const groups = new Map<string, { trial_id: string; rows: Record<string, unknown>[] }>();
@@ -1065,6 +1660,7 @@ export default {
           entry.rows.push(r);
           groups.set(key, entry);
         }
+        if (groups.size > 200) truncated = true;
         const meanStd = (vals: number[]) => {
           if (!vals.length) return { mean: null, std: null };
           const m = vals.reduce((a, b) => a + b, 0) / vals.length;
@@ -1124,7 +1720,7 @@ export default {
           ];
           return textResponse(lines.join("\n"), "text/markdown; charset=utf-8");
         }
-        return json({ count: aggRows.length, rows: aggRows });
+        return json({ count: aggRows.length, truncated, rows: aggRows });
       }
 
       if (fmt === "tex") {
@@ -1143,7 +1739,7 @@ export default {
 
       if (fmt === "csv") {
         const cols = [
-          "job_id", "study_id", "project", "stage", "status", "target_backend",
+          "job_id", "study_id", "project", "stage", "status", "target_backend", "fallback_backend",
           "model_id", "seed", "lr", "lora_r", "current_step", "max_steps",
           "best_val_loss", "eval_score", "peak_vram_mb", "avg_tps", "updated_at",
         ];
@@ -1163,14 +1759,24 @@ export default {
         return textResponse([header, sep, ...bodyLines].join("\n"), "text/markdown; charset=utf-8");
       }
 
-      return json({ count: rows.length, rows });
+      return json({ count: rows.length, truncated, rows });
     }
 
     if (request.method === "GET" && path === "/status") {
       await refreshExpiredQuotas(env.DB);
-      const [runnable, recent, quotas, lessons] = await Promise.all([
+      const [runnable, runnableCount, recent, blocked, quotas, lessons] = await Promise.all([
         env.DB.prepare(
-          `SELECT j.job_id, j.parent_job_id, j.study_id, j.project, j.stage, j.status, j.priority, j.target_backend, j.fallback_backend, j.running_backend, j.current_step, j.max_steps, j.best_val_loss, j.eval_score, p.eval_score AS parent_eval_score, j.config_json, j.retry_count, j.last_heartbeat_at
+          `SELECT j.job_id, j.parent_job_id, j.study_id, j.project, j.stage, j.status, j.priority,
+                  j.target_backend, j.fallback_backend, j.running_backend, j.current_step, j.max_steps,
+                  j.best_val_loss, j.eval_score, p.eval_score AS parent_eval_score,
+                  CASE WHEN json_valid(j.config_json) THEN json_object(
+                    'engine', COALESCE(json_extract(j.config_json, '$.engine'), 'llm'),
+                    'model_id', json_extract(j.config_json, '$.model_id'),
+                    'input_jsonl', json_extract(j.config_json, '$.input_jsonl'),
+                    'dataset_path', json_extract(j.config_json, '$.dataset_path'),
+                    'min_eval_score', json_extract(j.config_json, '$.min_eval_score')
+                  ) ELSE '{}' END AS config_json,
+                  j.retry_count, j.preempt_count, j.last_heartbeat_at
            FROM jobs j
            LEFT JOIN jobs p ON j.parent_job_id = p.job_id
            WHERE j.status IN ('queued', 'preempted', 'running')
@@ -1184,15 +1790,46 @@ export default {
            LIMIT 100`
         ).all(),
         env.DB.prepare(
-          `SELECT job_id, study_id, project, stage, status, target_backend, current_step, max_steps, best_val_loss, eval_score, config_json, updated_at
+          `SELECT COUNT(*) AS total
+           FROM jobs j
+           LEFT JOIN jobs p ON j.parent_job_id = p.job_id
+           WHERE j.status IN ('queued', 'preempted', 'running')
+             AND (j.parent_job_id IS NULL OR p.status = 'completed')
+             AND NOT EXISTS (
+               SELECT 1 FROM job_dependencies d
+               JOIN jobs dp ON d.parent_job_id = dp.job_id
+               WHERE d.job_id = j.job_id AND dp.status != 'completed'
+             )`
+        ).first<{ total: number }>(),
+        env.DB.prepare(
+          `SELECT job_id, study_id, project, stage, status, target_backend, fallback_backend,
+                  current_step, max_steps, best_val_loss, eval_score,
+                  CASE WHEN json_valid(config_json) THEN json_object(
+                    'engine', COALESCE(json_extract(config_json, '$.engine'), 'llm'),
+                    'model_id', json_extract(config_json, '$.model_id')
+                  ) ELSE '{}' END AS config_json,
+                  updated_at
            FROM jobs ORDER BY updated_at DESC LIMIT 20`
+        ).all(),
+        env.DB.prepare(
+          `SELECT j.job_id, j.parent_job_id, j.status
+           FROM jobs j
+           WHERE j.status IN ('queued', 'preempted', 'paused')
+             AND (
+               EXISTS (SELECT 1 FROM jobs p WHERE p.job_id = j.parent_job_id AND p.status IN ('failed', 'cancelled', 'pruned'))
+               OR EXISTS (SELECT 1 FROM job_dependencies d JOIN jobs dp ON d.parent_job_id = dp.job_id WHERE d.job_id = j.job_id AND dp.status IN ('failed', 'cancelled', 'pruned'))
+             )
+           LIMIT 50`
         ).all(),
         env.DB.prepare(`SELECT * FROM backend_quotas`).all(),
         env.DB.prepare(`SELECT * FROM ace_memory ORDER BY created_at DESC LIMIT 10`).all(),
       ]);
+      const truncated = Number(runnableCount?.total ?? 0) > 100;
       return json({
         runnable: runnable.results,
+        truncated,
         recent_jobs: recent.results,
+        blocked_jobs: blocked.results,
         quotas: quotas.results,
         ace_memory: lessons.results,
       });
@@ -1202,14 +1839,32 @@ export default {
   },
 
   async scheduled(_event: ScheduledEvent, env: Env, _ctx: ExecutionContext): Promise<void> {
+    const logErr = (label: string, err: unknown) => {
+      console.error(label, redactSecrets(err instanceof Error ? `${err.name}: ${err.message}` : String(err ?? "unknown")));
+    };
+
     try {
       await refreshExpiredQuotas(env.DB);
     } catch (err) {
-      console.error("scheduled refreshExpiredQuotas failed:", err);
+      logErr("scheduled refreshExpiredQuotas failed:", err);
     }
 
     let zombieResults: { job_id: string; status: string }[] = [];
     try {
+      const preReap = await env.DB.prepare(
+        `SELECT job_id, running_backend,
+                MAX(60, unixepoch() - COALESCE(last_heartbeat_at, started_at, updated_at)) AS est_sec
+         FROM jobs
+         WHERE status = 'running' AND COALESCE(last_heartbeat_at, updated_at) < unixepoch() - 300`
+      ).all<{ job_id: string; running_backend: string | null; est_sec: number }>();
+      const preMap = new Map<string, { backend: string | null; estSec: number }>();
+      for (const row of preReap.results ?? []) {
+        preMap.set(row.job_id, {
+          backend: row.running_backend,
+          estSec: Math.min(3600, Math.max(60, Number(row.est_sec ?? 60))),
+        });
+      }
+
       const zombies = await env.DB.prepare(
         `UPDATE jobs
          SET status = CASE WHEN retry_count + 1 < max_retries THEN 'preempted' ELSE 'failed' END,
@@ -1222,8 +1877,35 @@ export default {
          RETURNING job_id, status`
       ).all<{ job_id: string; status: string }>();
       zombieResults = zombies.results ?? [];
+
+      const debitByBackend = new Map<string, { sec: number; cents: number }>();
+      for (const z of zombieResults) {
+        const info = preMap.get(z.job_id);
+        if (!info || !info.backend || !VALID_BACKENDS.has(info.backend)) continue;
+        const estCents = estimateBackendCents(info.backend, info.estSec);
+        const cur = debitByBackend.get(info.backend) ?? { sec: 0, cents: 0 };
+        cur.sec += info.estSec;
+        cur.cents += estCents;
+        debitByBackend.set(info.backend, cur);
+      }
+      if (debitByBackend.size > 0) {
+        const debitStmts = Array.from(debitByBackend.entries()).map(([bk, d]) =>
+          env.DB.prepare(
+            `UPDATE backend_quotas
+             SET used_sec = used_sec + ?, used_cents = used_cents + ?, updated_at = unixepoch()
+             WHERE backend = ?`
+          ).bind(d.sec, d.cents, bk)
+        );
+        await env.DB.batch(debitStmts);
+      }
     } catch (err) {
-      console.error("scheduled zombie reap failed:", err);
+      logErr("scheduled zombie reap failed:", err);
+    }
+
+    try {
+      await cascadeFailedDependencies(env.DB);
+    } catch (err) {
+      logErr("scheduled DAG cascade failed:", err);
     }
 
     try {
@@ -1237,7 +1919,7 @@ export default {
            AND MAX(COALESCE(last_heartbeat_at, 0), COALESCE(updated_at, 0)) < unixepoch() - 300`
       ).run();
     } catch (err) {
-      console.error("scheduled stale worker cleanup failed:", err);
+      logErr("scheduled stale worker cleanup failed:", err);
     }
 
     try {
@@ -1252,7 +1934,7 @@ export default {
          )`
       ).run();
     } catch (err) {
-      console.error("scheduled active_sessions reconciliation failed:", err);
+      logErr("scheduled active_sessions reconciliation failed:", err);
     }
 
     try {
@@ -1260,15 +1942,15 @@ export default {
         `DELETE FROM telemetry WHERE id IN (SELECT id FROM telemetry WHERE ts < unixepoch() - 604800 LIMIT 5000)`
       ).run();
     } catch (err) {
-      console.error("scheduled telemetry prune failed:", err);
+      logErr("scheduled telemetry prune failed:", err);
     }
 
     try {
       await env.DB.prepare(
-        `UPDATE checkpoints SET tier = 'r2' WHERE tier = 'deleting' AND created_at < unixepoch() - 600`
+        `UPDATE checkpoints SET tier = 'r2', deleting_at = NULL WHERE tier = 'deleting' AND COALESCE(deleting_at, 0) < unixepoch() - 600`
       ).run();
     } catch (err) {
-      console.error("scheduled stuck R2 GC sweep failed:", err);
+      logErr("scheduled stuck R2 GC sweep failed:", err);
     }
 
     const fatalZombies = zombieResults.filter((z) => z.status === "failed");
@@ -1278,18 +1960,18 @@ export default {
           `scheduled zombie alerts skipped (${fatalZombies.length} fatal): ALERT_WEBHOOK_URL or ALERT_WEBHOOK_SECRET missing`
         );
       } else {
-        const toAlert = fatalZombies.slice(0, 5);
-        for (const z of toAlert) {
-          try {
-            await sendGeminiAlert(env, `ZOMBIE FATAL ${z.job_id}`, { job_id: z.job_id });
-          } catch (err) {
-            console.error("scheduled zombie alert failed:", err);
-          }
-        }
-        if (fatalZombies.length > toAlert.length) {
-          console.warn(
-            `scheduled zombie alerts capped: sent ${toAlert.length}/${fatalZombies.length}`
-          );
+        try {
+          const title =
+            fatalZombies.length === 1
+              ? `ZOMBIE FATAL ${fatalZombies[0].job_id}`
+              : `ZOMBIE FATAL (${fatalZombies.length} jobs)`;
+          await sendGeminiAlert(env, title, {
+            count: fatalZombies.length,
+            job_ids: fatalZombies.slice(0, 20).map((z) => z.job_id),
+            truncated: fatalZombies.length > 20,
+          });
+        } catch (err) {
+          logErr("scheduled zombie alert failed:", err);
         }
       }
     }

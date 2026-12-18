@@ -24,6 +24,8 @@ def test_spdx_license_header_script_passes():
         cwd=str(REPO_ROOT),
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
     )
     assert res.returncode == 0, f"Header check failed:\n{res.stdout}\n{res.stderr}"
 

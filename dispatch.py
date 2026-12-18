@@ -6,12 +6,15 @@ from __future__ import annotations
 import argparse
 import base64
 import ctypes
+import http.client
 import io
 import json
+import math
 import os
 import re
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -53,10 +56,111 @@ _LOCAL_PROCS: list[subprocess.Popen[Any]] = []
 _LAST_DISPATCH_ERRORS = 0
 KAGGLE_PUSH_COOLDOWN_SEC = 90.0
 TRIGGER_COOLDOWN_SEC = 90.0
+MODAL_CLI_TIMEOUT_SEC = 300
 _CREATE_NO_WINDOW = 0x08000000
 _ALWAYS_STRIP_ENV = frozenset({"AI_HUB_ADMIN_TOKEN", "ALERT_WEBHOOK_SECRET", "ALERT_WEBHOOK_URL"})
 _VALID_MODAL_BACKENDS = frozenset({"modal_l4", "modal_a100"})
 _VALID_MODAL_ENGINES = frozenset({"", "qlora", "llm", "vision"})
+_FREE_BACKENDS = frozenset({"local_4060", "kaggle_t4", "kaggle_tpu", "lightning_t4", "molab_96g", "gh_actions"})
+_PAID_BACKENDS = frozenset({"modal_l4", "modal_a100"})
+_VISION_BACKENDS = frozenset({"modal_l4", "modal_a100"})
+_SAFE_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*$")
+
+SUPPORTED_STAGES_BY_BACKEND: dict[str, frozenset[str]] = {
+    "gh_actions": frozenset({"data_prep", "eval"}),
+    "kaggle_t4": frozenset({"train", "proxy_search"}),
+    "kaggle_tpu": frozenset({"train", "proxy_search"}),
+    "local_4060": frozenset({"train", "proxy_search"}),
+    "lightning_t4": frozenset({"train", "proxy_search"}),
+    "molab_96g": frozenset({"train", "proxy_search"}),
+    "modal_l4": frozenset({"train", "proxy_search", "eval", "merge", "steer"}),
+    "modal_a100": frozenset({"train", "proxy_search", "eval", "merge", "steer"}),
+}
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Block HTTP 3xx redirects so Authorization headers cannot leak."""
+
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> Any:
+        raise urllib.error.HTTPError(
+            req.full_url,
+            code,
+            f"HTTP redirect ({code}) blocked to protect Authorization header",
+            headers,
+            fp,
+        )
+
+
+_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirectHandler())
+_ORIG_URLOPEN = urllib.request.urlopen
+
+
+def _urlopen_no_redirect(req: urllib.request.Request, timeout: float = 20) -> Any:
+    if urllib.request.urlopen is not _ORIG_URLOPEN:
+        return urllib.request.urlopen(req, timeout=timeout)
+    return _NO_REDIRECT_OPENER.open(req, timeout=timeout)
+
+
+def _atomic_write_text(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_name, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _cooldown_state_path() -> Path:
+    override = (os.environ.get("AI_HUB_DISPATCH_STATE_FILE") or "").strip()
+    if override:
+        return Path(override)
+    return REPO_ROOT / ".dispatch_cooldowns.json"
+
+
+def _persisted_cooldown_active(key: str, window_sec: float) -> bool:
+    path = _cooldown_state_path()
+    try:
+        if not path.exists():
+            return False
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return False
+        ts = data.get(key)
+        if isinstance(ts, (int, float)) and not isinstance(ts, bool):
+            return (time.time() - float(ts)) < window_sec
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+        return False
+    return False
+
+
+def _record_persisted_cooldown(key: str) -> None:
+    path = _cooldown_state_path()
+    now = time.time()
+    data: dict[str, float] = {}
+    try:
+        if path.exists():
+            loaded = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                data = {
+                    str(k): float(v)
+                    for k, v in loaded.items()
+                    if isinstance(v, (int, float)) and not isinstance(v, bool) and (now - float(v)) < 3600.0
+                }
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+        data = {}
+    data[key] = now
+    try:
+        _atomic_write_text(path, json.dumps(data))
+    except OSError:
+        pass
 
 
 def set_windows_keep_awake(enable: bool) -> None:
@@ -91,7 +195,9 @@ def _reap_local_procs() -> None:
 
 
 def _hub_get(hub_url: str, token: str, path: str) -> bytes:
-    parsed = urllib.parse.urlparse(hub_url)
+    clean_url = (hub_url or "").strip()
+    clean_token = (token or "").strip()
+    parsed = urllib.parse.urlparse(clean_url)
     if not parsed.hostname:
         raise ValueError("AI_HUB_URL must include a valid hostname")
     if parsed.username is not None or parsed.password is not None:
@@ -99,23 +205,27 @@ def _hub_get(hub_url: str, token: str, path: str) -> bytes:
     if not (parsed.scheme == "https" or (parsed.scheme == "http" and parsed.hostname in ("127.0.0.1", "localhost"))):
         raise ValueError("AI_HUB_URL must use https://")
     req = urllib.request.Request(
-        f"{hub_url.rstrip('/')}{path}",
+        f"{clean_url.rstrip('/')}{path}",
         headers={
-            "Authorization": f"Bearer {token}",
+            "Authorization": f"Bearer {clean_token}",
             "User-Agent": "AI-Hub-Dispatcher/2.0",
         },
         method="GET",
     )
     for attempt in range(2):
         try:
-            with urllib.request.urlopen(req, timeout=20) as resp:
+            with _urlopen_no_redirect(req, timeout=20) as resp:
                 return resp.read()
         except urllib.error.HTTPError as exc:
-            if attempt == 0 and exc.code in (502, 503, 504):
+            if attempt == 0 and exc.code in (429, 502, 503, 504):
+                try:
+                    exc.close()
+                except Exception:
+                    pass
                 time.sleep(1.0)
                 continue
             raise
-        except (urllib.error.URLError, TimeoutError):
+        except (urllib.error.URLError, TimeoutError, ConnectionError, http.client.HTTPException):
             if attempt == 0:
                 time.sleep(1.0)
                 continue
@@ -124,7 +234,14 @@ def _hub_get(hub_url: str, token: str, path: str) -> bytes:
 
 
 def get_hub_status(hub_url: str, token: str) -> dict[str, Any]:
-    return json.loads(_hub_get(hub_url, token, "/status").decode("utf-8"))
+    raw = _hub_get(hub_url, token, "/status")
+    try:
+        decoded = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise RuntimeError(f"Invalid JSON from /status: {exc}") from exc
+    if not isinstance(decoded, dict):
+        raise RuntimeError(f"Expected JSON object from /status, got {type(decoded).__name__}")
+    return decoded
 
 
 def export_research_report(hub_url: str, token: str, project: str = "", fmt: str = "md") -> str:
@@ -132,7 +249,7 @@ def export_research_report(hub_url: str, token: str, project: str = "", fmt: str
     if project:
         params["project"] = project
     qs = urllib.parse.urlencode(params)
-    return _hub_get(hub_url, token, f"/export?{qs}").decode("utf-8")
+    return _hub_get(hub_url, token, f"/export?{qs}").decode("utf-8", errors="replace")
 
 
 def clean_subprocess_env(strip_worker_secrets: bool = False) -> dict[str, str]:
@@ -146,10 +263,15 @@ def clean_subprocess_env(strip_worker_secrets: bool = False) -> dict[str, str]:
     return env
 
 
-def kaggle_kernel_is_idle(slug: str) -> bool:
+def kaggle_kernel_status(slug: str) -> str:
+    """Return 'idle', 'busy', or 'error' for a Kaggle kernel slug."""
+    clean_slug = (slug or "").strip()
+    if not _SAFE_SLUG_RE.match(clean_slug):
+        print(f"[DISPATCH] Invalid Kaggle kernel slug {slug!r}.", file=sys.stderr)
+        return "error"
     try:
         res = subprocess.run(
-            ["kaggle", "kernels", "status", slug],
+            ["kaggle", "kernels", "status", clean_slug],
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -160,30 +282,42 @@ def kaggle_kernel_is_idle(slug: str) -> bool:
             **_cli_subprocess_kwargs(),
         )
     except (subprocess.TimeoutExpired, FileNotFoundError, OSError) as exc:
-        print(f"[DISPATCH] Error checking Kaggle kernel status for {slug}: {exc}")
-        return False
+        print(f"[DISPATCH] Error checking Kaggle kernel status for {clean_slug}: {exc}", file=sys.stderr)
+        return "error"
     stdout = (res.stdout or "").upper()
     out = stdout + "\n" + (res.stderr or "").upper()
     if re.search(r"\bHTTP\s*404\b|\b404\s*[-:]?\s*(?:CLIENT\s+ERROR|NOT\s+FOUND)\b|KERNEL\s+.*\bNOT\s+FOUND\b", out):
-        print(f"[DISPATCH] WARNING: Kaggle kernel {slug!r} returned 404 (not found); treating as idle for initial push.")
-        return True
+        print(f"[DISPATCH] WARNING: Kaggle kernel {clean_slug!r} returned 404 (not found); treating as idle for initial push.")
+        return "idle"
     if res.returncode != 0:
-        return False
+        print(
+            f"[DISPATCH] Kaggle status CLI failed for {clean_slug} (rc={res.returncode}): {(res.stderr or res.stdout).strip()[:300]}",
+            file=sys.stderr,
+        )
+        return "error"
     if any(err in out for err in ("401", "403", "UNAUTHORIZED", "FORBIDDEN", "EXCEPTION", "TIMED OUT")):
-        return False
+        print(f"[DISPATCH] Kaggle status auth/error for {clean_slug}: {out.strip()[:300]}", file=sys.stderr)
+        return "error"
     if re.search(
         r'HAS\s+STATUS\s+"(?:KERNELWORKERSTATUS\.)?(?:QUEUED|RUNNING|CANCELREQUESTED|CANCEL_REQUESTED)"'
         r'|\bKERNELWORKERSTATUS\.(?:QUEUED|RUNNING|CANCELREQUESTED|CANCEL_REQUESTED)\b',
         out,
     ):
-        return False
+        return "busy"
     if re.search(
         r'HAS\s+STATUS\s+"(?:KERNELWORKERSTATUS\.)?(?:COMPLETE|ERROR|CANCEL_ACKNOWLEDGED|NEW)"'
         r'|\bKERNELWORKERSTATUS\.(?:COMPLETE|ERROR|CANCEL_ACKNOWLEDGED|NEW)\b',
         stdout,
     ):
-        return True
-    return bool(re.fullmatch(r"\s*(?:COMPLETE|ERROR|CANCEL_ACKNOWLEDGED|NEW)\s*", stdout))
+        return "idle"
+    if re.fullmatch(r"\s*(?:COMPLETE|ERROR|CANCEL_ACKNOWLEDGED|NEW)\s*", stdout):
+        return "idle"
+    print(f"[DISPATCH] Unrecognized Kaggle status output for {clean_slug}: {stdout.strip()[:200]}", file=sys.stderr)
+    return "error"
+
+
+def kaggle_kernel_is_idle(slug: str) -> bool:
+    return kaggle_kernel_status(slug) == "idle"
 
 
 def _split_future_imports(entry_code: str) -> tuple[list[str], list[str]]:
@@ -238,12 +372,10 @@ def _build_kaggle_bundle(kdir: Path, entry_script: Path, deps: list[tuple[Path, 
     entry_code = entry_script.read_text(encoding="utf-8")
     bundle_name = "bundled_run.py"
     bootstrap = (
-        "import base64, io, sys, zipfile\n"
+        "import atexit, base64, io, shutil, sys, tempfile, zipfile\n"
         "from pathlib import Path\n"
-        "_BUNDLE_DIR = Path('/tmp/ai_hub_kaggle_bundle')\n"
-        "_BUNDLE_DIR.mkdir(parents=True, exist_ok=True)\n"
-        "for _stale_py in _BUNDLE_DIR.rglob('*.py'):\n"
-        "    _stale_py.unlink(missing_ok=True)\n"
+        "_BUNDLE_DIR = Path(tempfile.mkdtemp(prefix='ai_hub_kaggle_bundle_'))\n"
+        "atexit.register(lambda: shutil.rmtree(_BUNDLE_DIR, ignore_errors=True))\n"
         f"with zipfile.ZipFile(io.BytesIO(base64.b64decode({b64!r}))) as _zf:\n"
         "    _zf.extractall(_BUNDLE_DIR)\n"
         "if str(_BUNDLE_DIR) not in sys.path:\n"
@@ -252,23 +384,26 @@ def _build_kaggle_bundle(kdir: Path, entry_script: Path, deps: list[tuple[Path, 
     future_lines, body_lines = _split_future_imports(entry_code)
     bundled_src = "".join(future_lines) + bootstrap + "".join(body_lines)
     compile(bundled_src, bundle_name, "exec")
-    (kdir / bundle_name).write_text(bundled_src, encoding="utf-8")
+    _atomic_write_text(kdir / bundle_name, bundled_src)
     return bundle_name
 
 
 def trigger_kaggle(backend: str) -> bool:
     prof = KAGGLE_PROFILES[backend]
     slug = str(prof.get("id") or "").strip()
-    if not slug or slug.startswith("your-kaggle-username/"):
-        print(f"[DISPATCH] Skip {backend}: placeholder or missing Kaggle slug ({slug!r}).")
+    if not slug or slug.startswith("your-kaggle-username/") or not _SAFE_SLUG_RE.match(slug):
+        print(f"[DISPATCH] Skip {backend}: placeholder, invalid, or missing Kaggle slug ({slug!r}).")
         return False
     last_push = _LAST_KAGGLE_PUSH.get(backend)
     if last_push is not None and (time.monotonic() - last_push) < KAGGLE_PUSH_COOLDOWN_SEC:
         print(f"[DISPATCH] Skip {backend}: within push cooldown window.")
         return False
-    if not kaggle_kernel_is_idle(prof["id"]):
-        print(f"[DISPATCH] Skip {backend}: kernel {prof['id']} busy or status check failed.")
+    st = kaggle_kernel_status(slug)
+    if st == "busy":
+        print(f"[DISPATCH] Skip {backend}: kernel {slug} is currently busy.")
         return False
+    if st != "idle":
+        raise RuntimeError(f"Kaggle kernel status check failed for {slug}")
     repo_root = Path(__file__).resolve().parent
     kdir = repo_root / prof["dir"]
     kdir.mkdir(parents=True, exist_ok=True)
@@ -277,7 +412,7 @@ def trigger_kaggle(backend: str) -> bool:
         deps.append((repo_root / "engines/train_unsloth.py", "engines/train_unsloth.py"))
     code_file = _build_kaggle_bundle(kdir, kdir / "run.py", deps)
     meta = {
-        "id": prof["id"],
+        "id": slug,
         "title": prof["title"],
         "code_file": code_file,
         "language": "python",
@@ -288,8 +423,8 @@ def trigger_kaggle(backend: str) -> bool:
         "enable_internet": True,
         "machine_shape": prof["machine_shape"],
     }
-    (kdir / "kernel-metadata.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
-    print(f"[DISPATCH] Pushing {prof['id']} ({prof['machine_shape']})...")
+    _atomic_write_text(kdir / "kernel-metadata.json", json.dumps(meta, indent=2))
+    print(f"[DISPATCH] Pushing {slug} ({prof['machine_shape']})...")
     subprocess.run(
         ["kaggle", "kernels", "push", "-p", str(kdir)],
         env=clean_subprocess_env(strip_worker_secrets=True),
@@ -302,49 +437,80 @@ def trigger_kaggle(backend: str) -> bool:
     return True
 
 
-def trigger_modal(backend: str, engine: str = "llm") -> bool:
+def trigger_modal(backend: str, engine: str = "llm", job_id: str | None = None) -> bool:
     if backend not in _VALID_MODAL_BACKENDS:
         raise ValueError(f"Unknown Modal backend: {backend!r} (expected one of {sorted(_VALID_MODAL_BACKENDS)})")
     norm_engine = (engine or "").strip().lower()
     if norm_engine not in _VALID_MODAL_ENGINES:
         raise ValueError(f"Unknown Modal engine: {engine!r} (expected one of {sorted(_VALID_MODAL_ENGINES)})")
-    last_ts = _LAST_TRIGGER_TS.get(backend)
+    clean_job_id = (job_id or "").strip() or None
+    if clean_job_id is not None and clean_job_id.startswith("-"):
+        raise ValueError(f"Invalid job_id (cannot start with '-'): {clean_job_id!r}")
+    cd_key = f"{backend}:{clean_job_id}" if clean_job_id else backend
+    last_ts = _LAST_TRIGGER_TS.get(cd_key)
     if last_ts is not None and (time.monotonic() - last_ts) < TRIGGER_COOLDOWN_SEC:
-        print(f"[DISPATCH] Skip {backend}: within launch cooldown window.")
+        print(f"[DISPATCH] Skip {cd_key}: within launch cooldown window.")
+        return False
+    if clean_job_id and _persisted_cooldown_active(cd_key, TRIGGER_COOLDOWN_SEC):
+        print(f"[DISPATCH] Skip {cd_key}: within persisted launch cooldown window.")
         return False
     fn = "run_a100" if backend == "modal_a100" else "run_l4"
     script = "modal_vision.py" if norm_engine == "vision" else "modal_worker.py"
-    print(f"[DISPATCH] Launching Modal detached worker {script}::{fn}...")
+    cmd = ["modal", "run", "--detach", f"{script}::{fn}"]
+    if clean_job_id:
+        cmd.extend(["--job-id", clean_job_id])
+    print(f"[DISPATCH] Launching Modal detached worker {script}::{fn}" + (f" (job={clean_job_id})" if clean_job_id else "") + "...")
+    # Record cooldown before subprocess if job_id is given to prevent cold-start storm on CLI timeout.
+    if clean_job_id:
+        _record_persisted_cooldown(cd_key)
     subprocess.run(
-        ["modal", "run", "--detach", f"{script}::{fn}"],
+        cmd,
         cwd=REPO_ROOT,
         env=clean_subprocess_env(strip_worker_secrets=True),
         stdin=subprocess.DEVNULL,
         check=True,
-        timeout=120,
+        timeout=MODAL_CLI_TIMEOUT_SEC,
         **_cli_subprocess_kwargs(),
     )
-    _LAST_TRIGGER_TS[backend] = time.monotonic()
+    _LAST_TRIGGER_TS[cd_key] = time.monotonic()
     return True
 
 
+def _normalize_posix_relpath(raw: str) -> str:
+    clean = (raw or "").strip().replace("\\", "/")
+    if not clean:
+        return ""
+    if clean.startswith("/") or clean.startswith("-") or re.match(r"^[A-Za-z]:/", clean):
+        raise ValueError(f"Invalid relative path: {raw!r}")
+    parts = [p for p in clean.split("/") if p not in ("", ".")]
+    if any(p == ".." for p in parts):
+        raise ValueError(f"Path traversal blocked: {raw!r}")
+    return "/".join(parts)
+
+
 def trigger_gh_actions(job_id: str, stage: str, input_jsonl: str = "") -> bool:
+    if stage not in SUPPORTED_STAGES_BY_BACKEND["gh_actions"]:
+        print(f"[DISPATCH] Skip gh_actions {job_id}: unsupported stage {stage!r}.")
+        return False
+    if not job_id or job_id.startswith("-"):
+        raise ValueError(f"Invalid job_id for gh_actions: {job_id!r}")
     cd_key = f"gh_actions:{job_id}"
     last_ts = _LAST_TRIGGER_TS.get(cd_key)
     if last_ts is not None and (time.monotonic() - last_ts) < TRIGGER_COOLDOWN_SEC:
         print(f"[DISPATCH] Skip gh_actions {job_id}: within launch cooldown window.")
         return False
     repo = os.environ.get("GH_REPO", "").strip()
-    if not repo or repo == "your-gh-user/ai-hub" or not re.match(r"^[\w.-]+/[\w.-]+$", repo):
-        raise ValueError("GH_REPO environment variable must be set to owner/repo")
+    if not repo or repo == "your-gh-user/ai-hub" or not _SAFE_SLUG_RE.match(repo):
+        raise ValueError("GH_REPO environment variable must be set to valid owner/repo")
+    norm_input = _normalize_posix_relpath(input_jsonl) if input_jsonl else ""
     cmd = [
         "gh", "workflow", "run", "data_eval_factory.yml",
         "--repo", repo,
         "-f", f"job_id={job_id}",
         "-f", f"stage={stage}",
     ]
-    if input_jsonl:
-        cmd.extend(["-f", f"input_jsonl={input_jsonl}"])
+    if norm_input:
+        cmd.extend(["-f", f"input_jsonl={norm_input}"])
     print(f"[DISPATCH] Triggering GitHub Actions for {job_id} ({stage})...")
     subprocess.run(
         cmd,
@@ -381,8 +547,38 @@ def _pid_alive(pid: int) -> bool:
         return bool(ok and code.value == 259)
     try:
         os.kill(pid, 0)
-        return True
     except PermissionError:
+        return True
+    except OSError:
+        return False
+    # P2-07: On Linux, treat zombie ('Z') or dead ('X') processes as not alive.
+    proc_stat = Path(f"/proc/{pid}/stat")
+    try:
+        stat_text = proc_stat.read_text(encoding="utf-8", errors="replace")
+        rparen = stat_text.rfind(")")
+        if rparen != -1:
+            rest = stat_text[rparen + 1 :].lstrip()
+            if rest and rest[0] in ("Z", "X"):
+                return False
+    except OSError:
+        pass
+    return True
+
+
+def _safe_unlink_if_unchanged(path: Path, orig_stat: os.stat_result) -> bool:
+    """P1-11: Guard stale lockfile unlink against TOCTOU by verifying inode and mtime_ns."""
+    try:
+        cur_stat = path.stat()
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    if cur_stat.st_ino != orig_stat.st_ino or cur_stat.st_mtime_ns != orig_stat.st_mtime_ns:
+        return False
+    try:
+        path.unlink()
+        return True
+    except FileNotFoundError:
         return True
     except OSError:
         return False
@@ -393,10 +589,12 @@ def trigger_local_4060(job_id: str | None = None) -> bool:
     lock_file = REPO_ROOT / ".local_4060.pid"
     if lock_file.exists():
         can_unlink = False
+        orig_stat: os.stat_result | None = None
         try:
+            orig_stat = lock_file.stat()
             raw_pid = lock_file.read_text(encoding="utf-8").strip()
             if not raw_pid:
-                age = time.time() - lock_file.stat().st_mtime
+                age = time.time() - orig_stat.st_mtime
                 if age < 5.0:
                     print("[DISPATCH] Local GPU lock being initialized.")
                     return False
@@ -414,11 +612,9 @@ def trigger_local_4060(job_id: str | None = None) -> bool:
         except (PermissionError, OSError, UnicodeDecodeError) as exc:
             print(f"[DISPATCH] Transient/permission error reading local GPU lock: {exc}; refusing to unlink.")
             return False
-        if can_unlink:
-            try:
-                lock_file.unlink(missing_ok=True)
-            except OSError as exc:
-                print(f"[DISPATCH] Could not remove stale local GPU lock: {exc}")
+        if can_unlink and orig_stat is not None:
+            if not _safe_unlink_if_unchanged(lock_file, orig_stat):
+                print("[DISPATCH] Local GPU lock changed concurrently; aborting unlink.")
                 return False
     try:
         fd = os.open(str(lock_file), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
@@ -443,15 +639,16 @@ def trigger_local_4060(job_id: str | None = None) -> bool:
     else:
         popen_kwargs["start_new_session"] = True
     proc: subprocess.Popen[Any] | None = None
-    tmp_lock = lock_file.with_name(f".local_4060.pid.tmp.{os.getpid()}")
     try:
+        # P0-04: Write parent PID BEFORE closing fd and spawning train_local.py;
+        # train_local.py will atomically claim ownership when existing_pid == parent_pid.
+        os.write(fd, str(os.getpid()).encode("utf-8"))
+        os.fsync(fd)
         os.close(fd)
         fd = -1
         with log_path.open("a", encoding="utf-8") as lf:
             proc = subprocess.Popen(cmd, stdout=lf, stderr=subprocess.STDOUT, **popen_kwargs)
         _LOCAL_PROCS.append(proc)
-        tmp_lock.write_text(str(proc.pid), encoding="utf-8")
-        os.replace(tmp_lock, lock_file)
     except Exception:
         if fd >= 0:
             try:
@@ -461,12 +658,20 @@ def trigger_local_4060(job_id: str | None = None) -> bool:
         if proc is not None:
             try:
                 proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=5)
             except Exception:
                 pass
             if proc in _LOCAL_PROCS:
                 _LOCAL_PROCS.remove(proc)
-        tmp_lock.unlink(missing_ok=True)
-        lock_file.unlink(missing_ok=True)
+        try:
+            if lock_file.exists() and lock_file.read_text(encoding="utf-8").strip() == str(os.getpid()):
+                lock_file.unlink(missing_ok=True)
+        except OSError:
+            pass
         raise
     return True
 
@@ -478,19 +683,32 @@ def _parse_job_config(job: dict[str, Any]) -> dict[str, Any]:
     if isinstance(raw, str) and raw.strip():
         try:
             parsed = json.loads(raw)
-            return parsed if isinstance(parsed, dict) else {}
-        except Exception:
+            if isinstance(parsed, dict):
+                return parsed
+            print(
+                f"[DISPATCH] WARNING: config_json for {job.get('job_id', '?')} decoded to {type(parsed).__name__}, expected dict.",
+                file=sys.stderr,
+            )
+            return {}
+        except Exception as exc:
+            print(
+                f"[DISPATCH] WARNING: corrupt config_json for {job.get('job_id', '?')}: {exc}",
+                file=sys.stderr,
+            )
             return {}
     return {}
 
 
 def _resolve_gate_eval_score(job: dict[str, Any], cfg: dict[str, Any]) -> float | None:
     for cand in (job.get("eval_score"), job.get("parent_eval_score"), cfg.get("winner_eval_score")):
-        if cand is not None:
-            try:
-                return float(cand)
-            except (TypeError, ValueError):
-                continue
+        if cand is None or isinstance(cand, bool):
+            continue
+        try:
+            val = float(cand)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(val):
+            return val
     return None
 
 
@@ -498,9 +716,11 @@ def dispatch_once(hub_url: str, admin_token: str, cloud_only: bool = False, min_
     global _LAST_DISPATCH_ERRORS
     _LAST_DISPATCH_ERRORS = 0
     _reap_local_procs()
+    if min_eval_score is not None and (isinstance(min_eval_score, bool) or not math.isfinite(float(min_eval_score))):
+        raise ValueError(f"min_eval_score must be a finite number, got {min_eval_score!r}")
     state = get_hub_status(hub_url, admin_token)
-    quotas = {q["backend"]: dict(q) for q in state.get("quotas", [])}
-    runnable = [j for j in state.get("runnable", []) if j["status"] in ("queued", "preempted")]
+    quotas = {q["backend"]: dict(q) for q in state.get("quotas", []) if isinstance(q, dict) and "backend" in q}
+    runnable = [j for j in state.get("runnable", []) if isinstance(j, dict) and j.get("status") in ("queued", "preempted")]
     if not runnable:
         print("[DISPATCH] Queue empty.")
         return
@@ -509,13 +729,16 @@ def dispatch_once(hub_url: str, admin_token: str, cloud_only: bool = False, min_
     dispatch_errors = 0
     for job in runnable:
         cfg = _parse_job_config(job)
-        if min_eval_score is not None and job.get("stage") == "train":
+        stage = str(job.get("stage") or "train")
+        engine = str(cfg.get("engine") or "llm").strip().lower()
+        if min_eval_score is not None and stage == "train":
             ev = _resolve_gate_eval_score(job, cfg)
-            if ev is None or ev < min_eval_score:
+            if ev is None or not math.isfinite(ev) or ev < min_eval_score:
                 print(f"[DISPATCH] Skip {job['job_id']}: gate eval_score {ev} < {min_eval_score}.")
                 continue
 
-        def _has_quota(be: str) -> tuple[bool, str]:
+        def _has_quota(be: str) -> tuple[bool, str, bool]:
+            """Return (ok, reason, is_quota_exhausted)."""
             qb = quotas.get(be, {})
             raw_mc = qb.get("max_concurrent")
             if raw_mc is None:
@@ -524,13 +747,13 @@ def dispatch_once(hub_url: str, admin_token: str, cloud_only: bool = False, min_
                 try:
                     mc = int(raw_mc)
                 except (TypeError, ValueError):
-                    return False, "invalid max_concurrent"
+                    return False, "invalid max_concurrent", False
             if mc <= 0 or (qb.get("active_sessions") or 0) >= mc:
-                return False, "at concurrency cap"
+                return False, "at concurrency cap", False
             if qb.get("weekly_limit_sec") is not None and (qb.get("used_sec") or 0) >= qb["weekly_limit_sec"] - 600:
-                return False, "hit weekly time cap"
+                return False, "hit weekly time cap", True
             if qb.get("monthly_limit_sec") is not None and (qb.get("used_sec") or 0) >= qb["monthly_limit_sec"] - 300:
-                return False, "hit monthly time cap"
+                return False, "hit monthly time cap", True
             if qb.get("monthly_limit_cents") is not None:
                 pool = qb.get("budget_pool")
                 if pool:
@@ -538,8 +761,8 @@ def dispatch_once(hub_url: str, admin_token: str, cloud_only: bool = False, min_
                 else:
                     pool_cents = qb.get("used_cents") or 0
                 if pool_cents >= qb["monthly_limit_cents"]:
-                    return False, "hit monthly budget cap"
-            return True, ""
+                    return False, "hit monthly budget cap", True
+            return True, "", False
 
         target_backend = job["target_backend"]
         fb = job.get("fallback_backend")
@@ -549,6 +772,7 @@ def dispatch_once(hub_url: str, admin_token: str, cloud_only: bool = False, min_
             and fb != target_backend
             and not (cloud_only and fb == "local_4060")
         )
+        is_free_to_paid = (target_backend in _FREE_BACKENDS) and (fb in _PAID_BACKENDS)
 
         candidates: list[str] = []
         if not (cloud_only and target_backend == "local_4060"):
@@ -562,6 +786,13 @@ def dispatch_once(hub_url: str, admin_token: str, cloud_only: bool = False, min_
 
         attempted = False
         for backend in candidates:
+            supported_stages = SUPPORTED_STAGES_BY_BACKEND.get(backend)
+            if supported_stages is not None and stage not in supported_stages:
+                print(f"[DISPATCH] Skip {job['job_id']} on {backend}: stage {stage!r} unsupported.")
+                continue
+            if engine == "vision" and backend not in _VISION_BACKENDS:
+                print(f"[DISPATCH] Skip {job['job_id']} on {backend}: vision engine unsupported.")
+                continue
             if backend == "kaggle_tpu" and str(cfg.get("model_id") or "").strip() != "smoke-test":
                 print(
                     f"[DISPATCH] WARNING: Skip {job['job_id']} on kaggle_tpu: "
@@ -581,7 +812,8 @@ def dispatch_once(hub_url: str, admin_token: str, cloud_only: bool = False, min_
                         break
                     continue
             elif backend in ("modal_l4", "modal_a100"):
-                last_ts = _LAST_TRIGGER_TS.get(backend)
+                modal_cd_key = f"{backend}:{job['job_id']}"
+                last_ts = _LAST_TRIGGER_TS.get(modal_cd_key)
                 if last_ts is not None and (time.monotonic() - last_ts) < TRIGGER_COOLDOWN_SEC:
                     print(f"[DISPATCH] Skip {job['job_id']} on {backend}: within launch cooldown window.")
                     if backend == target_backend:
@@ -595,9 +827,12 @@ def dispatch_once(hub_url: str, admin_token: str, cloud_only: bool = False, min_
                         break
                     continue
             q = quotas.setdefault(backend, {"active_sessions": 0, "max_concurrent": 1})
-            ok_q, reason_q = _has_quota(backend)
+            ok_q, reason_q, quota_exhausted = _has_quota(backend)
             if not ok_q:
                 print(f"[DISPATCH] Skip {job['job_id']} on {backend}: {reason_q}.")
+                # P0-19: Never fall back from free to paid backend when target is only busy/at concurrency cap.
+                if backend == target_backend and is_free_to_paid and not quota_exhausted:
+                    break
                 continue
 
             attempted = True
@@ -608,10 +843,14 @@ def dispatch_once(hub_url: str, admin_token: str, cloud_only: bool = False, min_
                     if dispatched:
                         pushed_kaggle.add(backend)
                 elif backend in ("modal_l4", "modal_a100"):
-                    dispatched = trigger_modal(backend, engine=str(cfg.get("engine") or "llm"))
+                    dispatched = trigger_modal(
+                        backend,
+                        engine=str(cfg.get("engine") or "llm"),
+                        job_id=job["job_id"],
+                    )
                 elif backend == "gh_actions":
                     input_jsonl = str(cfg.get("input_jsonl") or cfg.get("dataset_path") or "").strip()
-                    dispatched = trigger_gh_actions(job["job_id"], job["stage"], input_jsonl=input_jsonl)
+                    dispatched = trigger_gh_actions(job["job_id"], stage, input_jsonl=input_jsonl)
                 elif backend == "local_4060":
                     dispatched = trigger_local_4060(job["job_id"])
                 else:
@@ -620,10 +859,16 @@ def dispatch_once(hub_url: str, admin_token: str, cloud_only: bool = False, min_
             except Exception as exc:
                 dispatch_errors += 1
                 print(f"[DISPATCH] Failed {job['job_id']} on {backend}: {exc}")
+                # P0-19: Never escalate from free to paid backend on transient CLI/network error.
+                if backend == target_backend and is_free_to_paid:
+                    break
                 continue
 
             if dispatched:
                 q["active_sessions"] = (q.get("active_sessions") or 0) + 1
+                break
+            # P0-19: If free target returned False (busy/cooldown), never fall back to paid backend.
+            if backend == target_backend and is_free_to_paid:
                 break
 
         if not attempted:
@@ -681,6 +926,18 @@ def watch_loop(hub_url: str, admin_token: str, interval: int = 10, mode: str = "
 
 
 def main() -> None:
+    # P1-82: Ensure UTF-8 stdout/stderr on Windows cp1252 terminals.
+    if hasattr(sys.stdout, "reconfigure"):
+        try:
+            sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+    if hasattr(sys.stderr, "reconfigure"):
+        try:
+            sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
     parser = argparse.ArgumentParser()
     parser.add_argument("--loop", type=int, default=0, help="Poll interval in seconds (0 = run once)")
     parser.add_argument("--watch", action="store_true", help="Live dashboard view")
@@ -693,6 +950,8 @@ def main() -> None:
 
     if args.loop < 0:
         parser.error("--loop must be >= 0")
+    if args.min_eval_score is not None and not math.isfinite(args.min_eval_score):
+        parser.error("--min-eval-score must be a finite number")
 
     hub_url = os.environ.get("AI_HUB_URL", "").strip()
     admin_token = os.environ.get("AI_HUB_ADMIN_TOKEN", "").strip()

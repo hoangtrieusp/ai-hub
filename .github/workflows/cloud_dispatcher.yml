@@ -47,6 +47,8 @@ jobs:
           AI_HUB_URL: ${{ secrets.AI_HUB_URL }}
           AI_HUB_ADMIN_TOKEN: ${{ secrets.AI_HUB_ADMIN_TOKEN }}
           KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+          KAGGLE_T4_SLUG: ${{ vars.KAGGLE_T4_SLUG }}
+          KAGGLE_TPU_SLUG: ${{ vars.KAGGLE_TPU_SLUG }}
           MODAL_TOKEN_ID: ${{ secrets.MODAL_TOKEN_ID }}
           MODAL_TOKEN_SECRET: ${{ secrets.MODAL_TOKEN_SECRET }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

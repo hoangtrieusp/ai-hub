@@ -203,7 +203,7 @@ def test_auto_research_budget_pool_and_mup() -> None:
         {"backend": "local_4060", "active_sessions": 0, "max_concurrent": 0},
         {"backend": "kaggle_t4", "active_sessions": 0, "max_concurrent": 1},
     ]
-    assert choose_optimal_backend("eval", "qwen-1.5b", quotas_disabled, cloud_only=True) == "kaggle_t4"
+    assert choose_optimal_backend("eval", "qwen-1.5b", quotas_disabled, cloud_only=True) == "gh_actions"
     assert choose_optimal_backend("proxy_search", "qwen-1.5b", quotas_disabled, cloud_only=False) == "kaggle_t4"
     try:
         mup_transfer_config({"lr": 1e-4}, 0, 1024, "m")

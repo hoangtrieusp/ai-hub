@@ -5,9 +5,10 @@ from __future__ import annotations
 
 import ast
 import concurrent.futures
+import datetime
+import email.utils
 import hashlib
 import http.client
-import importlib.util
 import json
 import math
 import os
@@ -18,6 +19,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import unicodedata
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -31,49 +33,95 @@ except ImportError:
 
 _ALLOWED_IMPORTS = frozenset({
     "math", "cmath", "decimal", "fractions", "random", "statistics",
-    "itertools", "functools", "operator", "collections", "heapq",
-    "bisect", "array", "copy", "re", "string", "typing", "dataclasses",
-    "enum", "json", "datetime", "time", "numbers", "abc",  "solution",
+    "itertools", "functools", "collections", "heapq",
+    "bisect", "array", "copy", "re", "dataclasses",
+    "enum", "json", "datetime", "time", "numbers", "abc", "solution",
 })
 _FORBIDDEN_NAMES = frozenset({
     "open", "exec", "eval", "compile", "__import__", "breakpoint", "input",
     "getattr", "setattr", "delattr", "globals", "locals", "vars", "dir",
-    "memoryview", "type", "object", "super",
+    "memoryview", "type", "object", "super", "format", "format_map",
 })
 _FORBIDDEN_ATTRS = frozenset({
     "f_globals", "f_builtins", "f_locals", "f_back",
     "gi_frame", "cr_frame", "ag_frame", "tb_frame", "co_code",
     "system", "popen", "remove", "unlink", "rmdir",
+    "format", "format_map",
 })
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(
+            req.full_url,
+            code,
+            f"HTTP redirect ({code}) blocked to protect credentials",
+            headers,
+            fp,
+        )
+
+
+_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirectHandler())
+
+
+def _parse_retry_after(value: str | None) -> float | None:
+    if not value:
+        return None
+    s = value.strip()
+    try:
+        delay = float(s)
+        return max(0.0, delay) if math.isfinite(delay) else None
+    except ValueError:
+        pass
+    try:
+        dt = email.utils.parsedate_to_datetime(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=datetime.timezone.utc)
+        return max(0.0, (dt - datetime.datetime.now(datetime.timezone.utc)).total_seconds())
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
 def _is_safe_python_source(code: str) -> bool:
+    if not isinstance(code, str) or "\x00" in code:
+        return False
     try:
         tree = ast.parse(code)
-    except SyntaxError:
+    except (SyntaxError, ValueError, RecursionError):
         return False
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                root = alias.name.split(".", 1)[0]
+    try:
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    root = alias.name.split(".", 1)[0]
+                    if root not in _ALLOWED_IMPORTS:
+                        return False
+            elif isinstance(node, ast.ImportFrom):
+                if node.level > 0 or not node.module:
+                    return False
+                root = node.module.split(".", 1)[0]
                 if root not in _ALLOWED_IMPORTS:
                     return False
-        elif isinstance(node, ast.ImportFrom):
-            if node.level > 0 or not node.module:
-                return False
-            root = node.module.split(".", 1)[0]
-            if root not in _ALLOWED_IMPORTS:
-                return False
-        elif isinstance(node, ast.Name):
-            if node.id in _FORBIDDEN_NAMES or node.id.startswith("__"):
-                return False
-        elif isinstance(node, ast.Attribute):
-            if node.attr.startswith("_") or node.attr in _FORBIDDEN_ATTRS:
-                return False
+            elif isinstance(node, ast.Name):
+                if node.id in _FORBIDDEN_NAMES or node.id.startswith("__"):
+                    return False
+            elif isinstance(node, ast.Attribute):
+                if node.attr.startswith("_") or node.attr in _FORBIDDEN_ATTRS:
+                    return False
+    except RecursionError:
+        return False
     return True
 
 
-def _openai_chat(base_url: str, api_key: str, model: str, prompt: str, max_tokens: int = 1024, max_retries: int = 3) -> str:
+def _openai_chat(
+    base_url: str,
+    api_key: str,
+    model: str,
+    prompt: str,
+    max_tokens: int = 1024,
+    max_retries: int = 3,
+    timeout: float = 45.0,
+) -> str:
     body = json.dumps({
         "model": model,
         "messages": [{"role": "user", "content": prompt}],
@@ -81,7 +129,8 @@ def _openai_chat(base_url: str, api_key: str, model: str, prompt: str, max_token
         "max_tokens": max_tokens,
     }).encode("utf-8")
     last_exc: Exception | None = None
-    for attempt in range(max_retries):
+    attempts = max(1, int(max_retries))
+    for attempt in range(attempts):
         req = urllib.request.Request(
             f"{base_url.rstrip('/')}/chat/completions",
             data=body,
@@ -93,8 +142,10 @@ def _openai_chat(base_url: str, api_key: str, model: str, prompt: str, max_token
             method="POST",
         )
         try:
-            with urllib.request.urlopen(req, timeout=45) as resp:
+            with _NO_REDIRECT_OPENER.open(req, timeout=timeout) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
+                if not isinstance(data, dict):
+                    raise ValueError("Expected JSON object in chat completion response")
                 choices = data.get("choices")
                 if not isinstance(choices, list) or not choices:
                     raise ValueError("Empty choices in chat completion response")
@@ -106,22 +157,29 @@ def _openai_chat(base_url: str, api_key: str, model: str, prompt: str, max_token
                 return content
         except urllib.error.HTTPError as he:
             last_exc = he
-            if he.code in (429, 502, 503, 504) and attempt + 1 < max_retries:
-                ra = he.headers.get("Retry-After") if he.headers else None
-                delay = None
-                if ra:
-                    try:
-                        delay = max(0.0, float(ra.strip()))
-                    except ValueError:
-                        delay = None
+            retryable = he.code in (429, 502, 503, 504) and attempt + 1 < attempts
+            delay = _parse_retry_after(he.headers.get("Retry-After") if he.headers else None) if retryable else None
+            try:
+                he.close()
+            except Exception:
+                pass
+            if retryable:
                 if delay is None:
                     delay = (2 ** attempt) + random.uniform(0.1, 0.8)
                 time.sleep(min(delay, 30.0))
                 continue
             raise
-        except (urllib.error.URLError, TimeoutError, ConnectionError, http.client.IncompleteRead, json.JSONDecodeError, ValueError) as ue:
+        except (
+            urllib.error.URLError,
+            TimeoutError,
+            ConnectionError,
+            http.client.HTTPException,
+            json.JSONDecodeError,
+            UnicodeDecodeError,
+            ValueError,
+        ) as ue:
             last_exc = ue
-            if attempt + 1 < max_retries:
+            if attempt + 1 < attempts:
                 time.sleep((2 ** attempt) + random.uniform(0.1, 0.5))
                 continue
             raise
@@ -130,21 +188,21 @@ def _openai_chat(base_url: str, api_key: str, model: str, prompt: str, max_token
 
 def generate_with_free_cascade(prompt: str) -> tuple[str, str]:
     providers = []
-    if os.environ.get("GROQ_API_KEY"):
-        providers.append(("groq", "https://api.groq.com/openai/v1", os.environ["GROQ_API_KEY"], os.environ.get("GROQ_MODEL", "openai/gpt-oss-20b")))
-    if os.environ.get("OPENROUTER_API_KEY"):
-        providers.append(("openrouter", "https://openrouter.ai/api/v1", os.environ["OPENROUTER_API_KEY"], os.environ.get("OPENROUTER_MODEL", "qwen/qwen3-32b:free")))
+    if (os.environ.get("GROQ_API_KEY") or "").strip():
+        providers.append(("groq", "https://api.groq.com/openai/v1", os.environ["GROQ_API_KEY"].strip(), os.environ.get("GROQ_MODEL", "openai/gpt-oss-20b")))
+    if (os.environ.get("OPENROUTER_API_KEY") or "").strip():
+        providers.append(("openrouter", "https://openrouter.ai/api/v1", os.environ["OPENROUTER_API_KEY"].strip(), os.environ.get("OPENROUTER_MODEL", "qwen/qwen3-32b:free")))
     providers.append(("local_4060", os.environ.get("LOCAL_OPENAI_URL", "http://127.0.0.1:8000/v1"), "local", os.environ.get("LOCAL_MODEL_ID", "local-8b")))
 
-    last_err = ""
+    provider_errors: list[str] = []
     for name, url, key, model in providers:
         try:
             text = _openai_chat(url, key, model, prompt)
             return text, name
         except Exception as exc:
-            last_err = f"{name}: {exc}"
+            provider_errors.append(f"{name}: {exc}")
             continue
-    raise RuntimeError(f"All free synthesis providers failed: {last_err}")
+    raise RuntimeError(f"All free synthesis providers failed: {'; '.join(provider_errors)}")
 
 
 def extract_boxed(text: str) -> str:
@@ -158,7 +216,7 @@ def extract_boxed(text: str) -> str:
         out: list[str] = []
         while i < len(text) and depth > 0:
             ch = text[i]
-            if ch == "\\" and i + 1 < len(text) and text[i + 1] in "{}":
+            if ch == "\\" and i + 1 < len(text) and text[i + 1] in "\\{}":
                 out.append(text[i : i + 2])
                 i += 2
                 continue
@@ -170,6 +228,7 @@ def extract_boxed(text: str) -> str:
                     return "".join(out).strip()
             out.append(ch)
             i += 1
+        return ""
     lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
     return lines[-1] if lines else ""
 
@@ -181,9 +240,19 @@ def verify_math(prediction: str, gold: str) -> bool:
         return False
     try:
         from math_verify import parse, verify
-        return bool(verify(parse(gold_clean), parse(pred_ans)))
-    except Exception:
+    except ImportError:
         return pred_ans.replace(" ", "").lower() == gold_clean.replace(" ", "").lower()
+    try:
+        return bool(
+            verify(
+                parse(gold_clean, parsing_timeout=None),
+                parse(pred_ans, parsing_timeout=None),
+                timeout_seconds=None,
+            )
+        )
+    except Exception as exc:
+        print(f"[data_factory] verify_math error: {exc}", file=sys.stderr, flush=True)
+        return False
 
 
 def _extract_code_block(text: str) -> str:
@@ -194,10 +263,47 @@ def _extract_code_block(text: str) -> str:
     return any_blocks[-1].strip() if any_blocks else text.strip()
 
 
+_TEST_RUNNER_SRC = """\
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import test_solution
+
+for _name, _obj in list(vars(test_solution).items()):
+    if _name.startswith("test_") and callable(_obj):
+        _obj()
+"""
+
+
+def _make_posix_preexec(timeout_s: int):
+    def _apply_limits() -> None:
+        os.setsid()
+        try:
+            import resource
+        except ImportError:
+            return
+        limits = [
+            (resource.RLIMIT_CPU, max(1, int(timeout_s) + 1)),
+            (resource.RLIMIT_FSIZE, 10 * 1024 * 1024),
+            (resource.RLIMIT_AS, 512 * 1024 * 1024),
+        ]
+        if hasattr(resource, "RLIMIT_NPROC"):
+            limits.append((resource.RLIMIT_NPROC, 64))
+        for res_id, soft_target in limits:
+            try:
+                _cur_soft, cur_hard = resource.getrlimit(res_id)
+                if cur_hard != resource.RLIM_INFINITY:
+                    target = min(soft_target, cur_hard)
+                else:
+                    target = soft_target
+                resource.setrlimit(res_id, (target, target if cur_hard == resource.RLIM_INFINITY else cur_hard))
+            except (ValueError, OSError):
+                pass
+    return _apply_limits
+
+
 def verify_code(solution_code: str, test_code: str, timeout_s: int = 5) -> bool:
-    if importlib.util.find_spec("pytest") is None:
-        print("[data_factory] Warning: pytest not found; verify_code returning False", file=sys.stderr, flush=True)
-        return False
     solution_code = _extract_code_block(solution_code)
     test_code = _extract_code_block(test_code)
     if not solution_code or not test_code:
@@ -208,33 +314,31 @@ def verify_code(solution_code: str, test_code: str, timeout_s: int = 5) -> bool:
         p = Path(tmp)
         (p / "solution.py").write_text(solution_code, encoding="utf-8")
         (p / "test_solution.py").write_text(test_code, encoding="utf-8")
+        runner_path = p / "_runner.py"
+        runner_path.write_text(_TEST_RUNNER_SRC, encoding="utf-8")
         safe_env = {
             "PATH": os.environ.get("PATH", ""),
-            "PYTHONPATH": tmp,
             "PYTHONDONTWRITEBYTECODE": "1",
             "TMPDIR": tmp,
             "TEMP": tmp,
             "TMP": tmp,
         }
-        for os_key in ("SYSTEMROOT", "WINDIR", "USERPROFILE", "LOCALAPPDATA", "PYTHONUSERBASE"):
+        for os_key in ("SYSTEMROOT", "WINDIR", "USERPROFILE", "LOCALAPPDATA"):
             if os_key in os.environ:
                 safe_env[os_key] = os.environ[os_key]
         is_posix = os.name == "posix"
-        cmd = [
-            sys.executable, "-m", "pytest", "-q", "--noconftest",
-            "-p", "no:cacheprovider", "-p", "no:pytester",
-            "-p", "no:monkeypatch", "-p", "no:tmpdir",
-            "--rootdir", tmp, str(p / "test_solution.py"),
-        ]
+        cmd = [sys.executable, "-I", str(runner_path)]
         try:
-            proc = subprocess.Popen(
-                cmd,
-                cwd=tmp,
-                env=safe_env,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                start_new_session=is_posix,
-            )
+            popen_kwargs: dict[str, Any] = {
+                "cwd": tmp,
+                "env": safe_env,
+                "stdout": subprocess.DEVNULL,
+                "stderr": subprocess.DEVNULL,
+            }
+            if is_posix:
+                popen_kwargs["preexec_fn"] = _make_posix_preexec(timeout_s)
+            proc = subprocess.Popen(cmd, **popen_kwargs)
+
             def _kill_tree() -> None:
                 if is_posix:
                     try:
@@ -287,14 +391,17 @@ def deduplicate_prompts(items: list[dict[str, Any]], jaccard_thresh: float = 0.8
         raw_p = item.get("prompt")
         if not isinstance(raw_p, str):
             continue
-        norm = re.sub(r"\s+", " ", raw_p.strip().lower())
+        norm = re.sub(r"\s+", " ", unicodedata.normalize("NFC", raw_p).strip().lower())
         if not norm:
             continue
-        h = hashlib.sha256(norm.encode()).hexdigest()
+        h = hashlib.sha256(norm.encode("utf-8")).hexdigest()
         if h in seen_sha:
             continue
         words = norm.split()
-        shingles = {" ".join(words[i : i + 5]) for i in range(max(1, len(words) - 4))}
+        if len(words) < 5:
+            shingles = set(words)
+        else:
+            shingles = {" ".join(words[i : i + 5]) for i in range(len(words) - 4)}
         candidate_ids: set[int] = set()
         for sh in shingles:
             for cid in inverted.get(sh, ()):
@@ -318,9 +425,11 @@ def deduplicate_prompts(items: list[dict[str, Any]], jaccard_thresh: float = 0.8
 
 
 def _curate_one(item: dict[str, Any], rollouts_per_item: int) -> dict[str, Any] | None:
+    if isinstance(rollouts_per_item, bool) or not isinstance(rollouts_per_item, int) or rollouts_per_item < 1:
+        raise ValueError("rollouts_per_item must be an integer >= 1")
     task = item.get("task", "math")
-    if not isinstance(item.get("prompt"), str):
-        raise ValueError("Invalid item schema: 'prompt' must be a string")
+    if not isinstance(item.get("prompt"), str) or not item["prompt"].strip():
+        raise ValueError("Invalid item schema: 'prompt' must be a non-empty string")
     if task == "math" and item.get("gold") is None:
         raise ValueError("Invalid item schema: math task missing 'gold'")
     if task != "math" and not item.get("test_code"):
@@ -338,11 +447,11 @@ def _curate_one(item: dict[str, Any], rollouts_per_item: int) -> dict[str, Any] 
         ok = verify_math(trace, str(item.get("gold", ""))) if task == "math" else verify_code(trace, str(item.get("test_code", "")))
         if ok:
             passed_traces.append(trace)
-    if rollouts_per_item > 0 and provider_failures == rollouts_per_item:
+    if provider_failures == rollouts_per_item:
         raise RuntimeError(f"All {rollouts_per_item} rollouts failed: {last_exc}") from last_exc
     effective_rollouts = max(1, rollouts_per_item - provider_failures)
     pass_rate = len(passed_traces) / effective_rollouts
-    keep = pass_rate > 0.0 if effective_rollouts <= 1 else (0.0 < pass_rate < 1.0)
+    keep = pass_rate > 0.0 if rollouts_per_item == 1 else (0.0 < pass_rate < 1.0)
     if keep:
         best_trace = max(passed_traces, key=len)
         return {
@@ -354,12 +463,24 @@ def _curate_one(item: dict[str, Any], rollouts_per_item: int) -> dict[str, Any] 
     return None
 
 
+def _detach_pool_threads(pool: concurrent.futures.ThreadPoolExecutor) -> None:
+    try:
+        import concurrent.futures.thread as _cf_thread
+        threads = getattr(pool, "_threads", ())
+        for t in list(threads):
+            _cf_thread._threads_queues.pop(t, None)
+    except Exception:
+        pass
+
+
 def curate_s1k_batch(
     raw_items: list[dict[str, Any]],
     rollouts_per_item: int = 3,
     output_jsonl: Path = Path("curated_s1k.jsonl"),
     max_workers: int = 4,
 ) -> dict[str, Any]:
+    if isinstance(rollouts_per_item, bool) or not isinstance(rollouts_per_item, int) or rollouts_per_item < 1:
+        raise ValueError("rollouts_per_item must be an integer >= 1")
     errors = 0
     timed_out = False
     pending = 0
@@ -377,7 +498,7 @@ def curate_s1k_batch(
             _record_error(f"item[{idx}]: expected dict")
             continue
         task = item.get("task", "math")
-        if not isinstance(item.get("prompt"), str):
+        if not isinstance(item.get("prompt"), str) or not item["prompt"].strip():
             errors += 1
             _record_error(f"item[{idx}]: invalid or missing 'prompt'")
             continue
@@ -434,6 +555,13 @@ def curate_s1k_batch(
                     pending = sum(1 for fut in futs if not fut.done())
                 finally:
                     pool.shutdown(wait=False, cancel_futures=True)
+                    if timed_out:
+                        _detach_pool_threads(pool)
+            out_f.flush()
+            try:
+                os.fsync(out_f.fileno())
+            except OSError:
+                pass
         result_path = output_jsonl
         if timed_out:
             partial_path = output_jsonl.with_name(f"{output_jsonl.name}.partial")
@@ -467,7 +595,18 @@ def curate_s1k_batch(
     }
 
 
-if __name__ == "__main__":
+def main() -> None:
+    if hasattr(sys.stdout, "reconfigure"):
+        try:
+            sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+    if hasattr(sys.stderr, "reconfigure"):
+        try:
+            sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
     import argparse
     parser = argparse.ArgumentParser()
     parser.add_argument("--input-jsonl", type=Path, required=True)
@@ -475,5 +614,41 @@ if __name__ == "__main__":
     parser.add_argument("--rollouts", type=int, default=3)
     parser.add_argument("--workers", type=int, default=4)
     args = parser.parse_args()
-    items = [json.loads(ln) for ln in args.input_jsonl.read_text(encoding="utf-8").splitlines() if ln.strip()]
-    print(json.dumps(curate_s1k_batch(items, rollouts_per_item=args.rollouts, output_jsonl=args.output_jsonl, max_workers=args.workers), ensure_ascii=False))
+    if args.rollouts <= 0:
+        parser.error("--rollouts must be > 0")
+    if args.workers <= 0:
+        parser.error("--workers must be > 0")
+
+    items: list[dict[str, Any]] = []
+    parse_errors = 0
+    for lineno, ln in enumerate(args.input_jsonl.read_text(encoding="utf-8-sig").splitlines(), start=1):
+        if not ln.strip():
+            continue
+        try:
+            obj = json.loads(ln)
+            items.append(obj)
+        except json.JSONDecodeError as exc:
+            parse_errors += 1
+            print(f"[data_factory] Skipping invalid JSON on line {lineno}: {exc}", file=sys.stderr, flush=True)
+
+    result = curate_s1k_batch(
+        items,
+        rollouts_per_item=args.rollouts,
+        output_jsonl=args.output_jsonl,
+        max_workers=args.workers,
+    )
+    if parse_errors:
+        result["input"] += parse_errors
+        result["errors"] += parse_errors
+
+    print(json.dumps(result, ensure_ascii=False))
+    sys.stdout.flush()
+    sys.stderr.flush()
+    if result["timed_out"]:
+        os._exit(1)
+    if result["curated"] == 0 and result["errors"] > 0:
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

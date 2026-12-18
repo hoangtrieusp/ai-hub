@@ -4,16 +4,20 @@
 from __future__ import annotations
 
 import argparse
+import http.client
+import ipaddress
 import json
 import os
 import re
+import socket
 import sys
 import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 import zipfile
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 try:
     from dotenv import load_dotenv
@@ -28,16 +32,37 @@ except ImportError:
 REPO_ROOT = Path(__file__).resolve().parent
 load_dotenv(REPO_ROOT / ".env")
 
-_SKIP_DIRS = {"__pycache__", ".git", ".venv", "venv", ".mypy_cache", ".pytest_cache", "node_modules"}
-_SKIP_FILES = {".env", ".env.local", ".DS_Store", "credentials.json", ".netrc"}
-_SKIP_SUFFIXES = {".pem", ".key"}
-_VALID_FALLBACKS = {"modal_l4", "modal_a100", "kaggle_t4", "local_4060", "none", ""}
+_SKIP_DIRS_LOWER = {"__pycache__", ".git", ".venv", "venv", ".mypy_cache", ".pytest_cache", "node_modules"}
+_SKIP_FILES_LOWER = {
+    ".env",
+    ".env.local",
+    ".ds_store",
+    "credentials.json",
+    ".netrc",
+    "id_rsa",
+    "id_ed25519",
+    "id_ecdsa",
+    ".npmrc",
+    ".pypirc",
+}
+_SKIP_SUFFIXES_LOWER = {".pem", ".key", ".p12", ".pfx"}
+_VALID_FALLBACKS = {"modal_l4", "modal_a100", "none", ""}
+_VALID_STAGES = {"train", "eval", "proxy_search"}
 _MAX_BUNDLE_BYTES = 500 * 1024 * 1024
-_SAFE_ID_RE = re.compile(r"^[a-zA-Z0-9._-]{1,64}$")
+_MAX_BUNDLE_ENTRIES = 50_000
+_SAFE_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$")
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+        raise urllib.error.HTTPError(req.full_url, code, f"Blocked HTTP {code} redirect", headers, fp)
+
+
+_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirectHandler())
 
 
 def _validate_job_id(job_id: str) -> None:
-    if not _SAFE_ID_RE.match(job_id) or job_id in (".", "..") or ".." in job_id:
+    if not isinstance(job_id, str) or not _SAFE_ID_RE.match(job_id) or job_id in (".", "..") or ".." in job_id:
         raise ValueError(f"Invalid job_id: {job_id!r}")
 
 
@@ -46,11 +71,24 @@ def _validate_hub_url(url: str) -> str:
     parsed = urllib.parse.urlparse(cleaned)
     if parsed.username or parsed.password:
         raise ValueError(f"AI_HUB_URL must not contain credentials: {url!r}")
-    is_local_http = parsed.scheme == "http" and parsed.hostname in ("localhost", "127.0.0.1", "::1")
-    if parsed.scheme != "https" and not is_local_http:
-        raise ValueError(f"AI_HUB_URL must use https:// (or localhost http://): {url!r}")
     if not parsed.hostname:
         raise ValueError(f"Invalid AI_HUB_URL: {url!r}")
+    is_local_host = parsed.hostname in ("localhost", "127.0.0.1", "::1")
+    is_local_http = parsed.scheme == "http" and is_local_host
+    if parsed.scheme != "https" and not is_local_http:
+        raise ValueError(f"AI_HUB_URL must use https:// (or localhost http://): {url!r}")
+    if not is_local_host:
+        port = parsed.port or 443
+        try:
+            infos = socket.getaddrinfo(parsed.hostname, port, type=socket.SOCK_STREAM)
+        except OSError as exc:
+            raise ValueError(f"DNS resolution failed for AI_HUB_URL host {parsed.hostname!r}: {exc}") from exc
+        if not infos:
+            raise ValueError(f"DNS resolution returned no addresses for AI_HUB_URL host {parsed.hostname!r}")
+        for _fam, _type, _proto, _canon, sockaddr in infos:
+            ip_str = sockaddr[0]
+            if not ipaddress.ip_address(ip_str).is_global:
+                raise ValueError(f"AI_HUB_URL host {parsed.hostname!r} resolved to non-global IP {ip_str!r}")
     return cleaned
 
 
@@ -59,6 +97,39 @@ def _require_env(name: str) -> str:
     if not val:
         raise RuntimeError(f"Missing required environment variable: {name}")
     return val
+
+
+def _normalize_posix_rel_path(raw: str, label: str, *, allow_empty: bool = False) -> str:
+    if not isinstance(raw, str):
+        raise ValueError(f"{label} must be a string")
+    cleaned = raw.strip().replace("\\", "/")
+    if not cleaned:
+        if allow_empty:
+            return ""
+        raise ValueError(f"{label} must not be empty")
+    if any(ord(c) < 32 for c in cleaned):
+        raise ValueError(f"Invalid control character in {label}: {raw!r}")
+    if cleaned.startswith("/") or (len(cleaned) >= 2 and cleaned[1] == ":"):
+        raise ValueError(f"{label} must be a relative path: {raw!r}")
+    parts = PurePosixPath(cleaned).parts
+    if not parts or ".." in parts:
+        raise ValueError(f"Unsafe {label}: {raw!r}")
+    return cleaned
+
+
+def _is_secret_or_skipped_rel(rel_parts: tuple[str, ...]) -> bool:
+    if not rel_parts:
+        return False
+    for part in rel_parts[:-1]:
+        if part.lower() in _SKIP_DIRS_LOWER:
+            return True
+    name_l = rel_parts[-1].lower()
+    if name_l in _SKIP_FILES_LOWER or name_l.startswith(".env.") or name_l.startswith("id_rsa"):
+        return True
+    suffix_l = PurePosixPath(name_l).suffix.lower()
+    if suffix_l in _SKIP_SUFFIXES_LOWER:
+        return True
+    return False
 
 
 def _zip_dir(src_dir: Path, dest_zip: Path, max_bytes: int = _MAX_BUNDLE_BYTES) -> None:
@@ -71,18 +142,39 @@ def _zip_dir(src_dir: Path, dest_zip: Path, max_bytes: int = _MAX_BUNDLE_BYTES) 
             if not p.is_file():
                 continue
             rel = p.relative_to(src_dir)
-            if (
-                any(part in _SKIP_DIRS for part in rel.parts)
-                or p.name in _SKIP_FILES
-                or p.name.startswith(".env.")
-                or p.suffix.lower() in _SKIP_SUFFIXES
-            ):
+            if _is_secret_or_skipped_rel(rel.parts):
                 continue
             size = p.stat().st_size
             total_bytes += size
             if total_bytes > max_bytes:
                 raise ValueError(f"Bundle exceeds max size limit ({max_bytes // (1024 * 1024)} MB): {rel.as_posix()}")
             zf.write(p, arcname=rel.as_posix())
+
+
+def _validate_prebuilt_zip(bundle: Path, max_bytes: int = _MAX_BUNDLE_BYTES) -> None:
+    bundle_size = bundle.stat().st_size
+    if bundle_size > max_bytes:
+        raise ValueError(f"Bundle exceeds max size limit ({max_bytes // (1024 * 1024)} MB): {bundle}")
+    total_uncompressed = 0
+    with zipfile.ZipFile(bundle, "r") as zf:
+        infos = zf.infolist()
+        if len(infos) > _MAX_BUNDLE_ENTRIES:
+            raise ValueError(f"Bundle zip exceeds max entry count ({len(infos)} > {_MAX_BUNDLE_ENTRIES})")
+        for info in infos:
+            if "\\" in info.filename:
+                raise ValueError(f"Unsafe backslash in bundle zip path: {info.filename!r}")
+            if (info.external_attr >> 16) & 0o170000 == 0o120000:
+                raise ValueError(f"Refusing symlink in bundle zip: {info.filename!r}")
+            posix = PurePosixPath(info.filename)
+            if info.filename.startswith("/") or ".." in posix.parts:
+                raise ValueError(f"Unsafe path in bundle zip: {info.filename!r}")
+            if not info.is_dir() and _is_secret_or_skipped_rel(posix.parts):
+                raise ValueError(f"Refusing secret/disallowed file in bundle zip: {info.filename!r}")
+            total_uncompressed += info.file_size
+            if total_uncompressed > max_bytes:
+                raise ValueError(
+                    f"Bundle zip uncompressed size exceeds limit ({max_bytes // (1024 * 1024)} MB): {bundle}"
+                )
 
 
 def _parse_extra_env(pairs: list[str]) -> dict[str, str]:
@@ -114,17 +206,27 @@ def submit_job(
     auto_dispatch: bool = True,
 ) -> dict:
     _validate_job_id(job_id)
-    if max_steps <= 0:
-        raise ValueError(f"max_steps must be > 0, got {max_steps}")
+    if not isinstance(project, str) or not project.strip():
+        raise ValueError(f"project must be a non-empty string, got {project!r}")
+    project_clean = project.strip()
+    if not isinstance(stage, str) or stage.strip() not in _VALID_STAGES:
+        raise ValueError(f"Invalid vision stage {stage!r}; expected one of {sorted(_VALID_STAGES)}")
+    stage_clean = stage.strip()
+    if isinstance(max_steps, bool) or not isinstance(max_steps, int) or max_steps <= 0:
+        raise ValueError(f"max_steps must be a positive integer, got {max_steps!r}")
     fb = (fallback_backend or "").strip()
     if fb not in _VALID_FALLBACKS:
         raise ValueError(f"Invalid fallback backend {fallback_backend!r}; expected one of {sorted(_VALID_FALLBACKS)}")
-    if not entrypoint or not all(str(a).strip() for a in entrypoint):
+    if not entrypoint or not all(isinstance(a, str) and a.strip() for a in entrypoint):
         raise ValueError("entrypoint must be a non-empty command")
+    output_dir_posix = _normalize_posix_rel_path(output_dir, "output_dir")
+    metric_file_posix = _normalize_posix_rel_path(metric_file, "metric_file", allow_empty=True)
     if not bundle.exists():
         raise FileNotFoundError(f"Bundle path does not exist: {bundle}")
     if not bundle.is_dir() and not zipfile.is_zipfile(bundle):
         raise ValueError(f"Bundle file is not a valid readable .zip archive: {bundle}")
+    if not bundle.is_dir():
+        _validate_prebuilt_zip(bundle, max_bytes=_MAX_BUNDLE_BYTES)
 
     if HfApi is None:
         raise RuntimeError("Install huggingface_hub to use submit_vision.py")
@@ -134,7 +236,7 @@ def submit_job(
     hub_url = _validate_hub_url(_require_env("AI_HUB_URL"))
     admin_token = _require_env("AI_HUB_ADMIN_TOKEN")
 
-    # Best-effort preflight check to avoid overwriting an existing bundle if job_id already exists
+    # Preflight check: proceed ONLY on HTTP 404 so we never upload on auth/server/network errors or duplicates.
     check_req = urllib.request.Request(
         f"{hub_url}/jobs/{urllib.parse.quote(job_id, safe='')}",
         headers={
@@ -144,22 +246,28 @@ def submit_job(
         method="GET",
     )
     try:
-        with urllib.request.urlopen(check_req, timeout=10) as check_resp:
+        with _NO_REDIRECT_OPENER.open(check_req, timeout=10) as check_resp:
             if check_resp.status == 200:
                 raise RuntimeError(f"Job {job_id!r} already exists on {hub_url}; aborting before bundle upload")
+            raise RuntimeError(
+                f"Unexpected preflight HTTP {check_resp.status} for {job_id!r} on {hub_url}; aborting before upload"
+            )
     except urllib.error.HTTPError as exc:
-        if exc.code in (401, 403):
+        if exc.code == 404:
+            pass
+        else:
             body = exc.read().decode("utf-8", errors="replace")[:500]
-            raise RuntimeError(f"Preflight auth failed (HTTP {exc.code}) on {hub_url}: {body}") from exc
-    except urllib.error.URLError:
-        pass
+            raise RuntimeError(f"Preflight check failed (HTTP {exc.code}) on {hub_url}: {body}") from exc
+    except (urllib.error.URLError, http.client.HTTPException, OSError) as exc:
+        raise RuntimeError(f"Preflight check failed on {hub_url}: {exc}") from exc
 
-    bundle_hf_path = f"bundles/{job_id}.zip"
+    bundle_hf_path = f"bundles/{job_id}-{uuid.uuid4().hex[:8]}.zip"
+    hf_api = HfApi(token=hf_token)
     if bundle.is_dir():
         with tempfile.TemporaryDirectory() as td:
             zip_path = Path(td) / f"{job_id}.zip"
             _zip_dir(bundle, zip_path)
-            HfApi(token=hf_token).upload_file(
+            hf_api.upload_file(
                 path_or_fileobj=str(zip_path),
                 path_in_repo=bundle_hf_path,
                 repo_id=hf_repo,
@@ -167,12 +275,7 @@ def submit_job(
                 commit_message=f"bundle {job_id}",
             )
     else:
-        bundle_size = bundle.stat().st_size
-        if bundle_size > _MAX_BUNDLE_BYTES:
-            raise ValueError(
-                f"Bundle exceeds max size limit ({_MAX_BUNDLE_BYTES // (1024 * 1024)} MB): {bundle}"
-            )
-        HfApi(token=hf_token).upload_file(
+        hf_api.upload_file(
             path_or_fileobj=str(bundle),
             path_in_repo=bundle_hf_path,
             repo_id=hf_repo,
@@ -186,15 +289,15 @@ def submit_job(
         "job_tag": job_id,
         "bundle_hf_path": bundle_hf_path,
         "entrypoint": entrypoint,
-        "output_dir": output_dir,
-        "metric_file": metric_file,
+        "output_dir": output_dir_posix,
+        "metric_file": metric_file_posix,
         "metric_key": metric_key,
         "env": extra_env or {},
     }
     payload = {
         "job_id": job_id,
-        "project": project,
-        "stage": stage,
+        "project": project_clean,
+        "stage": stage_clean,
         "target_backend": backend,
         "fallback_backend": None if fb in ("", "none") else fb,
         "max_steps": max_steps,
@@ -211,18 +314,43 @@ def submit_job(
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=20) as resp:
-            res = json.loads(resp.read().decode("utf-8"))
-    except urllib.error.HTTPError as exc:
-        body = exc.read().decode("utf-8", errors="replace")[:500]
-        raise RuntimeError(f"POST /jobs failed with HTTP {exc.code}: {body}") from exc
+        with _NO_REDIRECT_OPENER.open(req, timeout=20) as resp:
+            raw_body = resp.read().decode("utf-8")
+            res = json.loads(raw_body)
+            if not isinstance(res, dict):
+                raise RuntimeError(f"POST /jobs returned non-object JSON: {type(res).__name__}")
+    except BaseException as post_exc:
+        try:
+            hf_api.delete_file(
+                path_in_repo=bundle_hf_path,
+                repo_id=hf_repo,
+                repo_type="model",
+                commit_message=f"cleanup failed bundle {job_id}",
+            )
+        except Exception as del_exc:
+            print(
+                f"[SUBMIT] WARNING: failed to delete orphaned bundle {bundle_hf_path}: {del_exc}",
+                file=sys.stderr,
+                flush=True,
+            )
+        if isinstance(post_exc, urllib.error.HTTPError):
+            body = post_exc.read().decode("utf-8", errors="replace")[:500]
+            raise RuntimeError(f"POST /jobs failed with HTTP {post_exc.code}: {body}") from post_exc
+        if isinstance(post_exc, (json.JSONDecodeError, UnicodeDecodeError, http.client.HTTPException, urllib.error.URLError)):
+            raise RuntimeError(f"POST /jobs failed: {post_exc}") from post_exc
+        raise
 
     print(f"[SUBMIT] Enqueued job {job_id} on {backend}: {res}", flush=True)
 
     if auto_dispatch:
-        from dispatch import dispatch_once
+        import dispatch
         print(f"[SUBMIT] Dispatching {job_id}...", flush=True)
-        dispatch_once(hub_url, admin_token)
+        try:
+            dispatch_res = dispatch.dispatch_once(hub_url, admin_token)
+        except Exception as disp_exc:
+            raise RuntimeError(f"auto_dispatch failed for {job_id}: {disp_exc}") from disp_exc
+        if dispatch_res is False or getattr(dispatch, "_LAST_DISPATCH_ERRORS", 0) > 0:
+            raise RuntimeError(f"auto_dispatch failed for {job_id}")
     return res
 
 
@@ -275,25 +403,27 @@ def main() -> None:
 
     args = parser.parse_args()
     if args.cmd == "run":
-        submit_job(
-            job_id=args.job_id,
-            project=args.project,
-            backend=args.backend,
-            bundle=Path(args.bundle),
-            entrypoint=args.entrypoint,
-            stage=args.stage,
-            max_steps=args.max_steps,
-            output_dir=args.output_dir,
-            metric_file=args.metric_file,
-            metric_key=args.metric_key,
-            extra_env=_parse_extra_env(args.env),
-            fallback_backend=(
-                ""
-                if args.fallback is None
-                else ("" if args.fallback == args.backend else args.fallback)
-            ),
-            auto_dispatch=not args.no_dispatch,
-        )
+        raw_fb = (args.fallback or "").strip() if args.fallback is not None else ""
+        resolved_fb = "" if (not raw_fb or raw_fb == args.backend) else raw_fb
+        try:
+            submit_job(
+                job_id=args.job_id,
+                project=args.project,
+                backend=args.backend,
+                bundle=Path(args.bundle),
+                entrypoint=args.entrypoint,
+                stage=args.stage,
+                max_steps=args.max_steps,
+                output_dir=args.output_dir,
+                metric_file=args.metric_file,
+                metric_key=args.metric_key,
+                extra_env=_parse_extra_env(args.env),
+                fallback_backend=resolved_fb,
+                auto_dispatch=not args.no_dispatch,
+            )
+        except Exception as exc:
+            print(f"[SUBMIT] ERROR: {exc}", file=sys.stderr, flush=True)
+            sys.exit(1)
     elif args.cmd == "download":
         download_artifacts(args.job_id, Path(args.dest))
 

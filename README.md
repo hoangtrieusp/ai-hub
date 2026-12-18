@@ -151,10 +151,10 @@ npx wrangler login
 2. Vào **Modal Dashboard → Settings → Usage Limits**, đặt giới hạn chi tiêu tháng ở mức **`$29`** (thấp hơn mức $30 free hàng tháng để đảm bảo không bao giờ trừ tiền).
 3. Tạo Secret trên Modal:
    ```bash
-   modal secret create ai-hub-secrets ^
-     AI_HUB_URL="https://ai-hub-control-plane.<your-subdomain>.workers.dev" ^
-     AI_HUB_WORKER_TOKEN="<your-worker-token>" ^
-     HF_TOKEN="<your-hf-token>" ^
+   modal secret create ai-hub-secrets \
+     AI_HUB_URL="https://ai-hub-control-plane.<your-subdomain>.workers.dev" \
+     AI_HUB_WORKER_TOKEN="<your-worker-token>" \
+     HF_TOKEN="<your-hf-token>" \
      HF_CKPT_REPO="<your-hf-user>/ai-hub-ckpts"
    ```
 
@@ -190,7 +190,7 @@ Lệnh này sẽ tự động kiểm tra: 4 biến `.env` bắt buộc (`AI_HUB_
 ### Bước 9: Bật Cloud Auto-Dispatcher 24/7 (tắt PC vẫn chạy)
 
 1. Đẩy toàn bộ code lên **Private Repo** trên GitHub của bạn (`<your-gh-user>/ai-hub`).
-2. Vào **GitHub Repo → Settings → Secrets and variables → Actions → New repository secret**, thêm **5 Secrets**:
+2. Vào **GitHub Repo → Settings → Secrets and variables → Actions → Secrets → New repository secret**, thêm **5 Secrets**:
    - `AI_HUB_URL`
    - `AI_HUB_ADMIN_TOKEN`
    - `KAGGLE_API_TOKEN` (nội dung file `access_token` của Kaggle)
@@ -202,7 +202,10 @@ Lệnh này sẽ tự động kiểm tra: 4 biến `.env` bắt buộc (`AI_HUB_
      - `HF_CKPT_REPO`
      - `GROQ_API_KEY`
      - `OPENROUTER_API_KEY`
-3. Chạy điều phối cloud bằng `python dispatch.py --cloud-only` (hoặc tạo scheduled workflow cron 30 phút gọi lệnh này trong `.github/workflows/`).
+3. Vào **GitHub Repo → Settings → Secrets and variables → Actions → Variables → New repository variable**, thêm **2 Variables** để `cloud_dispatcher.yml` đẩy job Kaggle đúng kernel của bạn:
+   - `KAGGLE_T4_SLUG` (`<your-kaggle-username>/ai-hub-worker-t4`)
+   - `KAGGLE_TPU_SLUG` (`<your-kaggle-username>/ai-hub-worker-tpu`)
+4. Chạy điều phối cloud bằng `python dispatch.py --cloud-only` (hoặc bật scheduled workflow cron 30 phút `.github/workflows/cloud_dispatcher.yml`).
 
 ---
 
@@ -236,7 +239,7 @@ python engines/auto_research.py promote --project nckh-demo --study st1 --target
 
 ### Sử dụng các Engine & Plugin AI
 
-- **Sinh & lọc dữ liệu (`engines/data_factory.py`):** Tầng Groq → OpenRouter `:free` → Local OpenAI-compatible endpoint (`LOCAL_OPENAI_URL`), tự lọc trùng và kiểm toán toán/code (`math-verify` / `pytest`).
+- **Sinh & lọc dữ liệu (`engines/data_factory.py`):** Tầng Groq → OpenRouter `:free` → Local OpenAI-compatible endpoint (`LOCAL_OPENAI_URL`), tự lọc trùng và kiểm toán toán/code (`math-verify` / `python -I`).
 - **Huấn luyện QLoRA (`engines/train_unsloth.py`):** 4-bit Unsloth + Liger-Kernel + `μP` LR scaling + resume checkpoint Safetensors.
 - **Tự nghiên cứu HPO (`engines/auto_research.py`):** Thử nghiệm cấu hình nhỏ trên máy rẻ rồi tự scale `μP` đẩy lên cloud mạnh.
 - **Gộp LoRA trên CPU (`plugins/merge_soar.py`):** TIES + trực giao Gram-Schmidt không tốn VRAM.

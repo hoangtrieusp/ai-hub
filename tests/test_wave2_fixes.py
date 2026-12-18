@@ -72,6 +72,8 @@ def test_ttc_router_cli_rejects_non_positive_k(bad_k: str):
         [sys.executable, str(REPO_ROOT / "plugins" / "ttc_router.py"), "--k", bad_k],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=10,
     )
     assert res.returncode != 0

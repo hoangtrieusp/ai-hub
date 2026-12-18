@@ -38,7 +38,15 @@ jobs:
         with:
           python-version: "3.11"
       - name: Install lightweight verifier & curation deps
-        run: pip install -q huggingface_hub math-verify pytest datasketch pyarrow httpx python-dotenv
+        run: >
+          pip install -q --no-cache-dir
+          "huggingface_hub==0.29.3"
+          "math-verify==0.7.0"
+          "pytest==8.3.5"
+          "datasketch==1.6.5"
+          "pyarrow==19.0.1"
+          "httpx==0.28.1"
+          "python-dotenv==1.0.1"
       - name: Run factory stage & report to D1
         id: run_stage
         env:
@@ -53,38 +61,102 @@ jobs:
           INPUT_JSONL: ${{ inputs.input_jsonl }}
         run: |
           set -euo pipefail
-          if [[ ! "$JOB_ID" =~ ^[A-Za-z0-9._-]+$ ]] || [[ "$JOB_ID" == *".."* ]] || [ "${#JOB_ID}" -gt 61 ]; then
-            echo "Invalid JOB_ID (must match [A-Za-z0-9._-]+, no '..', length <= 61): $JOB_ID" >&2
+          if [ -z "${AI_HUB_URL:-}" ] || [ -z "${AI_HUB_WORKER_TOKEN:-}" ]; then
+            echo "ERROR: AI_HUB_URL and AI_HUB_WORKER_TOKEN are required." >&2
+            exit 1
+          fi
+          if [[ ! "$JOB_ID" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] || [[ "$JOB_ID" == *".."* ]]; then
+            echo "Invalid JOB_ID (must start with [A-Za-z0-9], match [A-Za-z0-9._-], no '..', length <= 64): $JOB_ID" >&2
             exit 1
           fi
           if [ "$STAGE" != "eval" ] && [ "$STAGE" != "data_prep" ]; then
             echo "Unknown STAGE: $STAGE" >&2
             exit 1
           fi
+
+          FACTORY_TMP_DIR=$(mktemp -d)
+          chmod 700 "$FACTORY_TMP_DIR"
+          echo "FACTORY_TMP_DIR=$FACTORY_TMP_DIR" >> "$GITHUB_ENV"
+
+          REPORTED_SEC_FILE="$FACTORY_TMP_DIR/reported_sec"
+          HB_STOP_FILE="$FACTORY_TMP_DIR/hb_stop"
+          MAIN_PID_FILE="$FACTORY_TMP_DIR/main_job.pid"
+          LAST_ERR_FILE="$FACTORY_TMP_DIR/last_error.txt"
+          STAGE_LOG_FILE="$FACTORY_TMP_DIR/stage_stderr.log"
+
           START_TS=$(date +%s)
           echo "start_ts=$START_TS" >> "$GITHUB_OUTPUT"
-          echo 0 > /tmp/reported_sec
+          printf "0\n" > "$REPORTED_SEC_FILE"
           export WORKER_ID="gh-actions-${GITHUB_RUN_ID}"
           RESOLVED_INPUT="$INPUT_JSONL"
-          if [ -n "$AI_HUB_URL" ] && [ -n "$AI_HUB_WORKER_TOKEN" ]; then
-            CLAIM_OUT=$(python -c "import json, os, sys, urllib.request; req=urllib.request.Request(os.environ['AI_HUB_URL'].rstrip('/')+'/jobs/claim', data=json.dumps({'backend':'gh_actions','worker_instance_id':os.environ['WORKER_ID'],'job_id':os.environ['JOB_ID']}).encode(), headers={'Authorization':'Bearer '+os.environ['AI_HUB_WORKER_TOKEN'],'Content-Type':'application/json','User-Agent':'AI-Hub-GHA/2.0'}, method='POST'); r=json.loads(urllib.request.urlopen(req, timeout=20).read().decode()); job=r.get('job'); (print('NO_JOB') or sys.exit(0)) if not job else None; cfg=json.loads(job.get('config_json') or '{}'); print('CLAIMED:' + str(cfg.get('input_jsonl') or cfg.get('dataset_path') or ''))")
-            if [ "$CLAIM_OUT" = "NO_JOB" ]; then
-              echo "Job $JOB_ID was not claimed (already claimed or not runnable); exiting."
-              echo "claimed=false" >> "$GITHUB_OUTPUT"
-              exit 0
-            fi
-            echo "claimed=true" >> "$GITHUB_OUTPUT"
-            CLAIMED_INPUT="${CLAIM_OUT#CLAIMED:}"
-            if [ -z "$RESOLVED_INPUT" ] && [ -n "$CLAIMED_INPUT" ]; then
-              RESOLVED_INPUT="$CLAIMED_INPUT"
-            fi
-          else
-            echo "claimed=false" >> "$GITHUB_OUTPUT"
+
+          record_err() {
+            printf "%s\n" "$1" > "$LAST_ERR_FILE"
+            echo "$1" >&2
+          }
+
+          CLAIM_OUT=$(python - << 'PYEOF'
+          import json, os, sys, urllib.error, urllib.request
+
+          class _NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  raise urllib.error.HTTPError(req.full_url, code, f"Redirect blocked ({code})", headers, fp)
+
+          opener = urllib.request.build_opener(_NoRedirect())
+          req = urllib.request.Request(
+              os.environ["AI_HUB_URL"].rstrip("/") + "/jobs/claim",
+              data=json.dumps({
+                  "backend": "gh_actions",
+                  "worker_instance_id": os.environ["WORKER_ID"],
+                  "job_id": os.environ["JOB_ID"],
+              }).encode("utf-8"),
+              headers={
+                  "Authorization": "Bearer " + os.environ["AI_HUB_WORKER_TOKEN"],
+                  "Content-Type": "application/json",
+                  "User-Agent": "AI-Hub-GHA/2.0",
+              },
+              method="POST",
+          )
+          try:
+              with opener.open(req, timeout=20) as resp:
+                  raw = resp.read().decode("utf-8", errors="replace")
+              payload = json.loads(raw or "{}")
+          except (urllib.error.URLError, json.JSONDecodeError, ValueError) as exc:
+              print(f"CLAIM_ERROR:{type(exc).__name__}: {exc}", file=sys.stderr)
+              sys.exit(1)
+
+          job = payload.get("job") if isinstance(payload, dict) else None
+          if not isinstance(job, dict) or not job.get("job_id"):
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+                  out.write("claimed=false\n")
+              print("NO_JOB")
+              sys.exit(0)
+
+          # Mark claimed immediately before any further parsing so Finalize always runs.
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write("claimed=true\n")
+
+          try:
+              cfg = json.loads(job.get("config_json") or "{}")
+              if not isinstance(cfg, dict):
+                  cfg = {}
+          except json.JSONDecodeError:
+              cfg = {}
+
+          inp = cfg.get("input_jsonl") or cfg.get("dataset_path") or ""
+          print("CLAIMED:" + (str(inp) if inp is not None else ""))
+          PYEOF
+          )
+          if [ "$CLAIM_OUT" = "NO_JOB" ]; then
+            echo "Job $JOB_ID was not claimed (already claimed or not runnable); exiting."
+            exit 0
           fi
+          CLAIMED_INPUT="${CLAIM_OUT#CLAIMED:}"
+          if [ -z "$RESOLVED_INPUT" ] && [ -n "$CLAIMED_INPUT" ]; then
+            RESOLVED_INPUT="$CLAIMED_INPUT"
+          fi
+
           HB_PID=""
-          HB_STOP_FILE="/tmp/hb_stop_${JOB_ID}"
-          MAIN_PID_FILE="/tmp/main_job_${JOB_ID}.pid"
-          rm -f "$HB_STOP_FILE" "$MAIN_PID_FILE"
           cleanup_hb() {
             if [ -n "$HB_PID" ]; then
               kill "$HB_PID" 2>/dev/null || true
@@ -93,68 +165,216 @@ jobs:
             rm -f "$MAIN_PID_FILE"
           }
           trap cleanup_hb EXIT
-          if [ -n "$AI_HUB_URL" ] && [ -n "$AI_HUB_WORKER_TOKEN" ]; then
-            (
+
+          (
+            sleep_pid=""
+            ERR_COUNT=0
+            trap '[ -n "$sleep_pid" ] && kill "$sleep_pid" 2>/dev/null || true; exit 0' TERM INT
+            while true; do
+              sleep 60 &
+              sleep_pid=$!
+              wait "$sleep_pid" || exit 0
               sleep_pid=""
-              trap '[ -n "$sleep_pid" ] && kill "$sleep_pid" 2>/dev/null || true; exit 0' TERM INT
-              while true; do
-                sleep 60 &
-                sleep_pid=$!
-                wait "$sleep_pid" || exit 0
-                sleep_pid=""
-                HB_STATUS=$(python -c "import json, os, urllib.error, urllib.request; req=urllib.request.Request(os.environ['AI_HUB_URL'].rstrip('/')+'/jobs/heartbeat', data=json.dumps({'job_id':os.environ['JOB_ID'],'backend':'gh_actions','worker_instance_id':os.environ['WORKER_ID'],'step':0,'elapsed_sec':60,'cost_cents':0}).encode(), headers={'Authorization':'Bearer '+os.environ['AI_HUB_WORKER_TOKEN'],'Content-Type':'application/json','User-Agent':'AI-Hub-GHA/2.0'}, method='POST'); exec('try:\n body=json.loads(urllib.request.urlopen(req, timeout=20).read().decode() or \'{}\')\n act=str(body.get(\'action\') or \'continue\')\n print(\'STOP:\'+act if act in (\'cancelled\',\'paused\',\'pruned\',\'abort\',\'preempt\') else \'OK\')\nexcept urllib.error.HTTPError as e:\n print(\'STOP:http_409\' if e.code==409 else \'ERR:\'+str(e.code))\nexcept Exception:\n print(\'ERR:network\')')" || echo "ERR:python")
-                if [ "$HB_STATUS" = "OK" ]; then
-                  tmp_sec=$(mktemp /tmp/reported_sec.XXXXXX)
-                  echo $(( $(cat /tmp/reported_sec 2>/dev/null || echo 0) + 60 )) > "$tmp_sec"
-                  mv -f "$tmp_sec" /tmp/reported_sec
-                elif [[ "$HB_STATUS" == STOP:* ]]; then
-                  echo "Heartbeat received stop signal ($HB_STATUS); terminating job process." >&2
-                  echo "$HB_STATUS" > "$HB_STOP_FILE"
+              HB_STATUS=$(python - << 'PYEOF'
+          import json, os, urllib.error, urllib.request
+
+          class _NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  raise urllib.error.HTTPError(req.full_url, code, f"Redirect blocked ({code})", headers, fp)
+
+          opener = urllib.request.build_opener(_NoRedirect())
+          req = urllib.request.Request(
+              os.environ["AI_HUB_URL"].rstrip("/") + "/jobs/heartbeat",
+              data=json.dumps({
+                  "job_id": os.environ["JOB_ID"],
+                  "backend": "gh_actions",
+                  "worker_instance_id": os.environ["WORKER_ID"],
+                  "step": 0,
+                  "elapsed_sec": 60,
+                  "cost_cents": 0,
+              }).encode("utf-8"),
+              headers={
+                  "Authorization": "Bearer " + os.environ["AI_HUB_WORKER_TOKEN"],
+                  "Content-Type": "application/json",
+                  "User-Agent": "AI-Hub-GHA/2.0",
+              },
+              method="POST",
+          )
+          try:
+              with opener.open(req, timeout=20) as resp:
+                  body = json.loads(resp.read().decode("utf-8", errors="replace") or "{}")
+              act = str(body.get("action") or "continue") if isinstance(body, dict) else "continue"
+              print("STOP:" + act if act in ("cancelled", "paused", "pruned", "abort", "preempt") else "OK")
+          except urllib.error.HTTPError as exc:
+              print("STOP:http_409" if exc.code == 409 else f"ERR:http_{exc.code}")
+          except Exception as exc:
+              print(f"ERR:{type(exc).__name__}")
+          PYEOF
+              ) || HB_STATUS="ERR:python"
+              if [ "$HB_STATUS" = "OK" ]; then
+                ERR_COUNT=0
+                CUR_SEC=$(cat "$REPORTED_SEC_FILE" 2>/dev/null || echo 0)
+                if [[ ! "$CUR_SEC" =~ ^[0-9]+$ ]]; then
+                  CUR_SEC=0
+                fi
+                tmp_sec=$(mktemp "$FACTORY_TMP_DIR/reported_sec.XXXXXX")
+                printf "%s\n" "$(( CUR_SEC + 60 ))" > "$tmp_sec"
+                mv -f "$tmp_sec" "$REPORTED_SEC_FILE"
+              elif [[ "$HB_STATUS" == STOP:* ]]; then
+                echo "Heartbeat received stop signal ($HB_STATUS); terminating job process." >&2
+                printf "%s\n" "$HB_STATUS" > "$HB_STOP_FILE"
+                if [ -s "$MAIN_PID_FILE" ]; then
+                  MAIN_P=$(cat "$MAIN_PID_FILE" 2>/dev/null || true)
+                  if [[ "$MAIN_P" =~ ^[0-9]+$ ]]; then
+                    kill -TERM "$MAIN_P" 2>/dev/null || true
+                  fi
+                fi
+                exit 0
+              else
+                ERR_COUNT=$(( ERR_COUNT + 1 ))
+                echo "WARNING: Heartbeat failed ($HB_STATUS), consecutive errors: $ERR_COUNT/3" >&2
+                if [ "$ERR_COUNT" -ge 3 ]; then
+                  echo "ERROR: Heartbeat outage after 3 consecutive failures; stopping job." >&2
+                  printf "STOP:hb_outage\n" > "$HB_STOP_FILE"
                   if [ -s "$MAIN_PID_FILE" ]; then
-                    kill -TERM "$(cat "$MAIN_PID_FILE")" 2>/dev/null || true
+                    MAIN_P=$(cat "$MAIN_PID_FILE" 2>/dev/null || true)
+                    if [[ "$MAIN_P" =~ ^[0-9]+$ ]]; then
+                      kill -TERM "$MAIN_P" 2>/dev/null || true
+                    fi
                   fi
                   exit 0
                 fi
-              done
-            ) &
-            HB_PID=$!
-          fi
+              fi
+            done
+          ) &
+          HB_PID=$!
+
           export OUT_FILE="curated_${JOB_ID}.jsonl"
           if [[ "$RESOLVED_INPUT" == hf://* ]]; then
             RESOLVED_INPUT=$(RESOLVED_URI="$RESOLVED_INPUT" python -c "import os; from huggingface_hub import HfFileSystem, hf_hub_download; tok=os.environ.get('HF_TOKEN') or None; r=HfFileSystem(token=tok).resolve_path(os.environ['RESOLVED_URI']); print(hf_hub_download(repo_id=r.repo_id, filename=r.path_in_repo, repo_type=r.repo_type, revision=r.revision, token=tok))")
           elif [ -n "$RESOLVED_INPUT" ]; then
-            WORKSPACE_REAL=$(realpath "$GITHUB_WORKSPACE")
-            RESOLVED_INPUT=$(realpath -e "$RESOLVED_INPUT" 2>/dev/null || true)
+            WORKSPACE_REAL=$(realpath -- "$GITHUB_WORKSPACE")
+            RESOLVED_INPUT=$(realpath -e -- "$RESOLVED_INPUT" 2>/dev/null || true)
             if [ -z "$RESOLVED_INPUT" ] || [[ "$RESOLVED_INPUT" != "$WORKSPACE_REAL"/* ]]; then
-              echo "Local input_jsonl must resolve inside workspace: $INPUT_JSONL" >&2
+              record_err "Local input_jsonl must resolve inside workspace: $INPUT_JSONL"
               exit 1
             fi
           fi
           if [ -z "$RESOLVED_INPUT" ] || [ ! -f "$RESOLVED_INPUT" ]; then
-            echo "Missing or invalid input_jsonl: $RESOLVED_INPUT" >&2
+            record_err "Missing or invalid input_jsonl: $RESOLVED_INPUT"
             exit 1
           fi
           if [ -f "$HB_STOP_FILE" ]; then
-            echo "Stop signal received before starting $STAGE; exiting." >&2
+            record_err "Stop signal received before starting $STAGE"
             exit 1
           fi
+
           if [ "$STAGE" = "eval" ]; then
-            python plugins/ttc_router.py --mode eval --input-jsonl "$RESOLVED_INPUT" --output-json eval_out.json &
+            python plugins/ttc_router.py --mode eval --input-jsonl "$RESOLVED_INPUT" --output-json eval_out.json 2> >(tee "$STAGE_LOG_FILE" >&2) &
             MAIN_PID=$!
             echo "$MAIN_PID" > "$MAIN_PID_FILE"
-            wait "$MAIN_PID"
+            if ! wait "$MAIN_PID"; then
+              RC=$?
+              rm -f "$MAIN_PID_FILE"
+              ERR_TAIL=$(tail -c 280 "$STAGE_LOG_FILE" 2>/dev/null | tr '\r\n' ' ' || true)
+              record_err "eval failed (exit $RC): ${ERR_TAIL:-no stderr output}"
+              exit "$RC"
+            fi
             rm -f "$MAIN_PID_FILE"
             cat eval_out.json
             SCORE=$(python -c "import json; v=json.load(open('eval_out.json')).get('eval_score'); print('' if v in (None, '') else repr(float(v)))")
             echo "eval_score=$SCORE" >> "$GITHUB_OUTPUT"
           elif [ "$STAGE" = "data_prep" ]; then
-            python engines/data_factory.py --input-jsonl "$RESOLVED_INPUT" --output-jsonl "$OUT_FILE" --workers 4 &
+            python engines/data_factory.py --input-jsonl "$RESOLVED_INPUT" --output-jsonl "$OUT_FILE" --workers 4 2> >(tee "$STAGE_LOG_FILE" >&2) &
             MAIN_PID=$!
             echo "$MAIN_PID" > "$MAIN_PID_FILE"
-            wait "$MAIN_PID"
+            if ! wait "$MAIN_PID"; then
+              RC=$?
+              rm -f "$MAIN_PID_FILE"
+              ERR_TAIL=$(tail -c 280 "$STAGE_LOG_FILE" 2>/dev/null | tr '\r\n' ' ' || true)
+              record_err "data_prep failed (exit $RC): ${ERR_TAIL:-no stderr output}"
+              exit "$RC"
+            fi
             rm -f "$MAIN_PID_FILE"
-            if [ -s "$OUT_FILE" ] && [ -n "$HF_TOKEN" ] && [ -n "$HF_CKPT_REPO" ]; then
-              python -c "import hashlib, json, os, time, urllib.request; from pathlib import Path; from huggingface_hub import HfApi; p=Path(os.environ['OUT_FILE']); repo=os.environ['HF_CKPT_REPO']; rel='datasets/'+p.name; HfApi(token=os.environ['HF_TOKEN']).upload_file(path_or_fileobj=str(p), path_in_repo=rel, repo_id=repo, repo_type='model'); h=hashlib.sha256(); f=open(p,'rb'); [h.update(chunk) for chunk in iter(lambda: f.read(1048576), b'')]; f.close(); sha=h.hexdigest(); url=os.environ.get('AI_HUB_URL','').rstrip('/'); tok=os.environ.get('AI_HUB_WORKER_TOKEN',''); req=(urllib.request.Request(url+'/checkpoints', data=json.dumps({'ckpt_id':os.environ['JOB_ID']+'-ds','job_id':os.environ['JOB_ID'],'worker_instance_id':os.environ['WORKER_ID'],'step':0,'ckpt_type':'dataset','storage_uri':'hf://'+repo+'/'+rel,'sha256':sha,'size_bytes':p.stat().st_size,'backend_used':'gh_actions'}).encode(), headers={'Authorization':'Bearer '+tok,'Content-Type':'application/json','User-Agent':'AI-Hub-GHA/2.0'}, method='POST') if url and tok else None); exec('if req is not None:\n for attempt in range(3):\n  try:\n   urllib.request.urlopen(req, timeout=20)\n   break\n  except Exception:\n   if attempt == 2: raise\n   time.sleep(2 * (attempt + 1))')"
+            if [ ! -s "$OUT_FILE" ]; then
+              record_err "data_prep produced empty output file: $OUT_FILE"
+              exit 1
+            fi
+            if [ -z "${HF_TOKEN:-}" ] || [ -z "${HF_CKPT_REPO:-}" ]; then
+              record_err "Missing HF_TOKEN or HF_CKPT_REPO for data_prep artifact upload"
+              exit 1
+            fi
+            if ! python - << 'PYEOF'
+          import hashlib, json, os, time, urllib.error, urllib.request
+          from pathlib import Path
+          from huggingface_hub import HfApi
+
+          class _NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  raise urllib.error.HTTPError(req.full_url, code, f"Redirect blocked ({code})", headers, fp)
+
+          p = Path(os.environ["OUT_FILE"])
+          repo = os.environ["HF_CKPT_REPO"]
+          job_id = os.environ["JOB_ID"]
+
+          h = hashlib.sha256()
+          with open(p, "rb") as fh:
+              for chunk in iter(lambda: fh.read(1048576), b""):
+                  h.update(chunk)
+          sha = h.hexdigest()
+
+          # Content-addressed path prevents stale worker overwrite (P0-20).
+          rel = f"datasets/{job_id}_{sha[:12]}.jsonl"
+          HfApi(token=os.environ["HF_TOKEN"]).upload_file(
+              path_or_fileobj=str(p),
+              path_in_repo=rel,
+              repo_id=repo,
+              repo_type="model",
+          )
+
+          # Keep ckpt_id <= 64 chars even when len(job_id) is 62..64 (P1-53).
+          if len(job_id) + 3 <= 64:
+              ckpt_id = f"{job_id}-ds"
+          else:
+              digest_short = hashlib.sha256(f"{job_id}-ds-{sha}".encode("utf-8")).hexdigest()[:12]
+              ckpt_id = f"{job_id[:51]}-{digest_short}"
+
+          url = os.environ["AI_HUB_URL"].rstrip("/")
+          tok = os.environ["AI_HUB_WORKER_TOKEN"]
+          opener = urllib.request.build_opener(_NoRedirect())
+          req = urllib.request.Request(
+              url + "/checkpoints",
+              data=json.dumps({
+                  "ckpt_id": ckpt_id,
+                  "job_id": job_id,
+                  "worker_instance_id": os.environ["WORKER_ID"],
+                  "step": 0,
+                  "ckpt_type": "dataset",
+                  "storage_uri": f"hf://{repo}/{rel}",
+                  "sha256": sha,
+                  "size_bytes": p.stat().st_size,
+                  "backend_used": "gh_actions",
+              }).encode("utf-8"),
+              headers={
+                  "Authorization": "Bearer " + tok,
+                  "Content-Type": "application/json",
+                  "User-Agent": "AI-Hub-GHA/2.0",
+              },
+              method="POST",
+          )
+          for attempt in range(3):
+              try:
+                  with opener.open(req, timeout=20) as resp:
+                      resp.read()
+                  break
+              except Exception:
+                  if attempt == 2:
+                      raise
+                  time.sleep(2 * (attempt + 1))
+          PYEOF
+            then
+              record_err "Failed to upload dataset to HF or commit checkpoint to D1"
+              exit 1
             fi
           fi
       - name: Finalize D1 job status
@@ -168,15 +388,118 @@ jobs:
           START_TS: ${{ steps.run_stage.outputs.start_ts }}
         run: |
           set -euo pipefail
-          if [ -n "$AI_HUB_URL" ] && [ -n "$AI_HUB_WORKER_TOKEN" ]; then
+          cleanup_tmp() {
+            if [ -n "${FACTORY_TMP_DIR:-}" ] && [ -d "$FACTORY_TMP_DIR" ]; then
+              rm -rf -- "$FACTORY_TMP_DIR"
+            fi
+          }
+          trap cleanup_tmp EXIT
+
+          if [ -n "${AI_HUB_URL:-}" ] && [ -n "${AI_HUB_WORKER_TOKEN:-}" ]; then
+            HB_STOP_REASON=""
+            if [ -n "${FACTORY_TMP_DIR:-}" ] && [ -f "$FACTORY_TMP_DIR/hb_stop" ]; then
+              HB_STOP_REASON=$(head -n 1 "$FACTORY_TMP_DIR/hb_stop" 2>/dev/null | tr -d '\r\n' || true)
+            fi
+            if [ "$HB_STOP_REASON" = "STOP:http_409" ]; then
+              echo "INFO: Heartbeat received HTTP 409 (reaped/stale); skipping /jobs/finish."
+              exit 0
+            fi
+
             NOW_TS=$(date +%s)
             if [[ ! "${START_TS:-}" =~ ^[0-9]+$ ]]; then START_TS="$NOW_TS"; fi
-            ELAPSED=$(( NOW_TS - ${START_TS:-$NOW_TS} ))
+            ELAPSED=$(( NOW_TS - START_TS ))
             if [ "$ELAPSED" -lt 1 ]; then ELAPSED=1; fi
-            REPORTED=$(cat /tmp/reported_sec 2>/dev/null || echo 0)
+
+            REPORTED=0
+            if [ -n "${FACTORY_TMP_DIR:-}" ] && [ -f "$FACTORY_TMP_DIR/reported_sec" ]; then
+              RAW_REPORTED=$(head -n 1 "$FACTORY_TMP_DIR/reported_sec" 2>/dev/null | tr -d '\r\n' || echo 0)
+              if [[ "$RAW_REPORTED" =~ ^[0-9]+$ ]]; then
+                REPORTED="$RAW_REPORTED"
+              fi
+            fi
             ELAPSED_REM=$(( ELAPSED - REPORTED ))
             if [ "$ELAPSED_REM" -lt 0 ]; then ELAPSED_REM=0; fi
-            if ! ELAPSED_SEC="$ELAPSED_REM" python -c "import json, math, os, time, urllib.error, urllib.request; st=os.environ['JOB_STATUS']; out='completed' if st=='success' else ('cancelled' if st=='cancelled' else 'failed'); p={'job_id':os.environ['JOB_ID'],'backend':'gh_actions','worker_instance_id':'gh-actions-'+os.environ['GITHUB_RUN_ID'],'outcome':out,'elapsed_sec':int(os.environ['ELAPSED_SEC']),'cost_cents':0}; ev=os.environ.get('EVAL_SCORE','').strip(); ev_val=(float(ev) if ev else None); (p.update({'eval_score':ev_val}) if (ev_val is not None and math.isfinite(ev_val)) else None); req=urllib.request.Request(os.environ['AI_HUB_URL'].rstrip('/')+'/jobs/finish', data=json.dumps(p).encode(), headers={'Authorization':'Bearer '+os.environ['AI_HUB_WORKER_TOKEN'],'Content-Type':'application/json','User-Agent':'AI-Hub-GHA/2.0'}, method='POST'); exec('for attempt in range(3):\n try:\n  urllib.request.urlopen(req, timeout=20)\n  break\n except urllib.error.HTTPError as e:\n  if e.code == 409:\n   print(\'INFO: /jobs/finish returned 409 (already finished or reaped); skipping retry.\')\n   break\n  if attempt == 2: raise\n  time.sleep(2 * (attempt + 1))\n except Exception:\n  if attempt == 2: raise\n  time.sleep(2 * (attempt + 1))')"; then
+
+            ERR_SUMMARY=""
+            if [ -n "${FACTORY_TMP_DIR:-}" ] && [ -f "$FACTORY_TMP_DIR/last_error.txt" ]; then
+              ERR_SUMMARY=$(head -c 300 "$FACTORY_TMP_DIR/last_error.txt" 2>/dev/null | tr '\r\n' ' ' || true)
+            fi
+
+            if ! ELAPSED_SEC="$ELAPSED_REM" HB_STOP_REASON="$HB_STOP_REASON" ERR_SUMMARY="$ERR_SUMMARY" python - << 'PYEOF'
+          import json, math, os, time, urllib.error, urllib.request
+
+          class _NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  raise urllib.error.HTTPError(req.full_url, code, f"Redirect blocked ({code})", headers, fp)
+
+          stop_reason = os.environ.get("HB_STOP_REASON", "").strip()
+          st = os.environ["JOB_STATUS"]
+
+          stop_map = {
+              "STOP:preempt": "preempted",
+              "STOP:hb_outage": "preempted",
+              "STOP:cancelled": "cancelled",
+              "STOP:paused": "paused",
+              "STOP:pruned": "pruned",
+              "STOP:abort": "failed",
+          }
+          if stop_reason in stop_map:
+              out = stop_map[stop_reason]
+          elif st == "success":
+              out = "completed"
+          elif st == "cancelled":
+              out = "cancelled"
+          else:
+              out = "failed"
+
+          p = {
+              "job_id": os.environ["JOB_ID"],
+              "backend": "gh_actions",
+              "worker_instance_id": "gh-actions-" + os.environ["GITHUB_RUN_ID"],
+              "outcome": out,
+              "elapsed_sec": int(os.environ["ELAPSED_SEC"]),
+              "cost_cents": 0,
+          }
+          if out == "failed":
+              err_msg = os.environ.get("ERR_SUMMARY", "").strip()
+              if not err_msg:
+                  err_msg = f"gh_actions stage failed (job_status={st}, stop_reason={stop_reason or 'none'})"
+              p["error"] = err_msg[:300]
+
+          ev = os.environ.get("EVAL_SCORE", "").strip()
+          ev_val = float(ev) if ev else None
+          if ev_val is not None and math.isfinite(ev_val):
+              p["eval_score"] = ev_val
+
+          opener = urllib.request.build_opener(_NoRedirect())
+          req = urllib.request.Request(
+              os.environ["AI_HUB_URL"].rstrip("/") + "/jobs/finish",
+              data=json.dumps(p).encode("utf-8"),
+              headers={
+                  "Authorization": "Bearer " + os.environ["AI_HUB_WORKER_TOKEN"],
+                  "Content-Type": "application/json",
+                  "User-Agent": "AI-Hub-GHA/2.0",
+              },
+              method="POST",
+          )
+          for attempt in range(3):
+              try:
+                  with opener.open(req, timeout=20) as resp:
+                      resp.read()
+                  break
+              except urllib.error.HTTPError as exc:
+                  if exc.code == 409:
+                      print("INFO: /jobs/finish returned 409 (already finished or reaped); skipping retry.")
+                      break
+                  if attempt == 2:
+                      raise
+                  time.sleep(2 * (attempt + 1))
+              except Exception:
+                  if attempt == 2:
+                      raise
+                  time.sleep(2 * (attempt + 1))
+          PYEOF
+            then
               echo "ERROR: Failed to report final /jobs/finish for job $JOB_ID after 3 attempts" >&2
               exit 1
             fi

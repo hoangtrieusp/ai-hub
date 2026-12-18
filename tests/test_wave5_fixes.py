@@ -83,8 +83,7 @@ def test_data_factory_effective_rollouts_keep_rule(monkeypatch: pytest.MonkeyPat
 
     with patch.object(data_factory, "generate_with_free_cascade", side_effect=_fake_gen):
         res = data_factory._curate_one({"prompt": "6*7?", "gold": "42", "task": "math"}, rollouts_per_item=3)
-    assert res is not None
-    assert res["pass_rate"] == 1.0
+    assert res is None
 
 
 def test_auto_research_empty_study_id_fallback() -> None:
@@ -118,12 +117,12 @@ def test_wave5_worker_ts_and_bridge_invariants() -> None:
     worker_ts = Path("cloudflare/worker.ts").read_text(encoding="utf-8")
     assert "Quota Reserved" in worker_ts
     assert "ORDER BY step DESC, created_at DESC, ckpt_id DESC LIMIT 1" in worker_ts
-    assert "tier = 'deleting' AND created_at < unixepoch() - 600" in worker_ts
+    assert "COALESCE(deleting_at, 0) < unixepoch() - 600" in worker_ts
     assert "LIMIT 100" in worker_ts
 
     bridge = Path("apps_script_bridge.gs").read_text(encoding="utf-8")
     assert "checkTriggerSetup" in bridge
-    assert "120" in bridge
+    assert "360" in bridge
 
     dispatch_src = Path("dispatch.py").read_text(encoding="utf-8")
     assert 'job.get("status") == "preempted"' in dispatch_src

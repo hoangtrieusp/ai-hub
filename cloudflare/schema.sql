@@ -37,7 +37,9 @@ CREATE TABLE IF NOT EXISTS jobs (
     retry_count INTEGER NOT NULL DEFAULT 0,
     preempt_count INTEGER NOT NULL DEFAULT 0,
     max_retries INTEGER NOT NULL DEFAULT 4,
+    started_at INTEGER,
     last_heartbeat_at INTEGER,
+    last_reported_sec INTEGER NOT NULL DEFAULT 0,
     worker_instance_id TEXT,
     last_error TEXT,
     created_at INTEGER NOT NULL DEFAULT (unixepoch()),
@@ -49,7 +51,7 @@ CREATE INDEX IF NOT EXISTS idx_jobs_study_loss ON jobs(study_id, best_val_loss A
 
 CREATE TABLE IF NOT EXISTS job_dependencies (
     job_id TEXT NOT NULL REFERENCES jobs(job_id) ON DELETE CASCADE,
-    parent_job_id TEXT NOT NULL REFERENCES jobs(job_id) ON DELETE CASCADE,
+    parent_job_id TEXT NOT NULL REFERENCES jobs(job_id) ON DELETE RESTRICT,
     PRIMARY KEY (job_id, parent_job_id)
 );
 CREATE INDEX IF NOT EXISTS idx_job_deps_parent ON job_dependencies(parent_job_id);
@@ -72,6 +74,7 @@ CREATE TABLE IF NOT EXISTS checkpoints (
     is_best INTEGER NOT NULL DEFAULT 0,
     metrics_json TEXT,
     backend_used TEXT NOT NULL,
+    deleting_at INTEGER,
     created_at INTEGER NOT NULL DEFAULT (unixepoch()),
     UNIQUE(job_id, step, ckpt_type)
 );
@@ -88,21 +91,23 @@ CREATE TABLE IF NOT EXISTS backend_quotas (
     active_sessions INTEGER NOT NULL DEFAULT 0,
     max_concurrent INTEGER NOT NULL DEFAULT 1,
     reset_period_sec INTEGER NOT NULL DEFAULT 0,
+    -- Calendar UTC boundary timestamp (next Monday 00:00 UTC for weekly, 1st of next month 00:00 UTC for monthly), synced across shared budget_pool rows.
     reset_at INTEGER NOT NULL DEFAULT 0,
     updated_at INTEGER NOT NULL DEFAULT (unixepoch())
 );
 
+-- Seed backend quotas aligned to calendar UTC boundaries (weekly: next Monday 00:00 UTC; monthly: 1st of next UTC month 00:00 UTC)
 INSERT OR IGNORE INTO backend_quotas (backend, budget_pool, weekly_limit_sec, monthly_limit_sec, monthly_limit_cents, max_concurrent, reset_period_sec, reset_at) VALUES
     ('local_4060',   NULL,         NULL,   NULL,   NULL, 1, 0,       0),
-    ('kaggle_t4',    NULL,         108000, NULL,   NULL, 1, 604800,  unixepoch() + 604800),
-    ('kaggle_tpu',   NULL,         72000,  NULL,   NULL, 1, 604800,  unixepoch() + 604800),
-    ('modal_l4',     'modal_pool', NULL,   NULL,   2850, 5, 2592000, unixepoch() + 2592000),
-    ('modal_a100',   'modal_pool', NULL,   NULL,   2850, 2, 2592000, unixepoch() + 2592000),
+    ('kaggle_t4',    NULL,         108000, NULL,   NULL, 1, 604800,  CAST(strftime('%s', date('now', '+1 day', 'weekday 1')) AS INTEGER)),
+    ('kaggle_tpu',   NULL,         72000,  NULL,   NULL, 1, 604800,  CAST(strftime('%s', date('now', '+1 day', 'weekday 1')) AS INTEGER)),
+    ('modal_l4',     'modal_pool', NULL,   NULL,   2850, 5, 2592000, CAST(strftime('%s', date('now', 'start of month', '+1 month')) AS INTEGER)),
+    ('modal_a100',   'modal_pool', NULL,   NULL,   2850, 2, 2592000, CAST(strftime('%s', date('now', 'start of month', '+1 month')) AS INTEGER)),
     ('molab_96g',    NULL,         NULL,   NULL,   NULL, 1, 0,       0),
-    ('lightning_t4', NULL,         NULL,   79200,  NULL, 1, 2592000, unixepoch() + 2592000),
+    ('lightning_t4', NULL,         NULL,   79200,  NULL, 1, 2592000, CAST(strftime('%s', date('now', 'start of month', '+1 month')) AS INTEGER)),
     ('colab_t4',     NULL,         NULL,   NULL,   NULL, 1, 0,       0),
     ('colab_tpu',    NULL,         NULL,   NULL,   NULL, 1, 0,       0),
-    ('gh_actions',   NULL,         NULL,   120000, NULL, 4, 2592000, unixepoch() + 2592000);
+    ('gh_actions',   NULL,         NULL,   120000, NULL, 4, 2592000, CAST(strftime('%s', date('now', 'start of month', '+1 month')) AS INTEGER));
 
 CREATE TABLE IF NOT EXISTS telemetry (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -136,5 +141,6 @@ CREATE INDEX IF NOT EXISTS idx_jobs_status_hb ON jobs(status, last_heartbeat_at)
 CREATE INDEX IF NOT EXISTS idx_jobs_updated_at ON jobs(updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_jobs_parent ON jobs(parent_job_id);
 CREATE INDEX IF NOT EXISTS idx_ckpt_gc ON checkpoints(job_id, tier, is_best, step DESC);
+CREATE INDEX IF NOT EXISTS idx_ckpt_deleting_at ON checkpoints(tier, deleting_at);
 CREATE INDEX IF NOT EXISTS idx_ckpt_storage_uri ON checkpoints(storage_uri);
 CREATE INDEX IF NOT EXISTS idx_ace_created_at ON ace_memory(created_at DESC);

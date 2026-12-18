@@ -4,6 +4,9 @@
 from __future__ import annotations
 
 import argparse
+import datetime
+import email.utils
+import hashlib
 import http.client
 import json
 import math
@@ -25,18 +28,47 @@ except ImportError:
     pass
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(
+            req.full_url,
+            code,
+            f"HTTP redirect ({code}) blocked to protect credentials",
+            headers,
+            fp,
+        )
+
+
+_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirectHandler())
+
+
+def _parse_retry_after(value: str | None) -> float | None:
+    if not value:
+        return None
+    s = value.strip()
+    try:
+        delay = float(s)
+        return max(0.0, delay) if math.isfinite(delay) else None
+    except ValueError:
+        pass
+    try:
+        dt = email.utils.parsedate_to_datetime(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=datetime.timezone.utc)
+        return max(0.0, (dt - datetime.datetime.now(datetime.timezone.utc)).total_seconds())
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
 def _hub_req(path: str, method: str = "GET", payload: dict[str, Any] | None = None) -> dict[str, Any]:
     raw_base_url = os.environ.get("AI_HUB_URL", "").strip()
     if not raw_base_url:
         raise RuntimeError("Missing required environment variable: AI_HUB_URL")
     base_url = raw_base_url.rstrip("/")
     parsed = urllib.parse.urlparse(base_url)
-    is_local = (
-        parsed.scheme == "http"
-        and parsed.hostname in ("127.0.0.1", "localhost")
-        and parsed.username is None
-        and parsed.password is None
-    )
+    if not parsed.hostname or parsed.username is not None or parsed.password is not None:
+        raise ValueError(f"AI_HUB_URL must have a valid hostname without userinfo (got {base_url!r})")
+    is_local = parsed.scheme == "http" and parsed.hostname in ("127.0.0.1", "localhost")
     if not (parsed.scheme == "https" or is_local):
         raise ValueError(f"AI_HUB_URL must use https:// (got {base_url!r})")
     url = base_url + path
@@ -52,14 +84,52 @@ def _hub_req(path: str, method: str = "GET", payload: dict[str, Any] | None = No
     for attempt in range(3):
         req = urllib.request.Request(url, data=data, headers=headers, method=method)
         try:
-            with urllib.request.urlopen(req, timeout=20) as resp:
-                return json.loads(resp.read().decode("utf-8"))
+            with _NO_REDIRECT_OPENER.open(req, timeout=20) as resp:
+                parsed_resp = json.loads(resp.read().decode("utf-8"))
+                if not isinstance(parsed_resp, dict):
+                    raise ValueError(f"Expected JSON object from {method} {path}")
+                return parsed_resp
         except urllib.error.HTTPError as he:
-            if he.code in (429, 502, 503, 504) and attempt < 2:
-                time.sleep((2 ** attempt) + random.uniform(0.1, 0.5))
+            code = he.code
+            ra = he.headers.get("Retry-After") if he.headers else None
+            try:
+                he.close()
+            except Exception:
+                pass
+            if (
+                code == 409
+                and attempt > 0
+                and method.upper() == "POST"
+                and path == "/jobs"
+                and isinstance(payload, dict)
+                and payload.get("job_id")
+            ):
+                jid = str(payload["job_id"])
+                existing = _hub_req(f"/jobs/{urllib.parse.quote(jid, safe='')}", method="GET")
+                ex_job = existing.get("job") if isinstance(existing, dict) else None
+                if (
+                    isinstance(ex_job, dict)
+                    and ex_job.get("study_id") == payload.get("study_id")
+                    and ex_job.get("stage") == payload.get("stage")
+                ):
+                    return existing
+                raise
+            if code in (429, 502, 503, 504) and attempt < 2:
+                delay = _parse_retry_after(ra)
+                if delay is None:
+                    delay = (2 ** attempt) + random.uniform(0.1, 0.5)
+                time.sleep(min(delay, 30.0))
                 continue
             raise
-        except (urllib.error.URLError, TimeoutError, ConnectionError, http.client.IncompleteRead, json.JSONDecodeError):
+        except (
+            urllib.error.URLError,
+            TimeoutError,
+            ConnectionError,
+            http.client.HTTPException,
+            json.JSONDecodeError,
+            UnicodeDecodeError,
+            ValueError,
+        ):
             if attempt < 2:
                 time.sleep((2 ** attempt) + random.uniform(0.1, 0.5))
                 continue
@@ -70,20 +140,34 @@ def _hub_req(path: str, method: str = "GET", payload: dict[str, Any] | None = No
 def _bounded_job_id(prefix: str, suffix: str, max_len: int = 64) -> str:
     if len(suffix) >= max_len:
         return suffix[-max_len:]
-    head = prefix[: max(1, max_len - len(suffix))].rstrip("-")
+    avail = max_len - len(suffix)
+    if len(prefix) <= avail:
+        head = prefix.rstrip("-")
+        if not head:
+            head = prefix[:avail]
+        return f"{head}{suffix}"
+    digest = hashlib.sha256(prefix.encode("utf-8")).hexdigest()[:8]
+    if avail >= 10:
+        stem = prefix[: avail - 9].rstrip("-")
+        head = f"{stem}-{digest}" if stem else digest
+    else:
+        head = digest[:avail]
     return f"{head}{suffix}"
 
 
 def choose_optimal_backend(stage: str, model_id: str, quotas: list[dict[str, Any]], cloud_only: bool = False) -> str:
+    if stage in ("data_prep", "eval"):
+        return "gh_actions"
+
     qmap = {q["backend"]: q for q in quotas}
 
-    def _avail(be: str) -> bool:
+    def _has_quota(be: str) -> bool:
         q = qmap.get(be)
         if not q:
             return False
         raw_mc = q.get("max_concurrent")
         max_conc = 1 if raw_mc is None else int(raw_mc)
-        if max_conc <= 0 or (q.get("active_sessions") or 0) >= max_conc:
+        if max_conc <= 0:
             return False
         monthly_lim = q.get("monthly_limit_cents")
         if monthly_lim is not None:
@@ -99,32 +183,49 @@ def choose_optimal_backend(stage: str, model_id: str, quotas: list[dict[str, Any
             return False
         return True
 
-    if stage in ("data_prep", "eval"):
-        return "gh_actions" if _avail("gh_actions") else ("kaggle_t4" if cloud_only else "local_4060")
+    def _avail(be: str) -> bool:
+        if not _has_quota(be):
+            return False
+        q = qmap[be]
+        raw_mc = q.get("max_concurrent")
+        max_conc = 1 if raw_mc is None else int(raw_mc)
+        return (q.get("active_sessions") or 0) < max_conc
 
     low = model_id.lower()
-    is_large = any(tag in low for tag in ("14b", "27b", "32b", "70b", "72b"))
+    is_large = bool(re.search(r"(?<![a-z0-9])(?:14|27|32|70|72)b(?![a-z0-9])", low))
     if is_large:
         for be in ("modal_a100", "modal_l4"):
             if _avail(be):
                 return be
+        for be in ("modal_a100", "modal_l4"):
+            if _has_quota(be):
+                return be
         return "modal_l4"
 
     if stage == "proxy_search":
-        candidates = ["kaggle_t4", "modal_l4"] if cloud_only else ["local_4060", "kaggle_t4", "modal_l4"]
+        free_candidates = ["kaggle_t4"] if cloud_only else ["local_4060", "kaggle_t4"]
     else:
-        candidates = ["kaggle_t4", "modal_l4"] if cloud_only else ["kaggle_t4", "local_4060", "modal_l4"]
+        free_candidates = ["kaggle_t4"] if cloud_only else ["kaggle_t4", "local_4060"]
 
-    for be in candidates:
+    for be in free_candidates:
         if _avail(be):
             return be
-    return candidates[0]
+    # Do not silently escalate from a free backend to paid modal_l4 merely because free backends are busy.
+    for be in free_candidates:
+        if _has_quota(be):
+            return be
+    if _avail("modal_l4") or _has_quota("modal_l4"):
+        return "modal_l4"
+    return free_candidates[0]
 
 
 def mup_transfer_config(proxy_config: dict[str, Any], base_width: int, target_width: int, target_model_id: str) -> dict[str, Any]:
-    if base_width <= 0 or target_width <= 0:
+    if isinstance(base_width, bool) or isinstance(target_width, bool) or base_width <= 0 or target_width <= 0:
         raise ValueError("base_width and target_width must be positive")
-    raw_lr = float(proxy_config.get("lr", 2e-4))
+    raw_lr_val = proxy_config.get("lr", 2e-4)
+    if isinstance(raw_lr_val, bool):
+        raise ValueError(f"proxy_config lr must be finite and > 0 (got {raw_lr_val!r})")
+    raw_lr = float(raw_lr_val)
     if not math.isfinite(raw_lr) or raw_lr <= 0:
         raise ValueError(f"proxy_config lr must be finite and > 0 (got {raw_lr!r})")
     width_mult = target_width / base_width
@@ -148,7 +249,10 @@ def mup_transfer_config(proxy_config: dict[str, Any], base_width: int, target_wi
 
 
 def mutate_hyperparams(base_config: dict[str, Any], ace_lessons: list[dict[str, Any]], seed: int | None = None) -> dict[str, Any]:
-    raw_lr = float(base_config.get("lr", 2e-4))
+    raw_lr_val = base_config.get("lr", 2e-4)
+    if isinstance(raw_lr_val, bool):
+        raise ValueError(f"base_config lr must be finite and > 0 (got {raw_lr_val!r})")
+    raw_lr = float(raw_lr_val)
     if not math.isfinite(raw_lr) or raw_lr <= 0:
         raise ValueError(f"base_config lr must be finite and > 0 (got {raw_lr!r})")
     rng = random.Random(seed)
@@ -157,7 +261,7 @@ def mutate_hyperparams(base_config: dict[str, Any], ace_lessons: list[dict[str, 
     for _ in range(20):
         cand = dict(base_config)
         lr_factor = math.exp(rng.uniform(-0.35, 0.35))
-        cand["lr"] = max(1e-10, round(raw_lr * lr_factor, 7))
+        cand["lr"] = float(f"{max(1e-10, raw_lr * lr_factor):.6g}")
         cand["weight_decay"] = rng.choice([0.0, 0.01, 0.05])
         cand["lora_r"] = rng.choice([8, 16, 32])
         sig = f"bs={cand.get('global_batch_size', 16)},lr={cand['lr']},seq={cand.get('seq_len', 1024)}"
@@ -175,18 +279,40 @@ def spawn_proxy_sweep(
     backends: list[str] | None = None,
     fallback_backend: str = "kaggle_t4",
     seeds: list[int] | None = None,
-    max_trials: int = 20,
+    max_trials: int = 12,
     cloud_only: bool = False,
 ) -> list[dict[str, Any]]:
+    if isinstance(num_trials, bool) or not isinstance(num_trials, int) or num_trials < 1:
+        raise ValueError("num_trials must be an integer >= 1")
+    if isinstance(max_trials, bool) or not isinstance(max_trials, int) or max_trials < 1:
+        raise ValueError("max_trials must be an integer >= 1")
+    if isinstance(proxy_steps, bool) or not isinstance(proxy_steps, int) or proxy_steps < 1:
+        raise ValueError("proxy_steps must be an integer >= 1")
+
+    seed_list = [42] if seeds is None else list(seeds)
+    if not seed_list:
+        raise ValueError("seeds must not be empty")
+    seen_seeds: set[int] = set()
+    for s in seed_list:
+        if isinstance(s, bool) or not isinstance(s, int) or s < 0:
+            raise ValueError(f"Invalid seed {s!r}: seeds must be non-negative integers")
+        if s in seen_seeds:
+            raise ValueError(f"Duplicate seed detected: {s}")
+        seen_seeds.add(s)
+
+    if num_trials * len(seed_list) > max_trials:
+        raise ValueError(
+            f"Requested {num_trials} trials x {len(seed_list)} seeds ({num_trials * len(seed_list)} jobs) "
+            f"exceeds max_trials={max_trials}"
+        )
+
     status = _hub_req("/status")
     ace = status.get("ace_memory", [])
     quotas = [dict(q) for q in status.get("quotas", [])]
-    seed_list = seeds or [42]
-    max_configs = max(1, max_trials // max(1, len(seed_list)))
-    capped_trials = max(1, min(num_trials, max_configs))
     created: list[dict[str, Any]] = []
+    max_seed_suffix_len = max(len(f"-s{s}") for s in seed_list) if len(seed_list) > 1 else 0
 
-    for i in range(capped_trials):
+    for i in range(num_trials):
         trial_seed = zlib.crc32(f"{study_id}:{i}".encode("utf-8")) & 0x7FFFFFFF
         mutated = mutate_hyperparams(base_config, ace, seed=trial_seed)
         if backends:
@@ -197,12 +323,22 @@ def spawn_proxy_sweep(
                 if q.get("backend") == target_be:
                     q["active_sessions"] = (q.get("active_sessions") or 0) + len(seed_list)
                     break
-        fb_candidates = [fallback_backend, "modal_l4", "kaggle_t4"] + ([] if cloud_only else ["local_4060"])
-        fb_be = next((b for b in fb_candidates if b and b != target_be), None)
+        free_fallbacks = ["kaggle_t4"] + ([] if cloud_only else ["local_4060"])
+        if fallback_backend and fallback_backend != target_be:
+            fb_be: str | None = fallback_backend
+        else:
+            fb_candidates = [b for b in free_fallbacks if b != target_be]
+            fb_be = fb_candidates[0] if fb_candidates else None
+
+        if len(seed_list) == 1:
+            trial_head = _bounded_job_id(study_id, f"-t{i + 1}")
+        else:
+            trial_head = _bounded_job_id(study_id, f"-t{i + 1}", max_len=max(1, 64 - max_seed_suffix_len))
+
         for s in seed_list:
             cfg = dict(mutated)
             cfg["seed"] = s
-            jid = _bounded_job_id(study_id, f"-t{i + 1}") if len(seed_list) == 1 else _bounded_job_id(study_id, f"-t{i + 1}-s{s}")
+            jid = trial_head if len(seed_list) == 1 else f"{trial_head}-s{s}"
             _hub_req(
                 "/jobs",
                 method="POST",
@@ -233,19 +369,15 @@ def promote_best_trial_to_cloud(
     fallback_backend: str = "modal_l4",
     max_steps: int = 2000,
 ) -> dict[str, Any]:
+    if isinstance(max_steps, bool) or not isinstance(max_steps, int) or max_steps < 1:
+        raise ValueError("max_steps must be an integer >= 1")
     scaled = mup_transfer_config(best_proxy_config, base_width, target_width, target_model_id)
     jid = _bounded_job_id(study_id, "-promoted")
-    try:
-        exp = _hub_req(f"/export?{urllib.parse.urlencode({'study_id': study_id, 'format': 'json'})}")
-        for ex_row in exp.get("rows", []):
-            if ex_row.get("stage") == "train" and ex_row.get("status") not in ("failed", "cancelled", "pruned"):
-                return {"status": "already_promoted", "job_id": ex_row.get("job_id", jid), "job": ex_row}
-    except Exception as exc:
-        print(
-            f"[auto_research] Warning: /export idempotency check failed for study {study_id}: {exc}",
-            file=sys.stderr,
-            flush=True,
-        )
+    # Fail-closed if /export fails rather than spawning duplicate timestamped jobs.
+    exp = _hub_req(f"/export?{urllib.parse.urlencode({'study_id': study_id, 'format': 'json'})}")
+    for ex_row in exp.get("rows", []):
+        if ex_row.get("stage") == "train" and ex_row.get("status") not in ("failed", "cancelled", "pruned"):
+            return {"status": "already_promoted", "job_id": ex_row.get("job_id", jid), "job": ex_row}
     try:
         existing = _hub_req(f"/jobs/{urllib.parse.quote(jid, safe='')}")
         ex_job = existing.get("job")
@@ -275,7 +407,7 @@ def promote_best_trial_to_cloud(
 
 
 def _finite_float(val: Any) -> float | None:
-    if val is None:
+    if val is None or isinstance(val, bool):
         return None
     try:
         f = float(val)
@@ -290,14 +422,14 @@ def _row_rank_key(x: dict[str, Any]) -> tuple[int, float, float]:
     return (0 if ev is not None else 1, -ev if ev is not None else 0.0, ls if ls is not None else float("inf"))
 
 
-def _trial_rank_key(group: list[dict[str, Any]]) -> tuple[int, int, float, float]:
+def _trial_rank_key(group: list[dict[str, Any]]) -> tuple[int, int, float, float, int]:
     evals = [v for v in (_finite_float(x.get("eval_score")) for x in group) if v is not None]
     losses = [v for v in (_finite_float(x.get("best_val_loss")) for x in group) if v is not None]
     has_eval_rank = 0 if evals else 1
-    missing_evals = len(group) - len(evals)
+    missing_evals = (len(group) - len(evals)) if evals else 0
     mean_eval = -(sum(evals) / len(evals)) if evals else 0.0
     mean_loss = (sum(losses) / len(losses)) if losses else float("inf")
-    return (has_eval_rank, missing_evals, mean_eval, mean_loss)
+    return (has_eval_rank, missing_evals, mean_eval, mean_loss, -len(group))
 
 
 def auto_promote_from_status(
@@ -312,6 +444,8 @@ def auto_promote_from_status(
     max_steps: int = 2000,
     force: bool = False,
 ) -> dict[str, Any]:
+    if isinstance(base_lr, bool) or not math.isfinite(float(base_lr)) or float(base_lr) <= 0:
+        raise ValueError(f"base_lr must be finite and > 0 (got {base_lr!r})")
     exp = _hub_req(f"/export?{urllib.parse.urlencode({'study_id': study_id, 'format': 'json'})}")
     rows = exp.get("rows", [])
     if not rows:
@@ -377,6 +511,8 @@ def auto_promote_from_status(
     if not isinstance(winner_cfg, dict):
         raise RuntimeError(f"Missing config_json for winning job {best['job_id']}")
 
+    if winner_cfg.get("lr") is None:
+        winner_cfg["lr"] = float(base_lr)
     winner_cfg["winner_job_id"] = best["job_id"]
     winner_cfg["winner_loss"] = best.get("best_val_loss")
     winner_cfg["winner_eval_score"] = best.get("eval_score")
@@ -395,6 +531,17 @@ def auto_promote_from_status(
 
 
 def main() -> None:
+    if hasattr(sys.stdout, "reconfigure"):
+        try:
+            sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+    if hasattr(sys.stderr, "reconfigure"):
+        try:
+            sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
     parser = argparse.ArgumentParser(description="AI-Hub Multi-Backend Auto-Research CLI")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
@@ -426,11 +573,30 @@ def main() -> None:
     if args.cmd == "sweep":
         if not math.isfinite(args.lr) or args.lr <= 0:
             parser.error("--lr must be finite and > 0")
+        if args.trials < 1:
+            parser.error("--trials must be >= 1")
+        if args.steps <= 0:
+            parser.error("--steps must be > 0")
+        raw_seeds = [s.strip() for s in args.seeds.split(",") if s.strip()]
+        if not raw_seeds:
+            parser.error("--seeds must contain at least one non-negative integer")
+        seed_list: list[int] = []
+        seen_seeds: set[int] = set()
+        for raw_s in raw_seeds:
+            try:
+                val = int(raw_s)
+            except ValueError:
+                parser.error(f"--seeds contains non-integer value: {raw_s!r}")
+            if val < 0:
+                parser.error(f"--seeds must be non-negative integers (got {val})")
+            if val in seen_seeds:
+                parser.error(f"--seeds contains duplicate seed: {val}")
+            seen_seeds.add(val)
+            seed_list.append(val)
         cfg: dict[str, Any] = {"model_id": args.model, "lr": args.lr, "seq_len": 1024}
         if args.dataset:
             cfg["dataset_path"] = args.dataset
         be_list = [b.strip() for b in args.backends.split(",") if b.strip()] or None
-        seed_list = [int(s.strip()) for s in args.seeds.split(",") if s.strip()]
         res = spawn_proxy_sweep(
             args.project,
             args.study,
@@ -444,6 +610,10 @@ def main() -> None:
         )
         print(json.dumps(res, indent=2, ensure_ascii=False))
     elif args.cmd == "promote":
+        if args.steps <= 0:
+            parser.error("--steps must be > 0")
+        if args.base_width <= 0 or args.target_width <= 0:
+            parser.error("--base-width and --target-width must be > 0")
         res = auto_promote_from_status(
             args.project,
             args.study,

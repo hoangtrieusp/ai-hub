@@ -10,11 +10,20 @@ import sys
 import time
 from pathlib import Path
 
+_STRIP_ADMIN_ENV = ("AI_HUB_ADMIN_TOKEN", "ALERT_WEBHOOK_SECRET", "ALERT_WEBHOOK_URL")
+
+
+def _strip_admin_secrets() -> None:
+    for key in _STRIP_ADMIN_ENV:
+        os.environ.pop(key, None)
+
+
 try:
     from dotenv import load_dotenv
     load_dotenv(Path(__file__).resolve().parent / ".env")
 except ImportError:
     pass
+_strip_admin_secrets()
 
 
 def _set_windows_keep_awake(enable: bool) -> None:
@@ -53,8 +62,38 @@ def _pid_alive(pid: int) -> bool:
         return bool(ok and code.value == 259)
     try:
         os.kill(pid, 0)
-        return True
     except PermissionError:
+        return True
+    except OSError:
+        return False
+    # P2-07: On Linux, treat zombie ('Z') or dead ('X') processes as not alive.
+    proc_stat = Path(f"/proc/{pid}/stat")
+    try:
+        stat_text = proc_stat.read_text(encoding="utf-8", errors="replace")
+        rparen = stat_text.rfind(")")
+        if rparen != -1:
+            rest = stat_text[rparen + 1 :].lstrip()
+            if rest and rest[0] in ("Z", "X"):
+                return False
+    except OSError:
+        pass
+    return True
+
+
+def _safe_unlink_if_unchanged(path: Path, orig_stat: os.stat_result) -> bool:
+    """P1-11: Prevent TOCTOU unlink of a newly created lockfile."""
+    try:
+        cur_stat = path.stat()
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    if cur_stat.st_ino != orig_stat.st_ino or cur_stat.st_mtime_ns != orig_stat.st_mtime_ns:
+        return False
+    try:
+        path.unlink()
+        return True
+    except FileNotFoundError:
         return True
     except OSError:
         return False
@@ -68,25 +107,18 @@ def _acquire_lock(lock_file: Path) -> bool:
             fd = os.open(str(lock_file), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
         except FileExistsError:
             try:
+                orig_stat = lock_file.stat()
                 raw = lock_file.read_text(encoding="utf-8").strip()
-                age = time.time() - lock_file.stat().st_mtime
+                age = time.time() - orig_stat.st_mtime
             except (OSError, UnicodeDecodeError):
                 print(f"[LOCAL] Lockfile {lock_file} exists but could not be read; refusing to start.", file=sys.stderr)
                 return False
             if not raw:
+                # P0-04: Never blindly take over an empty lockfile while another process is initializing it.
                 if age < 5.0:
-                    # Pre-created by dispatch.py right before spawning this worker.
-                    tmp_lock = lock_file.with_name(f".local_4060.pid.tmp.{my_pid}")
-                    try:
-                        tmp_lock.write_text(str(my_pid), encoding="utf-8")
-                        os.replace(tmp_lock, lock_file)
-                    except OSError:
-                        tmp_lock.unlink(missing_ok=True)
-                        return False
-                    return True
-                try:
-                    lock_file.unlink(missing_ok=True)
-                except OSError:
+                    print(f"[LOCAL] Lockfile {lock_file} is being initialized; refusing to start.", file=sys.stderr)
+                    return False
+                if not _safe_unlink_if_unchanged(lock_file, orig_stat):
                     return False
                 continue
             try:
@@ -94,18 +126,27 @@ def _acquire_lock(lock_file: Path) -> bool:
             except ValueError:
                 print(f"[LOCAL] Lockfile {lock_file} has invalid PID {raw!r}; refusing to start.", file=sys.stderr)
                 return False
-            if existing_pid == my_pid or existing_pid == parent_pid:
+            if existing_pid == my_pid:
+                return True
+            if existing_pid == parent_pid:
+                # P0-04 & P1-10: Handoff from parent dispatch.py — atomically claim ownership with my_pid.
+                tmp_lock = lock_file.with_name(f".local_4060.pid.tmp.{my_pid}")
+                try:
+                    tmp_lock.write_text(str(my_pid), encoding="utf-8")
+                    os.replace(tmp_lock, lock_file)
+                except OSError:
+                    tmp_lock.unlink(missing_ok=True)
+                    return False
                 return True
             if _pid_alive(existing_pid):
                 print(f"[LOCAL] Another local worker is already running (PID {existing_pid}); exiting.", file=sys.stderr)
                 return False
-            try:
-                lock_file.unlink(missing_ok=True)
-            except OSError:
+            if not _safe_unlink_if_unchanged(lock_file, orig_stat):
                 return False
         else:
             try:
                 os.write(fd, str(my_pid).encode("utf-8"))
+                os.fsync(fd)
             except BaseException:
                 try:
                     os.close(fd)
@@ -153,6 +194,9 @@ def main() -> None:
 
         from worker_wrapper import parse_wall_seconds, validate_worker_env
         from engines.train_unsloth import run_qlora_worker
+
+        # P1-08: Re-strip admin/webhook secrets after train_unsloth import (which calls load_dotenv).
+        _strip_admin_secrets()
 
         validate_worker_env()
         wall_sec = parse_wall_seconds(34200)

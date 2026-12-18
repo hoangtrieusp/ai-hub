@@ -36,7 +36,7 @@ class TestVisionWorkerStability(unittest.TestCase):
         self.assertNotIn("AI_HUB_ADMIN_TOKEN", env)
         self.assertNotIn("AI_HUB_WORKER_TOKEN", env)
         self.assertEqual(env["PATH"], "/usr/bin")
-        self.assertEqual(env["HF_TOKEN"], "hf-real")
+        self.assertNotIn("HF_TOKEN", env)
         self.assertNotIn("LD_PRELOAD", env)
         self.assertEqual(env["CUSTOM_VAR"], "ok")
         self.assertEqual(env["KEEP_ME"], "1")

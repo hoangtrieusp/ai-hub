@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: 2026 Hoàng Triều <https://github.com/hoangtrieusp>
 # SPDX-License-Identifier: Apache-2.0
 
+import importlib
 import importlib.metadata
 import importlib.util
 import os
@@ -11,6 +12,8 @@ import sys
 from pathlib import Path
 
 _REQUIRED_ENV_KEYS = ("AI_HUB_URL", "AI_HUB_WORKER_TOKEN", "HF_TOKEN", "HF_CKPT_REPO")
+_PIP_STRIP_ENV = frozenset({"AI_HUB_WORKER_TOKEN", "AI_HUB_ADMIN_TOKEN", "HF_TOKEN", "ALERT_WEBHOOK_SECRET", "ALERT_WEBHOOK_URL"})
+
 _missing_env_keys = [k for k in _REQUIRED_ENV_KEYS if not (os.environ.get(k) or "").strip()]
 if _missing_env_keys:
     from kaggle_secrets import UserSecretsClient
@@ -33,6 +36,8 @@ REQUIRED_PKGS = {
     "trl": "trl",
     "accelerate": "accelerate",
 }
+
+
 def _needs_install(mod: str) -> bool:
     if importlib.util.find_spec(mod) is None:
         return True
@@ -49,13 +54,24 @@ def _needs_install(mod: str) -> bool:
 
 missing = [spec for mod, spec in REQUIRED_PKGS.items() if _needs_install(mod)]
 if missing:
-    subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", "--no-cache-dir", *missing], timeout=300)
+    # P2-23: Strip secret tokens from pip subprocess env and invalidate import caches after install.
+    pip_env = {k: v for k, v in os.environ.items() if k not in _PIP_STRIP_ENV}
+    subprocess.check_call(
+        [sys.executable, "-m", "pip", "install", "-q", "--no-cache-dir", *missing],
+        env=pip_env,
+        timeout=300,
+    )
+    importlib.invalidate_caches()
 
 os.environ.setdefault("CUDA_VISIBLE_DEVICES", "0")
 os.environ.setdefault("HF_HOME", "/tmp/hf_cache")
 os.environ.setdefault("CKPT_TMP_DIR", "/kaggle/working/ai_hub_ckpts")
 os.environ.setdefault("ZERO_STEP_TIMEOUT_SEC", "600")
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+# P1-40: Guard __file__ for Kaggle notebook runner and append (not insert(0)) to preserve bundle priority.
+if "__file__" in globals():
+    _repo_parent = str(Path(__file__).resolve().parent.parent)
+    if _repo_parent not in sys.path:
+        sys.path.append(_repo_parent)
 
 hf_home = Path(os.environ["HF_HOME"])
 probe_path = hf_home
@@ -74,4 +90,4 @@ from worker_wrapper import parse_wall_seconds, validate_worker_env
 
 if __name__ == "__main__":
     validate_worker_env()
-    run_qlora_worker(backend="kaggle_t4", max_wall_seconds=parse_wall_seconds(41400))
+    run_qlora_worker(backend="kaggle_t4", max_wall_seconds=min(parse_wall_seconds(41400), 42600))

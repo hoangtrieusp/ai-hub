@@ -51,6 +51,7 @@ function canSendEmail_(isCritical) {
     }
     return true;
   } catch (e) {
+    console.warn("canSendEmail_ quota check failed (isCritical=" + isCritical + "): " + e);
     return true;
   }
 }
@@ -60,20 +61,32 @@ function isMessageProcessed_(msgId, cache, props) {
   var key = PROCESSED_PROP_PREFIX_ + msgId;
   try {
     if (cache.get(key)) return true;
-  } catch (e) {}
+  } catch (e) {
+    console.warn("isMessageProcessed_ cache.get failed for " + msgId + ": " + e);
+  }
   try {
     if (props.getProperty(key)) {
-      try { cache.put(key, "1", 21600); } catch (ce) {}
+      try {
+        cache.put(key, "1", 21600);
+      } catch (ce) {
+        console.warn("isMessageProcessed_ cache.put failed for " + msgId + ": " + ce);
+      }
       return true;
     }
-  } catch (e) {}
+  } catch (e) {
+    console.warn("isMessageProcessed_ props.getProperty failed for " + msgId + ": " + e);
+  }
   return false;
 }
 
 function markMessageProcessed_(msgId, cache, props) {
   if (!msgId) return;
   var key = PROCESSED_PROP_PREFIX_ + msgId;
-  try { cache.put(key, "1", 21600); } catch (e) {}
+  try {
+    cache.put(key, "1", 21600);
+  } catch (e) {
+    console.warn("markMessageProcessed_ cache.put failed for " + msgId + ": " + e);
+  }
   var lock = LockService.getScriptLock();
   var gotLock = false;
   try {
@@ -94,6 +107,8 @@ function markMessageProcessed_(msgId, cache, props) {
           props.deleteProperty(entries[i].key);
         }
       }
+    } else {
+      console.warn("markMessageProcessed_ could not acquire script lock for " + msgId);
     }
   } catch (e) {
     console.error("markMessageProcessed_ failed for " + msgId + ": " + e);
@@ -164,28 +179,54 @@ function doPost(e) {
   if (!payload || typeof payload !== "object" || Array.isArray(payload)) return ContentService.createTextOutput("Bad Request");
   if (!constantTimeEqual_(payload.secret, expected)) return ContentService.createTextOutput("Forbidden");
 
-  var rlLock = LockService.getScriptLock();
-  var rlKey = "notify_rl_" + Math.floor(Date.now() / 600000);
-  var cache = CacheService.getScriptCache();
-  var gotRl = rlLock.tryLock(3000);
-  if (!gotRl) {
-    return ContentService.createTextOutput("Busy - Retry");
-  }
-  try {
-    var count = parseInt(cache.get(rlKey) || "0", 10);
-    if (count >= 20) return ContentService.createTextOutput("Rate Limited");
-    cache.put(rlKey, String(count + 1), 660);
-  } finally {
-    rlLock.releaseLock();
+  var owner = String(Session.getEffectiveUser().getEmail() || "").trim();
+  if (!owner) {
+    console.error("doPost aborted: unable to resolve effective user email");
+    return ContentService.createTextOutput("Config Error");
   }
 
-  var owner = Session.getEffectiveUser().getEmail();
-  var rawSubject = String(payload.subject || "Notification").replace(/[\x00-\x1f\x7f]+/g, " ").trim().slice(0, 150);
+  var rawSubject;
+  if (payload.subject !== undefined && payload.subject !== null) {
+    rawSubject = String(payload.subject).replace(/[\x00-\x1f\x7f]+/g, " ").trim().slice(0, 150);
+    if (!rawSubject) {
+      return ContentService.createTextOutput("Bad Request");
+    }
+  } else {
+    rawSubject = "Notification";
+  }
   var subject = rawSubject.indexOf("[AI-HUB-NOTIFY]") === 0 ? rawSubject : "[AI-HUB-NOTIFY] " + rawSubject;
   var isCritical = isCriticalAlert_(subject);
   if (!canSendEmail_(isCritical)) {
     return ContentService.createTextOutput("Quota Reserved");
   }
+
+  // Exempt FATAL (critical) alerts from the 20/10m rate-limit cap; evaluate quota before consuming rate limit.
+  if (!isCritical) {
+    var rlLock = LockService.getScriptLock();
+    var rlKey = "notify_rl_" + Math.floor(Date.now() / 600000);
+    var cache = CacheService.getScriptCache();
+    var gotRl = false;
+    try {
+      gotRl = rlLock.tryLock(3000);
+    } catch (lockErr) {
+      console.error("doPost rate-limit lock error: " + lockErr);
+      return ContentService.createTextOutput("Busy - Retry");
+    }
+    if (!gotRl) {
+      console.warn("doPost rate-limit lock busy for key=" + rlKey);
+      return ContentService.createTextOutput("Busy - Retry");
+    }
+    try {
+      var count = parseInt(cache.get(rlKey) || "0", 10);
+      if (count >= 20) return ContentService.createTextOutput("Rate Limited");
+      cache.put(rlKey, String(count + 1), 660);
+    } catch (cacheErr) {
+      console.warn("doPost rate-limit cache error (key=" + rlKey + "): " + cacheErr);
+    } finally {
+      rlLock.releaseLock();
+    }
+  }
+
   var rawBody = JSON.stringify(payload.data || {}, null, 2);
   var body = (rawBody.length > 8000 ? rawBody.slice(0, 8000) + "\n...[truncated]" : rawBody)
     .replace(/\[AI-HUB-CMD\]/g, "[AI-HUB-CMD-ESCAPED]");
@@ -200,7 +241,11 @@ function doPost(e) {
 
 function pollCommands() {
   var props = PropertiesService.getScriptProperties();
-  var owner = Session.getEffectiveUser().getEmail().toLowerCase();
+  var owner = String(Session.getEffectiveUser().getEmail() || "").trim().toLowerCase();
+  if (!owner) {
+    console.error("pollCommands disabled: unable to resolve effective user email");
+    return;
+  }
   var hubUrl = String(props.getProperty("AI_HUB_URL") || "").replace(/\/+$/, "");
   var adminToken = String(props.getProperty("AI_HUB_ADMIN_TOKEN") || "");
   var cmdSecret = String(props.getProperty("CMD_SECRET") || "");
@@ -220,11 +265,22 @@ function pollCommands() {
 
   var cache = CacheService.getScriptCache();
   var pollGuardKey = "poll_commands_active";
+  var runId = Utilities.getUuid();
   var lock = LockService.getScriptLock();
-  if (!lock.tryLock(1000)) return;
+  var gotLock = false;
+  try {
+    gotLock = lock.tryLock(1000);
+  } catch (lockErr) {
+    console.warn("pollCommands lock.tryLock failed: " + lockErr);
+    return;
+  }
+  if (!gotLock) return;
   try {
     if (cache.get(pollGuardKey)) return;
-    cache.put(pollGuardKey, "1", 120);
+    cache.put(pollGuardKey, runId, 360);
+  } catch (cacheErr) {
+    console.warn("pollCommands guard cache error: " + cacheErr);
+    return;
   } finally {
     lock.releaseLock();
   }
@@ -241,7 +297,11 @@ function pollCommands() {
         if (processed >= 5 || (Date.now() - startedAt) > 240000) break;
         var msg = msgs[m];
         if (!msg.isUnread()) continue;
-        try { cache.put(pollGuardKey, "1", 120); } catch (e) {}
+        try {
+          cache.put(pollGuardKey, runId, 360);
+        } catch (guardErr) {
+          console.warn("pollCommands guard refresh failed (runId=" + runId + "): " + guardErr);
+        }
         var msgId = msg.getId();
         if (isMessageProcessed_(msgId, cache, props)) {
           safeMarkRead_(msg);
@@ -260,8 +320,9 @@ function pollCommands() {
         if (!cmdObj || typeof cmdObj !== "object" || Array.isArray(cmdObj)) { console.warn("Dropped command email: command JSON is not an object"); safeMarkRead_(msg); continue; }
         if (!constantTimeEqual_(cmdObj.secret, cmdSecret)) { console.warn("Dropped command email: secret mismatch"); safeMarkRead_(msg); continue; }
         var action = String(cmdObj.action || "");
-        if (!allowedActions[action]) {
+        if (!Object.prototype.hasOwnProperty.call(allowedActions, action)) {
           console.warn("Rejected disallowed command action: " + action + " (supported: pause, cancel, retry)");
+          markMessageProcessed_(msgId, cache, props);
           safeMarkRead_(msg);
           processed++;
           if (canSendEmail_(false)) {
@@ -281,22 +342,41 @@ function pollCommands() {
         var jid = (cmdObj.job_id === undefined || cmdObj.job_id === null) ? "" : String(cmdObj.job_id).trim();
         if (!jid || jid === "." || jid === ".." || jid.indexOf("..") !== -1 || !/^[A-Za-z0-9._-]{1,64}$/.test(jid)) {
           console.warn("Invalid or missing job_id");
+          markMessageProcessed_(msgId, cache, props);
           safeMarkRead_(msg);
           continue;
         }
         var cleanCmd = { action: action, job_id: jid };
+        if (action === "retry") {
+          if (typeof cmdObj.target_backend === "string" && cmdObj.target_backend.trim()) {
+            cleanCmd.target_backend = cmdObj.target_backend.trim();
+          }
+          if (cmdObj.patch && typeof cmdObj.patch === "object" && !Array.isArray(cmdObj.patch)) {
+            cleanCmd.patch = cmdObj.patch;
+          }
+        }
 
         var retryKey = "retry:" + msgId;
         var resp;
         try {
           resp = UrlFetchApp.fetch(hubUrl + "/command", {
-            method: "post", contentType: "application/json",
+            method: "post",
+            contentType: "application/json",
             headers: { Authorization: "Bearer " + adminToken },
-            payload: JSON.stringify(cleanCmd), muteHttpExceptions: true
+            payload: JSON.stringify(cleanCmd),
+            muteHttpExceptions: true,
+            followRedirects: false
           });
         } catch (fetchErr) {
-          var errAttempts = parseInt(cache.get(retryKey) || "0", 10) + 1;
-          cache.put(retryKey, String(errAttempts), 3600);
+          console.error("UrlFetchApp.fetch failed for msgId=" + msgId + " job=" + jid + ": " + fetchErr);
+          processed++;
+          var errAttempts = 1;
+          try {
+            errAttempts = parseInt(cache.get(retryKey) || "0", 10) + 1;
+            cache.put(retryKey, String(errAttempts), 3600);
+          } catch (cacheErr) {
+            console.warn("Retry counter cache error for " + retryKey + ": " + cacheErr);
+          }
           if (errAttempts >= 3) {
             markMessageProcessed_(msgId, cache, props);
             safeMarkRead_(msg);
@@ -323,8 +403,15 @@ function pollCommands() {
             try { GmailApp.sendEmail(owner, "[AI-HUB-ACK] Command Rejected (HTTP " + code + ")", "Action: " + cleanCmd.action + "\nJob: " + cleanCmd.job_id + "\n" + String(resp.getContentText() || "").slice(0, 500)); } catch (mailErr) { console.error("ACK sendEmail failed: " + mailErr); }
           }
         } else {
-          var attempts = parseInt(cache.get(retryKey) || "0", 10) + 1;
-          cache.put(retryKey, String(attempts), 3600);
+          console.warn("Command transient HTTP " + code + " for msgId=" + msgId + " job=" + jid);
+          processed++;
+          var attempts = 1;
+          try {
+            attempts = parseInt(cache.get(retryKey) || "0", 10) + 1;
+            cache.put(retryKey, String(attempts), 3600);
+          } catch (cacheErr) {
+            console.warn("Retry counter cache error for " + retryKey + ": " + cacheErr);
+          }
           if (attempts >= 3) {
             markMessageProcessed_(msgId, cache, props);
             safeMarkRead_(msg);
@@ -336,7 +423,13 @@ function pollCommands() {
       }
     }
   } finally {
-    try { cache.remove(pollGuardKey); } catch (e) {}
+    try {
+      if (cache.get(pollGuardKey) === runId) {
+        cache.remove(pollGuardKey);
+      }
+    } catch (e) {
+      console.warn("pollCommands failed to release guard (runId=" + runId + "): " + e);
+    }
   }
 }
 
@@ -352,6 +445,9 @@ function checkTriggerSetup() {
   if (matches.length === 0) {
     console.error("Missing time-driven trigger for pollCommands. Add a Time-driven -> Minutes timer -> Every minute trigger.");
     return false;
+  }
+  if (matches.length > 1) {
+    console.warn("Warning: found " + matches.length + " duplicate time-driven pollCommands triggers; consider keeping only one.");
   }
   console.log("OK: found " + matches.length + " time-driven pollCommands trigger(s).");
   return true;

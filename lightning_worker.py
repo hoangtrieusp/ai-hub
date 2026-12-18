@@ -17,6 +17,8 @@ except ImportError:
 from worker_wrapper import parse_wall_seconds, validate_worker_env
 from engines.train_unsloth import run_qlora_worker
 
+_ENV_KEYS_TO_STRIP = ("AI_HUB_URL", "AI_HUB_WORKER_TOKEN", "HF_TOKEN", "HF_CKPT_REPO")
+
 
 def _log_gpu_status() -> None:
     try:
@@ -37,10 +39,15 @@ def _log_gpu_status() -> None:
 
 
 def main() -> None:
+    for key in _ENV_KEYS_TO_STRIP:
+        val = os.environ.get(key)
+        if val is not None:
+            os.environ[key] = val.strip()
     os.environ.setdefault("ZERO_STEP_TIMEOUT_SEC", "600")
     _log_gpu_status()
     validate_worker_env()
-    run_qlora_worker(backend="lightning_t4", max_wall_seconds=parse_wall_seconds(13500))
+    # P1-36: Clamp wall clock below Lightning Studio's 4h (14400s) auto-sleep limit.
+    run_qlora_worker(backend="lightning_t4", max_wall_seconds=min(parse_wall_seconds(13500), 13800))
 
 
 if __name__ == "__main__":

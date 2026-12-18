@@ -31,12 +31,21 @@ for key in _REQUIRED_ENV_KEYS:
 os.environ.setdefault("HF_HOME", "/tmp/hf_cache")
 os.environ.setdefault("CKPT_TMP_DIR", "/kaggle/working/ai_hub_ckpts")
 os.environ.setdefault("JAX_COMPILATION_CACHE_DIR", "/kaggle/working/jax_cache")
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+# P1-40: Guard __file__ for Kaggle notebook runner and append (not insert(0)) to preserve bundle priority.
+if "__file__" in globals():
+    _repo_parent = str(Path(__file__).resolve().parent.parent)
+    if _repo_parent not in sys.path:
+        sys.path.append(_repo_parent)
 
 from huggingface_hub import HfApi, hf_hub_download
 from worker_wrapper import parse_wall_seconds, run_resilient_job, sha256_file, validate_worker_env
 
 _api: HfApi | None = None
+
+_PERMANENT_HTTP_RE = re.compile(
+    r"(?:HTTP(?:/[0-9.]+)?\s*|STATUS\s*(?:CODE)?\s*[:=]?\s*)(?:401|403|404)\b"
+    r"|\b(?:401|403|404)\s*[-:]?\s*(?:CLIENT\s+ERROR|UNAUTHORIZED|FORBIDDEN|NOT\s+FOUND)\b"
+)
 
 
 def _get_api() -> HfApi:
@@ -59,31 +68,44 @@ def _is_permanent_hf_error(exc: Exception) -> bool:
     if code in (401, 403, 404):
         return True
     msg = str(exc).upper()
-    if re.search(r"\b(?:401|403|404)\b", msg):
+    # P1-39: Anchor 401/403/404 to HTTP status context so job_id/request_id numbers never false-match.
+    if _PERMANENT_HTTP_RE.search(msg):
         return True
     return any(tok in msg for tok in ("UNAUTHORIZED", "FORBIDDEN", "NOT FOUND"))
+
+
+def _content_addressed_key(remote_key: str, digest: str) -> str:
+    short = digest[:12]
+    if short in remote_key:
+        return remote_key
+    p = Path(remote_key)
+    if p.suffix:
+        return str(p.with_name(f"{p.stem}_{short}{p.suffix}")).replace("\\", "/")
+    return f"{remote_key}_{short}"
 
 
 def upload_ckpt(local_path: Path, remote_key: str) -> str:
     api = _get_api()
     repo_id = _get_repo_id()
+    # P0-20: Content-addressed HF upload key prevents stale worker overwrite.
+    ca_key = _content_addressed_key(remote_key, sha256_file(local_path))
     last_exc: Exception | None = None
     for attempt in range(1, 4):
         try:
             api.upload_file(
                 path_or_fileobj=str(local_path),
-                path_in_repo=f"ckpts/{remote_key}",
+                path_in_repo=f"ckpts/{ca_key}",
                 repo_id=repo_id,
                 repo_type="model",
             )
-            return f"hf://{repo_id}/ckpts/{remote_key}"
+            return f"hf://{repo_id}/ckpts/{ca_key}"
         except Exception as exc:
             last_exc = exc
             if _is_permanent_hf_error(exc):
-                raise RuntimeError(f"Permanent HF error uploading checkpoint {remote_key}: {exc}") from exc
+                raise RuntimeError(f"Permanent HF error uploading checkpoint {ca_key}: {exc}") from exc
             if attempt < 3:
                 time.sleep(2 ** (attempt - 1))
-    raise RuntimeError(f"Failed to upload checkpoint {remote_key} after 3 attempts") from last_exc
+    raise RuntimeError(f"Failed to upload checkpoint {ca_key} after 3 attempts") from last_exc
 
 
 def load_ckpt(uri: str, expected_sha: str, dst: Path) -> None:
@@ -116,6 +138,10 @@ def load_ckpt(uri: str, expected_sha: str, dst: Path) -> None:
             continue
         if sha256_file(cand) != expected_sha:
             last_exc = RuntimeError(f"SHA-256 mismatch on {uri}")
+            try:
+                cand.unlink(missing_ok=True)
+            except OSError:
+                pass
             if attempt < 3:
                 time.sleep(2 ** (attempt - 1))
             continue
@@ -169,5 +195,5 @@ if __name__ == "__main__":
         save_ckpt_fn=save_ckpt,
         upload_ckpt_fn=upload_ckpt,
         load_ckpt_fn=load_ckpt,
-        max_wall_seconds=parse_wall_seconds(30600),
+        max_wall_seconds=min(parse_wall_seconds(30600), 31800),
     )

@@ -35,6 +35,22 @@ jobs:
         run: |
           set -euo pipefail
           python scripts/check_license_headers.py
+      - name: Validate workflows & D1 schema
+        run: |
+          set -euo pipefail
+          pip install --quiet --no-cache-dir "pyyaml==6.0.2"
+          python - << 'EOF'
+          import glob, sqlite3, yaml
+          for path in sorted(glob.glob(".github/workflows/*.yml")):
+              with open(path, "r", encoding="utf-8") as fh:
+                  yaml.safe_load(fh)
+          with open("cloudflare/schema.sql", "r", encoding="utf-8") as fh:
+              schema_sql = fh.read()
+          conn = sqlite3.connect(":memory:")
+          conn.executescript(schema_sql)
+          conn.close()
+          print("Workflows and schema.sql valid.")
+          EOF
       - name: Typecheck Cloudflare Worker
         working-directory: cloudflare
         run: |
@@ -44,5 +60,5 @@ jobs:
       - name: Run unit tests
         run: |
           set -euo pipefail
-          pip install --quiet --no-cache-dir "pytest==8.3.5"
+          pip install --quiet --no-cache-dir "pytest==8.3.5" "math-verify==0.7.0" "datasketch==1.6.5" "python-dotenv==1.0.1"
           python -m pytest -q tests
