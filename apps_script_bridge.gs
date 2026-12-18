@@ -294,10 +294,10 @@ function doPost(e) {
     return ContentService.createTextOutput("Quota Reserved");
   }
 
-  // Exempt FATAL (critical) alerts from the 20/10m rate-limit cap; evaluate quota before consuming rate limit.
+  // Apply a separate 10/10m rate-limit cap to FATAL alerts so alert storms cannot drain daily Gmail quota.
   if (!isCritical) {
     var rlLock = LockService.getScriptLock();
-    var rlKey = "notify_rl_" + Math.floor(Date.now() / 600000);
+    var rlKey = (isFatal ? "notify_fatal_rl_" : "notify_rl_") + Math.floor(Date.now() / 600000);
     var cache = CacheService.getScriptCache();
     var gotRl = false;
     try {

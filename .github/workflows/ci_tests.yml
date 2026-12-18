@@ -38,7 +38,7 @@ jobs:
       - name: Validate workflows & D1 schema
         run: |
           set -euo pipefail
-          pip install --quiet --no-cache-dir "pyyaml==6.0.2"
+          pip install --quiet "pyyaml==6.0.2"
           python - << 'EOF'
           import glob, sqlite3, yaml
           for path in sorted(glob.glob(".github/workflows/*.yml")):
@@ -60,5 +60,5 @@ jobs:
       - name: Run unit tests
         run: |
           set -euo pipefail
-          pip install --quiet --no-cache-dir "pytest==8.3.5" "math-verify==0.7.0" "python-dotenv==1.0.1"
+          pip install --quiet "pytest==8.3.5" "math-verify==0.7.0" "python-dotenv==1.0.1"
           python -m pytest -q tests

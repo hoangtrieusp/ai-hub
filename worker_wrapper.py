@@ -709,7 +709,8 @@ def run_resilient_job(
                 return
             hard_kill_armed[0] = True
         try:
-            grace_sec = float((os.environ.get("HARD_KILL_GRACE_SEC") or "90").strip())
+            _raw_grace = (os.environ.get("HARD_KILL_GRACE_SEC") or "").strip()
+            grace_sec = float(_raw_grace) if _raw_grace else max(90.0, float(os.environ.get("UPLOAD_TIMEOUT_SEC") or "300") + 60.0)
         except ValueError:
             grace_sec = 90.0
         grace_sec = max(1.0, grace_sec)

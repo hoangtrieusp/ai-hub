@@ -39,7 +39,7 @@ jobs:
           python-version: "3.11"
       - name: Install lightweight verifier & curation deps
         run: >
-          pip install -q --no-cache-dir
+          pip install -q
           "huggingface_hub==0.29.3"
           "math-verify==0.7.0"
           "pytest==8.3.5"
@@ -278,7 +278,13 @@ jobs:
               exit "$RC"
             fi
             rm -f "$MAIN_PID_FILE"
-            cat eval_out.json
+            python3 -c '
+import json
+d = json.load(open("eval_out.json", encoding="utf-8"))
+summary = {k: d[k] for k in ("eval_score", "total", "passed", "failed", "errors", "num_samples", "count") if k in d}
+summary["keys"] = sorted(d.keys())[:30]
+print(json.dumps(summary, ensure_ascii=False))
+'
             SCORE=$(python -c "import json; v=json.load(open('eval_out.json')).get('eval_score'); print('' if v in (None, '') else repr(float(v)))")
             echo "eval_score=$SCORE" >> "$GITHUB_OUTPUT"
           elif [ "$STAGE" = "data_prep" ]; then
