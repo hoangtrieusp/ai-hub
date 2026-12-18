@@ -196,3 +196,24 @@ def test_wave6_apps_script_bridge_invariants() -> None:
     assert "followRedirects: false" in bridge
     assert "Utilities.getUuid()" in bridge
     assert "hasOwnProperty" in bridge
+
+def test_verify_math_works_in_worker_thread() -> None:
+    import importlib.util
+    import threading
+    from engines.data_factory import verify_math
+
+    assert verify_math(r"Answer: \boxed{42}", "42")
+    has_mv = importlib.util.find_spec("math_verify") is not None
+    results: list[bool] = []
+
+    def _run() -> None:
+        if has_mv:
+            results.append(verify_math(r"Result: \boxed{\frac{1}{2}}", "0.5"))
+        else:
+            results.append(verify_math(r"Result: \boxed{42}", "42"))
+        results.append(verify_math(r"Result: \boxed{42}", "99"))
+
+    t = threading.Thread(target=_run)
+    t.start()
+    t.join(timeout=10)
+    assert results == [True, False]

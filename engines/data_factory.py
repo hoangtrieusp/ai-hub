@@ -18,6 +18,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unicodedata
 import urllib.error
@@ -233,6 +234,36 @@ def extract_boxed(text: str) -> str:
     return lines[-1] if lines else ""
 
 
+def _verify_math_no_signal(gold_clean: str, pred_ans: str) -> bool:
+    """Thread-safe math_verify path that avoids signal.SIGALRM in POSIX worker threads."""
+    from math_verify.grader import sympy_expr_eq
+    from math_verify.parser import (
+        ExprExtractionConfig,
+        LatexExtractionConfig,
+        extract_target_from_pred,
+        get_extraction_regexes,
+    )
+    from sympy import Basic, MatrixBase
+
+    target_res = get_extraction_regexes([LatexExtractionConfig(), ExprExtractionConfig()])
+    gold_list = extract_target_from_pred(
+        gold_clean, target_res, fallback_mode="first_match", extraction_mode="any_match"
+    )
+    pred_list = extract_target_from_pred(
+        pred_ans, target_res, fallback_mode="first_match", extraction_mode="any_match"
+    )
+    for g in gold_list:
+        for p in pred_list:
+            if isinstance(g, (Basic, MatrixBase)) and isinstance(p, (Basic, MatrixBase)):
+                if sympy_expr_eq(g, p, 6, 15, True):
+                    return True
+            elif isinstance(g, str) and isinstance(p, str):
+                g_s, p_s = g.strip(), p.strip()
+                if g_s and p_s and g_s == p_s:
+                    return True
+    return False
+
+
 def verify_math(prediction: str, gold: str) -> bool:
     pred_ans = extract_boxed(prediction).strip()
     gold_clean = str(gold or "").strip()
@@ -243,11 +274,15 @@ def verify_math(prediction: str, gold: str) -> bool:
     except ImportError:
         return pred_ans.replace(" ", "").lower() == gold_clean.replace(" ", "").lower()
     try:
+        # math-verify==0.7.0 uses signal.alarm(int) on POSIX, which rejects None
+        # and raises ValueError outside the main thread.
+        if os.name == "posix" and threading.current_thread() is not threading.main_thread():
+            return _verify_math_no_signal(gold_clean, pred_ans)
         return bool(
             verify(
-                parse(gold_clean, parsing_timeout=None),
-                parse(pred_ans, parsing_timeout=None),
-                timeout_seconds=None,
+                parse(gold_clean, parsing_timeout=5),
+                parse(pred_ans, parsing_timeout=5),
+                timeout_seconds=5,
             )
         )
     except Exception as exc:
