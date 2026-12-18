@@ -248,7 +248,7 @@ def train(
             learning_rate=lr,
             per_device_train_batch_size=batch_size,
             gradient_accumulation_steps=grad_accum,
-            max_seq_length=max_seq_len,
+            **({"max_length": max_seq_len} if "max_length" in getattr(trl.SFTConfig, "__dataclass_fields__", {}) else {"max_seq_length": max_seq_len}),
             packing=(cfg.task_type == "cpt"),
             logging_steps=logging_steps,
             report_to=[],

@@ -86,10 +86,10 @@ def _load_series_windows(
     groups: list[Any] = []
     if id_col and id_col in df.columns:
         for _, grp in df.groupby(id_col, sort=False):
-            arr = grp[cols].ffill().bfill().fillna(0.0).to_numpy(dtype=np.float32)
+            arr = grp[cols].ffill().fillna(0.0).to_numpy(dtype=np.float32)
             groups.append(arr)
     else:
-        arr = df[cols].ffill().bfill().fillna(0.0).to_numpy(dtype=np.float32)
+        arr = df[cols].ffill().fillna(0.0).to_numpy(dtype=np.float32)
         groups.append(arr)
 
     win_len = context_length + prediction_length
@@ -116,7 +116,7 @@ def _load_series_windows(
             f"Series too short for context_length={context_length} + prediction_length={prediction_length}"
         )
     if not val_x:
-        val_x = train_x[-1:]
+        raise ValueError("Insufficient validation windows after train/val split")
         val_y = train_y[-1:]
 
     return {

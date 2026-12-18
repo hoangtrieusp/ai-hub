@@ -5,6 +5,8 @@
 from __future__ import annotations
 
 import re
+
+from engines.data_factory import extract_boxed
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -93,7 +95,7 @@ def _exact_reward_fn(completions: list[Any], **kwargs: Any) -> list[float]:
             continue
         boxed = _BOXED_RE.findall(text)
         candidate = boxed[-1].strip() if boxed else text
-        matched = (candidate.lower() == target.lower()) or (target in text)
+        matched = bool(candidate) and (candidate.lower() == target.lower())
         rewards.append(1.0 if matched else 0.0)
     return rewards
 
@@ -121,7 +123,7 @@ def _format_reward_fn(completions: list[Any], **kwargs: Any) -> list[float]:
         think_match = _THINK_RE.search(text)
         if think_match and think_match.group("body").strip():
             score += 0.5
-        boxed_match = _BOXED_RE.search(text)
+        boxed_match = extract_boxed(text) is not None
         if boxed_match and boxed_match.group("body").strip():
             score += 0.5
         rewards.append(score)

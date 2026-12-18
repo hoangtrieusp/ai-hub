@@ -862,9 +862,12 @@ def dispatch_once(hub_url: str, admin_token: str, cloud_only: bool = False, min_
             and not (cloud_only and fb == "local_4060")
         )
         is_free_to_paid = (target_backend in _FREE_BACKENDS) and (fb in _PAID_BACKENDS)
+        target_skipped_cloud_only = bool(cloud_only and target_backend == "local_4060")
+        if target_skipped_cloud_only and is_free_to_paid:
+            fb_allowed = False
 
         candidates: list[str] = []
-        if not (cloud_only and target_backend == "local_4060"):
+        if not target_skipped_cloud_only:
             candidates.append(target_backend)
         if fb_allowed:
             candidates.append(fb)

@@ -218,6 +218,11 @@ def save_ckpt(path: Path, step: int) -> None:
 
 
 def main() -> None:
+    if os.environ.get("AI_HUB_ALLOW_TPU_SMOKE_TEST") != "1" and os.environ.get("AI_HUB_SMOKE_TEST") != "1":
+        raise RuntimeError(
+            "kaggle_tpu/run.py train_step is currently a smoke-test stub; "
+            "refusing production training (set AI_HUB_ALLOW_TPU_SMOKE_TEST=1 to run smoke test)."
+        )
     os.environ.setdefault("HF_HOME", "/tmp/hf_cache")
     os.environ.setdefault("CKPT_TMP_DIR", "/kaggle/working/ai_hub_ckpts")
     os.environ.setdefault("JAX_COMPILATION_CACHE_DIR", "/kaggle/working/jax_cache")

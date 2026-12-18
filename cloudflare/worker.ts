@@ -142,6 +142,7 @@ const WORKER_POST_PATHS = new Set([
 const SECURITY_HEADERS: Readonly<Record<string, string>> = {
   "X-Content-Type-Options": "nosniff",
   "X-Frame-Options": "DENY",
+  "Content-Security-Policy": "default-src 'none'; frame-ancestors 'none'",
   "Referrer-Policy": "no-referrer",
   "Cache-Control": "no-store",
   "Strict-Transport-Security": "max-age=31536000; includeSubDomains",

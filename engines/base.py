@@ -61,7 +61,15 @@ class EngineSpec:
             elif key != "extra":
                 extra[key] = value
         kwargs.setdefault("engine", "qlora")
-        kwargs.setdefault("task_type", "sft_lora")
+        if "task_type" not in kwargs or not kwargs["task_type"]:
+            from engines.registry import resolve_engine
+            try:
+                _entry = resolve_engine(str(kwargs["engine"]), None)
+                kwargs["task_type"] = _entry.task_type
+                kwargs.setdefault("family", _entry.family)
+                kwargs.setdefault("modality", _entry.modality)
+            except ValueError:
+                kwargs["task_type"] = "sft_lora"
         kwargs["extra"] = extra
         return cls(**kwargs)
 
