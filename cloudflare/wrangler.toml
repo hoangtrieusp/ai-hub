@@ -15,3 +15,9 @@ database_id = "b0d3dad1-79e7-48e4-9887-36507ac7b4b5"
 # [[r2_buckets]]
 # binding = "BUCKET"
 # bucket_name = "<YOUR_BUCKET_NAME>"
+
+[placement]
+mode = "smart"
+
+[observability]
+enabled = true

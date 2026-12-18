@@ -98,7 +98,7 @@ def _load_pyg_data(cfg: EngineSpec, hp: dict[str, Any], out_dir: Path) -> Any:
     if cfg.dataset_path:
         path = Path(cfg.dataset_path)
         if path.is_file() and path.suffix.lower() == ".pt":
-            return torch.load(path, weights_only=False)
+            return torch.load(path, weights_only=True)
 
     cache_root = str(Path(cfg.dataset_path) if cfg.dataset_path else (out_dir / "pyg_data"))
     if cfg.task_type == "pyg_graph_cls":

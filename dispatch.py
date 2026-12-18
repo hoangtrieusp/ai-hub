@@ -62,7 +62,8 @@ _CREATE_NO_WINDOW = 0x08000000
 _ALWAYS_STRIP_ENV = frozenset({"AI_HUB_ADMIN_TOKEN", "ALERT_WEBHOOK_SECRET", "ALERT_WEBHOOK_URL"})
 _VALID_MODAL_BACKENDS = frozenset({"modal_l4", "modal_a100"})
 _VALID_MODAL_ENGINES = frozenset({"", "qlora", "llm", "vision"})
-_FREE_BACKENDS = frozenset({"local_4060", "kaggle_t4", "kaggle_tpu", "lightning_t4", "molab_96g", "gh_actions"})
+# Lightning AI dropped free GPU credits on 2026-12-13/14; keep lightning_t4 out of free routing.
+_FREE_BACKENDS = frozenset({"local_4060", "kaggle_t4", "kaggle_tpu", "molab_96g", "gh_actions"})
 _PAID_BACKENDS = frozenset({"modal_l4", "modal_a100"})
 _VISION_BACKENDS = frozenset({"modal_l4", "modal_a100"})
 _SAFE_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*$")

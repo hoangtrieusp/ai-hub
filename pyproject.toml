@@ -55,7 +55,7 @@ quant = [
 vision = [
     "torch>=2.3",
     "torchvision>=0.18",
-    "Pillow>=10.0",
+    "Pillow>=13.0.0",
     "opencv-python-headless>=4.9",
     "timm>=1.0",
     "albumentations>=1.4",
@@ -66,7 +66,7 @@ vlm = [
     "torch>=2.3",
     "transformers>=4.49",
     "peft>=0.13",
-    "Pillow>=10.0",
+    "Pillow>=13.0.0",
     "accelerate>=0.34",
 ]
 audio = [
@@ -83,7 +83,7 @@ diffusion = [
     "transformers>=4.45",
     "peft>=0.13",
     "accelerate>=0.34",
-    "Pillow>=10.0",
+    "Pillow>=13.0.0",
 ]
 tabular = [
     "numpy>=1.26",

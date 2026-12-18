@@ -149,3 +149,12 @@ CREATE INDEX IF NOT EXISTS idx_ckpt_gc ON checkpoints(job_id, tier, is_best, ste
 CREATE INDEX IF NOT EXISTS idx_ckpt_deleting_at ON checkpoints(tier, deleting_at);
 CREATE INDEX IF NOT EXISTS idx_ckpt_storage_uri ON checkpoints(storage_uri);
 CREATE INDEX IF NOT EXISTS idx_ace_created_at ON ace_memory(created_at DESC);
+
+-- Composite indexes for D1 hot paths
+CREATE INDEX IF NOT EXISTS idx_jobs_claim_target ON jobs(status, target_backend, priority DESC, created_at ASC);
+CREATE INDEX IF NOT EXISTS idx_jobs_claim_fallback ON jobs(status, fallback_backend, priority DESC, created_at ASC);
+CREATE INDEX IF NOT EXISTS idx_jobs_project_updated ON jobs(project, updated_at DESC, job_id ASC);
+CREATE INDEX IF NOT EXISTS idx_jobs_study_status_updated ON jobs(study_id, status, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_ckpt_job_type_step ON checkpoints(job_id, ckpt_type, step DESC, created_at DESC, ckpt_id DESC);
+CREATE INDEX IF NOT EXISTS idx_ace_family_backend_score ON ace_memory(model_family, backend, helpful_score DESC);
+CREATE INDEX IF NOT EXISTS idx_backend_quotas_pool ON backend_quotas(budget_pool, backend);

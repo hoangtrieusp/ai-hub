@@ -36,7 +36,7 @@ image = (
     .pip_install(
         "torch==2.5.1",
         "torchvision==0.20.1",
-        "Pillow>=10.0",
+        "Pillow>=13.0.0",
         "opencv-python-headless>=4.9",
         "timm>=1.0",
         "albumentations>=1.4",

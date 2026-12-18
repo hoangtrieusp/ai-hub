@@ -321,7 +321,6 @@ _ENGINE_ALIASES: dict[str, str] = {
     "qlora": "sft_lora",
     "llm": "sft_lora",
     "sft": "sft_lora",
-    "vision": "vision",
     "vision_ext": "vision_cls",
     "vlm": "vlm_sft",
     "audio": "whisper_asr_lora",

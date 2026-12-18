@@ -577,6 +577,10 @@ export default {
     const url = new URL(request.url);
     const path = url.pathname;
 
+    if (request.method === "GET" && path === "/healthz") {
+      return json({ ok: true, status: "healthy" }, 200);
+    }
+
     const isWorkerRoute = request.method === "POST" && WORKER_POST_PATHS.has(path);
     const adminOnly = !isWorkerRoute;
 
@@ -926,7 +930,7 @@ export default {
              LEFT JOIN jobs p ON j.parent_job_id = p.job_id
              WHERE j.status IN ('queued', 'preempted')
                AND (? IS NULL OR j.job_id = ?)
-               AND (? IS NULL OR COALESCE(CASE WHEN json_valid(j.config_json) THEN json_extract(j.config_json, '$.engine') END, 'llm') = ?)
+               AND (? IS NULL OR COALESCE(NULLIF(j.engine, ''), CASE WHEN json_valid(j.config_json) THEN json_extract(j.config_json, '$.engine') END, 'qlora') = ?)
                AND (j.target_backend = ? OR (j.status = 'preempted' AND j.fallback_backend = ?))
                AND (j.parent_job_id IS NULL OR p.status = 'completed')
                AND NOT EXISTS (
@@ -1974,7 +1978,7 @@ export default {
                   j.target_backend, j.fallback_backend, j.running_backend, j.current_step, j.max_steps,
                   j.best_val_loss, j.eval_score, p.eval_score AS parent_eval_score,
                   CASE WHEN json_valid(j.config_json) THEN json_object(
-                    'engine', COALESCE(json_extract(j.config_json, '$.engine'), 'llm'),
+                    'engine', COALESCE(NULLIF(j.engine, ''), CASE WHEN json_valid(j.config_json) THEN json_extract(j.config_json, '$.engine') END, 'qlora'),
                     'model_id', json_extract(j.config_json, '$.model_id'),
                     'input_jsonl', json_extract(j.config_json, '$.input_jsonl'),
                     'dataset_path', json_extract(j.config_json, '$.dataset_path'),
@@ -2009,7 +2013,7 @@ export default {
           `SELECT job_id, study_id, project, stage, status, target_backend, fallback_backend,
                   current_step, max_steps, best_val_loss, eval_score,
                   CASE WHEN json_valid(config_json) THEN json_object(
-                    'engine', COALESCE(json_extract(config_json, '$.engine'), 'llm'),
+                    'engine', COALESCE(NULLIF(engine, ''), CASE WHEN json_valid(config_json) THEN json_extract(config_json, '$.engine') END, 'qlora'),
                     'model_id', json_extract(config_json, '$.model_id')
                   ) ELSE '{}' END AS config_json,
                   updated_at
