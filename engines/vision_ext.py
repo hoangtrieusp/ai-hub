@@ -270,7 +270,7 @@ def _train_vision_det(
     import torch
     from PIL import Image
 
-Image.MAX_IMAGE_PIXELS = min(Image.MAX_IMAGE_PIXELS or 89_478_485, 89_478_485)
+    Image.MAX_IMAGE_PIXELS = min(Image.MAX_IMAGE_PIXELS or 89_478_485, 89_478_485)
     from torch.utils.data import DataLoader, Dataset
     from torchvision.models.detection import fasterrcnn_resnet50_fpn_v2
     from torchvision.models.detection.faster_rcnn import FastRCNNPredictor
@@ -410,7 +410,7 @@ def _train_vision_seg(
     import torch.nn as nn
     from PIL import Image
 
-Image.MAX_IMAGE_PIXELS = min(Image.MAX_IMAGE_PIXELS or 89_478_485, 89_478_485)
+    Image.MAX_IMAGE_PIXELS = min(Image.MAX_IMAGE_PIXELS or 89_478_485, 89_478_485)
     from torch.utils.data import DataLoader, Dataset
     from torchvision import transforms
     from torchvision.models.segmentation import deeplabv3_resnet50
@@ -556,7 +556,7 @@ def _train_vision_ocr(
     import torch
     from PIL import Image
 
-Image.MAX_IMAGE_PIXELS = min(Image.MAX_IMAGE_PIXELS or 89_478_485, 89_478_485)
+    Image.MAX_IMAGE_PIXELS = min(Image.MAX_IMAGE_PIXELS or 89_478_485, 89_478_485)
     from torch.utils.data import DataLoader, Dataset
 
     try:
@@ -677,7 +677,7 @@ def _train_vision_depth(
     import torch.nn.functional as F
     from PIL import Image
 
-Image.MAX_IMAGE_PIXELS = min(Image.MAX_IMAGE_PIXELS or 89_478_485, 89_478_485)
+    Image.MAX_IMAGE_PIXELS = min(Image.MAX_IMAGE_PIXELS or 89_478_485, 89_478_485)
     from torch.utils.data import DataLoader, Dataset
 
     try:
@@ -799,7 +799,7 @@ def _train_vision_restore(
     import torch.nn.functional as F
     from PIL import Image
 
-Image.MAX_IMAGE_PIXELS = min(Image.MAX_IMAGE_PIXELS or 89_478_485, 89_478_485)
+    Image.MAX_IMAGE_PIXELS = min(Image.MAX_IMAGE_PIXELS or 89_478_485, 89_478_485)
     from torch.utils.data import DataLoader, Dataset
     from torchvision import transforms
 
@@ -945,7 +945,7 @@ def train(
         import torchvision  # noqa: F401
         from PIL import Image
 
-Image.MAX_IMAGE_PIXELS = min(Image.MAX_IMAGE_PIXELS or 89_478_485, 89_478_485)  # noqa: F401
+        Image.MAX_IMAGE_PIXELS = min(Image.MAX_IMAGE_PIXELS or 89_478_485, 89_478_485)  # noqa: F401
     except ImportError as exc:
         raise missing_dep_error(exc.name or "torchvision", "vision") from None
 
