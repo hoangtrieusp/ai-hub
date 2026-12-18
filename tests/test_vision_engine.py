@@ -23,11 +23,13 @@ def test_trigger_modal_routes_vision_engine() -> None:
         ok = dispatch.trigger_modal("modal_a100", engine="vision")
         assert ok is True
         cmd = mock_run.call_args[0][0]
-        assert cmd == ["modal", "run", "--detach", "modal_vision.py::run_a100"]
+        assert Path(cmd[0]).stem.lower() == "modal"
+        assert cmd[1:] == ["run", "--detach", "modal_vision.py::run_a100"]
 
     dispatch._LAST_TRIGGER_TS.clear()
     with patch("dispatch.subprocess.run") as mock_run:
         ok = dispatch.trigger_modal("modal_l4", engine="llm")
         assert ok is True
         cmd = mock_run.call_args[0][0]
-        assert cmd == ["modal", "run", "--detach", "modal_worker.py::run_l4"]
+        assert Path(cmd[0]).stem.lower() == "modal"
+        assert cmd[1:] == ["run", "--detach", "modal_worker.py::run_l4"]

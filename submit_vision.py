@@ -66,29 +66,71 @@ def _validate_job_id(job_id: str) -> None:
         raise ValueError(f"Invalid job_id: {job_id!r}")
 
 
+_METADATA_HOSTS = {
+    "metadata.google.internal",
+    "metadata.goog",
+    "metadata",
+    "instance-data",
+}
+_METADATA_IPS = {
+    ipaddress.ip_address("169.254.169.254"),
+    ipaddress.ip_address("100.100.100.200"),
+    ipaddress.ip_address("fd00:ec2::254"),
+}
+
+
+def _is_blocked_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
+        ip_obj = ip_obj.ipv4_mapped
+    return (
+        ip_obj in _METADATA_IPS
+        or ip_obj.is_private
+        or ip_obj.is_loopback
+        or ip_obj.is_link_local
+        or ip_obj.is_reserved
+        or ip_obj.is_multicast
+        or ip_obj.is_unspecified
+        or not ip_obj.is_global
+    )
+
+
 def _validate_hub_url(url: str) -> str:
+    if not isinstance(url, str):
+        raise ValueError(f"AI_HUB_URL must be a string: {url!r}")
     cleaned = url.strip().rstrip("/")
+    if not cleaned or any(ord(c) < 32 for c in cleaned):
+        raise ValueError(f"Invalid AI_HUB_URL: {url!r}")
     parsed = urllib.parse.urlparse(cleaned)
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("http", "https"):
+        raise ValueError(f"AI_HUB_URL must use http:// or https://: {url!r}")
     if parsed.username or parsed.password:
         raise ValueError(f"AI_HUB_URL must not contain credentials: {url!r}")
-    if not parsed.hostname:
-        raise ValueError(f"Invalid AI_HUB_URL: {url!r}")
-    is_local_host = parsed.hostname in ("localhost", "127.0.0.1", "::1")
-    is_local_http = parsed.scheme == "http" and is_local_host
-    if parsed.scheme != "https" and not is_local_http:
-        raise ValueError(f"AI_HUB_URL must use https:// (or localhost http://): {url!r}")
-    if not is_local_host:
-        port = parsed.port or 443
-        try:
-            infos = socket.getaddrinfo(parsed.hostname, port, type=socket.SOCK_STREAM)
-        except OSError as exc:
-            raise ValueError(f"DNS resolution failed for AI_HUB_URL host {parsed.hostname!r}: {exc}") from exc
-        if not infos:
-            raise ValueError(f"DNS resolution returned no addresses for AI_HUB_URL host {parsed.hostname!r}")
-        for _fam, _type, _proto, _canon, sockaddr in infos:
-            ip_str = sockaddr[0]
-            if not ipaddress.ip_address(ip_str).is_global:
-                raise ValueError(f"AI_HUB_URL host {parsed.hostname!r} resolved to non-global IP {ip_str!r}")
+    host = (parsed.hostname or "").strip().rstrip(".").lower()
+    if not host:
+        raise ValueError(f"Invalid AI_HUB_URL (missing hostname): {url!r}")
+    if host in _METADATA_HOSTS:
+        raise ValueError(f"AI_HUB_URL host {host!r} is a blocked metadata hostname")
+    try:
+        literal_ip = ipaddress.ip_address(host)
+    except ValueError:
+        literal_ip = None
+    if literal_ip is not None:
+        if _is_blocked_ip(literal_ip):
+            raise ValueError(f"AI_HUB_URL host {host!r} is a blocked/non-public IP")
+        return cleaned
+    port = parsed.port or (443 if scheme == "https" else 80)
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        raise ValueError(f"DNS resolution failed for AI_HUB_URL host {host!r}: {exc}") from exc
+    if not infos:
+        raise ValueError(f"DNS resolution returned no addresses for AI_HUB_URL host {host!r}")
+    for _fam, _type, _proto, _canon, sockaddr in infos:
+        ip_str = sockaddr[0]
+        ip_obj = ipaddress.ip_address(ip_str)
+        if _is_blocked_ip(ip_obj):
+            raise ValueError(f"AI_HUB_URL host {host!r} resolved to blocked/non-public IP {ip_str!r}")
     return cleaned
 
 

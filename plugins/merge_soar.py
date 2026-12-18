@@ -4,12 +4,74 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
+import json
 import math
 import os
 import re
 import sys
 import tempfile
 from pathlib import Path
+
+
+def _load_lora_scale(adapter_path: Path) -> float:
+    """Read LoRA scaling (lora_alpha / r, or lora_alpha / sqrt(r) for rsLoRA) from adapter_config.json when present."""
+    cfg_path = Path(adapter_path).parent / "adapter_config.json"
+    if not cfg_path.is_file():
+        return 1.0
+    try:
+        raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ValueError(f"Failed to read adapter_config.json at {cfg_path}: {exc}") from exc
+    if not isinstance(raw, dict):
+        raise ValueError(f"adapter_config.json at {cfg_path} must be a JSON object")
+
+    lora_alpha = raw.get("lora_alpha")
+    r = raw.get("r")
+    if lora_alpha is None or r is None:
+        return 1.0
+    if isinstance(lora_alpha, bool) or not isinstance(lora_alpha, (int, float)) or not math.isfinite(lora_alpha):
+        raise ValueError(f"Invalid lora_alpha in {cfg_path}: {lora_alpha!r}")
+    if isinstance(r, bool) or not isinstance(r, (int, float)) or not math.isfinite(r) or r <= 0:
+        raise ValueError(f"Invalid r in {cfg_path}: {r!r}")
+
+    use_rslora = bool(raw.get("use_rslora", False))
+    denom = math.sqrt(float(r)) if use_rslora else float(r)
+    scale = float(lora_alpha) / denom
+    if not math.isfinite(scale):
+        raise ValueError(f"Non-finite LoRA scale computed from {cfg_path}")
+    return scale
+
+
+def _tensor_digest(t) -> bytes:
+    """Compute an order-independent deterministic digest of a float32 tensor."""
+    import torch
+
+    # Normalize -0.0 to +0.0 so signed zero differences never affect tie-breaking.
+    norm_t = (t.detach().to(device="cpu", dtype=torch.float32) + 0.0).contiguous()
+    nbytes = norm_t.numel() * 4
+    if hasattr(norm_t, "untyped_storage"):
+        raw = bytes(norm_t.untyped_storage())[:nbytes]
+    else:
+        raw = bytes(norm_t.view(torch.uint8).reshape(-1).tolist())
+    return hashlib.blake2b(raw, digest_size=16).digest()
+
+
+def _trim_tensor(t, trim_density: float):
+    import torch
+
+    if trim_density >= 1.0:
+        return t
+    if trim_density <= 0.0:
+        return torch.zeros_like(t)
+    flat_abs = t.abs().reshape(-1)
+    if flat_abs.numel() == 0:
+        return t
+    if flat_abs.numel() > 1_000_000:
+        step_s = max(1, flat_abs.numel() // 1_000_000)
+        flat_abs = flat_abs[::step_s]
+    thresh = torch.quantile(flat_abs, 1.0 - trim_density)
+    return torch.where(t.abs() >= thresh, t, torch.zeros_like(t))
 
 
 def _trim_and_orthogonalize(tensors: list, weights: list[float], trim_density: float):
@@ -25,25 +87,32 @@ def _trim_and_orthogonalize(tensors: list, weights: list[float], trim_density: f
         raise ValueError("all weights must be finite numbers")
 
     acc = torch.zeros_like(tensors[0].float())
-    flat_basis: list = []
+    prepared: list[tuple[tuple[float, float, float, int, bytes], torch.Tensor, float]] = []
 
     for idx in range(len(tensors)):
-        if abs(weights[idx]) < 1e-12:
+        w_val = float(weights[idx])
+        if abs(w_val) < 1e-12:
             continue
         t = tensors[idx].float()
         if not torch.isfinite(t).all():
             raise ValueError(f"Non-finite tensor detected in adapter index {idx}")
-        if flat_basis:
-            if trim_density == 0.0:
-                t = torch.zeros_like(t)
-            elif trim_density < 1.0:
-                flat_abs = t.abs().reshape(-1)
-                if flat_abs.numel() > 0:
-                    if flat_abs.numel() > 1_000_000:
-                        step_s = max(1, flat_abs.numel() // 1_000_000)
-                        flat_abs = flat_abs[::step_s]
-                    thresh = torch.quantile(flat_abs, 1.0 - trim_density)
-                    t = torch.where(t.abs() >= thresh, t, torch.zeros_like(t))
+        # Apply TIES/DARE magnitude trimming symmetrically across all active adapters for 0 < trim_density < 1.
+        if 0.0 < trim_density < 1.0:
+            t = _trim_tensor(t, trim_density)
+        raw_norm = float(torch.linalg.vector_norm(t.reshape(-1)).item())
+        if not math.isfinite(raw_norm):
+            raise ValueError(f"Non-finite norm detected in adapter index {idx}")
+        weighted_norm = raw_norm * abs(w_val)
+        sort_key = (-weighted_norm, -raw_norm, -abs(w_val), -(1 if w_val >= 0.0 else 0), _tensor_digest(t))
+        prepared.append((sort_key, t, w_val))
+
+    # Canonical sort ensures orthogonalization and trim_density==0.0 anchor selection are strictly order-independent.
+    prepared.sort(key=lambda item: item[0])
+
+    flat_basis: list = []
+    for pos, (_, t, w_val) in enumerate(prepared):
+        if trim_density == 0.0 and flat_basis:
+            t = torch.zeros_like(t)
 
         vec = t.reshape(-1).clone()
         orig_norm = torch.linalg.vector_norm(vec)
@@ -53,10 +122,10 @@ def _trim_and_orthogonalize(tensors: list, weights: list[float], trim_density: f
                 vec = vec - torch.dot(vec, b) * b
         norm = torch.linalg.vector_norm(vec)
         if not torch.isfinite(norm):
-            raise ValueError(f"Non-finite orthogonalized norm in adapter index {idx}")
-        if idx + 1 < len(tensors) and norm > max(1e-12, 1e-5 * orig_norm.item()):
+            raise ValueError(f"Non-finite orthogonalized norm in sorted adapter position {pos}")
+        if pos + 1 < len(prepared) and norm > max(1e-12, 1e-5 * orig_norm.item()):
             flat_basis.append(vec / norm)
-        acc = acc + vec.reshape(t.shape) * weights[idx]
+        acc = acc + vec.reshape(t.shape) * w_val
     if not torch.isfinite(acc).all():
         raise ValueError("Non-finite accumulated tensor after orthogonal merge")
     return acc
@@ -99,6 +168,7 @@ def orthogonal_merge_safetensors(
     if not any(abs(x) >= 1e-12 for x in w):
         raise ValueError("at least one weight must be non-zero")
 
+    lora_scales = [_load_lora_scale(Path(p)) for p in adapter_paths]
     loaded = [load_file(str(p)) for p in adapter_paths]
     keys = sorted(loaded[0].keys())
     key_set = set(keys)
@@ -139,7 +209,10 @@ def orthogonal_merge_safetensors(
             and loaded[0][b_key].numel() > 0
         ):
             rank = loaded[0][k].shape[0]
-            deltas = [sd[b_key].float() @ sd[k].float() for sd in loaded]
+            deltas = [
+                (sd[b_key].float() @ sd[k].float()) * lora_scales[i]
+                for i, sd in enumerate(loaded)
+            ]
             merged_delta = _trim_and_orthogonalize(deltas, w, trim_density)
             b_new = torch.zeros_like(loaded[0][b_key], dtype=torch.float32)
             a_new = torch.zeros_like(loaded[0][k], dtype=torch.float32)

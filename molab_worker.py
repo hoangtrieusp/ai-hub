@@ -20,6 +20,15 @@ from worker_wrapper import parse_wall_seconds, validate_worker_env
 from engines.train_unsloth import run_qlora_worker
 
 
+def _resolve_backend() -> str:
+    raw = (
+        os.environ.get("AI_HUB_BACKEND")
+        or os.environ.get("MOLAB_BACKEND_NAME")
+        or "molab_96g"
+    ).strip()
+    return raw or "molab_96g"
+
+
 def _ensure_env(name: str, secret: bool = True) -> None:
     existing = (os.environ.get(name) or "").strip()
     if existing:
@@ -70,10 +79,11 @@ def main() -> None:
     _ensure_env("AI_HUB_WORKER_TOKEN", secret=True)
     _ensure_env("HF_TOKEN", secret=True)
     _ensure_env("HF_CKPT_REPO", secret=False)
-    _log_gpu_status()
     validate_worker_env()
+    _log_gpu_status()
+    backend = _resolve_backend()
     # P2-23: Clamp wall clock below MoLab/Colab 12h (43200s) session limit.
-    run_qlora_worker(backend="molab_96g", max_wall_seconds=min(parse_wall_seconds(41400), 42600))
+    run_qlora_worker(backend=backend, max_wall_seconds=min(parse_wall_seconds(41400), 42600))
 
 
 if __name__ == "__main__":

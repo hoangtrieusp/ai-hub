@@ -6,11 +6,13 @@ from __future__ import annotations
 import argparse
 import ctypes
 import os
+import re
 import sys
 import time
 from pathlib import Path
 
 _STRIP_ADMIN_ENV = ("AI_HUB_ADMIN_TOKEN", "ALERT_WEBHOOK_SECRET", "ALERT_WEBHOOK_URL")
+_JOB_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$")
 
 
 def _strip_admin_secrets() -> None:
@@ -80,6 +82,43 @@ def _pid_alive(pid: int) -> bool:
     return True
 
 
+def _validate_job_id(job_id: str | None) -> str | None:
+    if job_id is None:
+        return None
+    clean = job_id.strip()
+    if not clean:
+        return None
+    if not _JOB_ID_RE.fullmatch(clean):
+        raise ValueError(f"Invalid job_id {clean!r}: must match {_JOB_ID_RE.pattern}")
+    return clean
+
+
+def _replace_with_retry(src: Path, dst: Path, attempts: int = 5, delay_sec: float = 0.05) -> None:
+    """Retry os.replace on transient Windows PermissionError."""
+    for attempt in range(max(1, attempts)):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if attempt + 1 >= attempts:
+                raise
+            time.sleep(delay_sec * (attempt + 1))
+
+
+def _release_parent_handoff_lock(lock_file: Path) -> None:
+    """Best-effort cleanup if this child aborts before claiming a parent-handed-off lock."""
+    parent_pid = os.getppid()
+    if parent_pid <= 1:
+        return
+    try:
+        orig_stat = lock_file.stat()
+        raw = lock_file.read_text(encoding="utf-8").strip()
+        if raw == str(parent_pid):
+            _safe_unlink_if_unchanged(lock_file, orig_stat)
+    except (OSError, UnicodeDecodeError):
+        pass
+
+
 def _safe_unlink_if_unchanged(path: Path, orig_stat: os.stat_result) -> bool:
     """P1-11: Prevent TOCTOU unlink of a newly created lockfile."""
     try:
@@ -133,7 +172,7 @@ def _acquire_lock(lock_file: Path) -> bool:
                 tmp_lock = lock_file.with_name(f".local_4060.pid.tmp.{my_pid}")
                 try:
                     tmp_lock.write_text(str(my_pid), encoding="utf-8")
-                    os.replace(tmp_lock, lock_file)
+                    _replace_with_retry(tmp_lock, lock_file)
                 except OSError:
                     tmp_lock.unlink(missing_ok=True)
                     return False
@@ -180,10 +219,27 @@ def _log_gpu_status() -> None:
 
 
 def main() -> None:
+    if hasattr(sys.stdout, "reconfigure"):
+        try:
+            sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+    if hasattr(sys.stderr, "reconfigure"):
+        try:
+            sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
     lock_file = Path(__file__).resolve().parent / ".local_4060.pid"
     parser = argparse.ArgumentParser(description="AI-Hub Local NVIDIA GPU Worker")
     parser.add_argument("--job-id", default=None, help="Optional specific job_id to claim")
     args = parser.parse_args()
+
+    try:
+        args.job_id = _validate_job_id(args.job_id)
+    except ValueError as exc:
+        _release_parent_handoff_lock(lock_file)
+        parser.error(str(exc))
 
     if not _acquire_lock(lock_file):
         raise SystemExit(1)

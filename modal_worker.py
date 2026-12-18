@@ -13,6 +13,10 @@ import modal
 
 _REPO_ROOT = Path(__file__).resolve().parent
 
+_L4_TIMEOUT_SEC = 43200
+_A100_TIMEOUT_SEC = 14400
+_DEFAULT_WALL_MARGIN_SEC = 900
+
 app = modal.App("ai-hub-worker")
 
 hf_cache = modal.Volume.from_name("ai-hub-hf-cache", create_if_missing=True)
@@ -56,6 +60,24 @@ def _strip_worker_env() -> None:
         val = os.environ.get(key)
         if val is not None:
             os.environ[key] = val.strip()
+
+
+def _parse_wall_margin_sec(default: int = _DEFAULT_WALL_MARGIN_SEC) -> int:
+    raw = (os.environ.get("AI_HUB_WALL_MARGIN_SEC") or "").strip()
+    if not raw:
+        return default
+    try:
+        val = int(raw)
+    except ValueError as exc:
+        raise ValueError(f"AI_HUB_WALL_MARGIN_SEC must be an integer, got {raw!r}") from exc
+    if val < 60:
+        raise ValueError(f"AI_HUB_WALL_MARGIN_SEC must be >= 60, got {val}")
+    return val
+
+
+def _compute_wall_cap(container_timeout_sec: int) -> int:
+    margin = _parse_wall_margin_sec(_DEFAULT_WALL_MARGIN_SEC)
+    return max(60, container_timeout_sec - margin)
 
 
 @app.function(
@@ -163,7 +185,7 @@ def _run_backend(backend: str, max_wall_cap: int, job_id: str | None = None) -> 
     _failed = False
     try:
         validate_worker_env()
-        default_wall = min(max_wall_cap, 13800 if backend == "modal_a100" else 42000)
+        default_wall = max_wall_cap
         max_wall = min(parse_wall_seconds(default_wall), max_wall_cap)
         run_qlora_worker(backend=backend, max_wall_seconds=max_wall, job_id=job_id)
     except BaseException:
@@ -185,12 +207,12 @@ def _run_backend(backend: str, max_wall_cap: int, job_id: str | None = None) -> 
     gpu="L4",
     cpu=4.0,
     memory=32768,
-    timeout=43200,
+    timeout=_L4_TIMEOUT_SEC,
     secrets=[modal.Secret.from_name("ai-hub-secrets")],
     volumes={"/root/.cache/huggingface": hf_cache},
 )
 def run_l4(job_id: str | None = None) -> None:
-    _run_backend("modal_l4", max_wall_cap=42600, job_id=job_id)
+    _run_backend("modal_l4", max_wall_cap=_compute_wall_cap(_L4_TIMEOUT_SEC), job_id=job_id)
 
 
 # P0-18: Cap A100 container timeout to 4h (14400s) so a hung container can never blow the monthly budget pool.
@@ -199,9 +221,9 @@ def run_l4(job_id: str | None = None) -> None:
     gpu="A100-40GB",
     cpu=8.0,
     memory=65536,
-    timeout=14400,
+    timeout=_A100_TIMEOUT_SEC,
     secrets=[modal.Secret.from_name("ai-hub-secrets")],
     volumes={"/root/.cache/huggingface": hf_cache},
 )
 def run_a100(job_id: str | None = None) -> None:
-    _run_backend("modal_a100", max_wall_cap=13800, job_id=job_id)
+    _run_backend("modal_a100", max_wall_cap=_compute_wall_cap(_A100_TIMEOUT_SEC), job_id=job_id)

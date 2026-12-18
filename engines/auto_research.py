@@ -27,6 +27,8 @@ try:
 except ImportError:
     pass
 
+_MAX_RESPONSE_BYTES = 4 * 1024 * 1024  # 4 MiB
+
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
@@ -85,7 +87,12 @@ def _hub_req(path: str, method: str = "GET", payload: dict[str, Any] | None = No
         req = urllib.request.Request(url, data=data, headers=headers, method=method)
         try:
             with _NO_REDIRECT_OPENER.open(req, timeout=20) as resp:
-                parsed_resp = json.loads(resp.read().decode("utf-8"))
+                raw_bytes = resp.read(_MAX_RESPONSE_BYTES + 1)
+                if len(raw_bytes) > _MAX_RESPONSE_BYTES:
+                    raise ValueError(
+                        f"Response from {method} {path} exceeded maximum size of {_MAX_RESPONSE_BYTES} bytes"
+                    )
+                parsed_resp = json.loads(raw_bytes.decode("utf-8"))
                 if not isinstance(parsed_resp, dict):
                     raise ValueError(f"Expected JSON object from {method} {path}")
                 return parsed_resp
@@ -128,7 +135,6 @@ def _hub_req(path: str, method: str = "GET", payload: dict[str, Any] | None = No
             http.client.HTTPException,
             json.JSONDecodeError,
             UnicodeDecodeError,
-            ValueError,
         ):
             if attempt < 2:
                 time.sleep((2 ** attempt) + random.uniform(0.1, 0.5))
@@ -138,6 +144,8 @@ def _hub_req(path: str, method: str = "GET", payload: dict[str, Any] | None = No
 
 
 def _bounded_job_id(prefix: str, suffix: str, max_len: int = 64) -> str:
+    if isinstance(max_len, bool) or not isinstance(max_len, int) or max_len < 1:
+        raise ValueError(f"max_len must be an integer >= 1 (got {max_len!r})")
     if len(suffix) >= max_len:
         return suffix[-max_len:]
     avail = max_len - len(suffix)
@@ -155,9 +163,20 @@ def _bounded_job_id(prefix: str, suffix: str, max_len: int = 64) -> str:
     return f"{head}{suffix}"
 
 
-def choose_optimal_backend(stage: str, model_id: str, quotas: list[dict[str, Any]], cloud_only: bool = False) -> str:
+def choose_optimal_backend(
+    stage: str,
+    model_id: str,
+    quotas: list[dict[str, Any]],
+    cloud_only: bool = False,
+    allow_paid_escalation: bool | None = None,
+) -> str:
     if stage in ("data_prep", "eval"):
         return "gh_actions"
+
+    if allow_paid_escalation is None:
+        allow_paid = os.environ.get("AI_HUB_ALLOW_PAID_ESCALATION", "").strip().lower() in ("1", "true", "yes")
+    else:
+        allow_paid = bool(allow_paid_escalation)
 
     qmap = {q["backend"]: q for q in quotas}
 
@@ -169,18 +188,29 @@ def choose_optimal_backend(stage: str, model_id: str, quotas: list[dict[str, Any
         max_conc = 1 if raw_mc is None else int(raw_mc)
         if max_conc <= 0:
             return False
-        monthly_lim = q.get("monthly_limit_cents")
-        if monthly_lim is not None:
-            pool = q.get("budget_pool")
-            pool_cents = sum((v.get("used_cents") or 0) for v in qmap.values() if v.get("budget_pool") == pool) if pool else (q.get("used_cents") or 0)
-            if pool_cents >= monthly_lim:
+        pool = q.get("budget_pool")
+        pool_members = [v for v in qmap.values() if v.get("budget_pool") == pool] if pool else [q]
+
+        pool_cents_limits = [v.get("monthly_limit_cents") for v in pool_members if v.get("monthly_limit_cents") is not None]
+        if pool_cents_limits:
+            effective_cents_lim = min(pool_cents_limits)
+            pool_cents = sum((v.get("used_cents") or 0) for v in pool_members)
+            if pool_cents >= effective_cents_lim:
                 return False
-        weekly_lim = q.get("weekly_limit_sec")
-        if weekly_lim is not None and (q.get("used_sec") or 0) >= weekly_lim - 600:
-            return False
-        monthly_lim_sec = q.get("monthly_limit_sec")
-        if monthly_lim_sec is not None and (q.get("used_sec") or 0) >= monthly_lim_sec - 300:
-            return False
+
+        pool_weekly_limits = [v.get("weekly_limit_sec") for v in pool_members if v.get("weekly_limit_sec") is not None]
+        if pool_weekly_limits:
+            effective_weekly_lim = min(pool_weekly_limits)
+            pool_weekly_used = sum((v.get("used_sec") or 0) for v in pool_members)
+            if pool_weekly_used >= effective_weekly_lim - 600:
+                return False
+
+        pool_monthly_sec_limits = [v.get("monthly_limit_sec") for v in pool_members if v.get("monthly_limit_sec") is not None]
+        if pool_monthly_sec_limits:
+            effective_monthly_sec_lim = min(pool_monthly_sec_limits)
+            pool_monthly_sec_used = sum((v.get("used_sec") or 0) for v in pool_members)
+            if pool_monthly_sec_used >= effective_monthly_sec_lim - 300:
+                return False
         return True
 
     def _avail(be: str) -> bool:
@@ -214,7 +244,7 @@ def choose_optimal_backend(stage: str, model_id: str, quotas: list[dict[str, Any
     for be in free_candidates:
         if _has_quota(be):
             return be
-    if _avail("modal_l4") or _has_quota("modal_l4"):
+    if allow_paid and (_avail("modal_l4") or _has_quota("modal_l4")):
         return "modal_l4"
     return free_candidates[0]
 
@@ -281,6 +311,7 @@ def spawn_proxy_sweep(
     seeds: list[int] | None = None,
     max_trials: int = 12,
     cloud_only: bool = False,
+    allow_paid_escalation: bool | None = None,
 ) -> list[dict[str, Any]]:
     if isinstance(num_trials, bool) or not isinstance(num_trials, int) or num_trials < 1:
         raise ValueError("num_trials must be an integer >= 1")
@@ -310,7 +341,17 @@ def spawn_proxy_sweep(
     ace = status.get("ace_memory", [])
     quotas = [dict(q) for q in status.get("quotas", [])]
     created: list[dict[str, Any]] = []
-    max_seed_suffix_len = max(len(f"-s{s}") for s in seed_list) if len(seed_list) > 1 else 0
+    if len(seed_list) > 1:
+        seed_suffixes: dict[int, str] = {}
+        for s in seed_list:
+            raw_sf = f"-s{s}"
+            if len(raw_sf) > 24:
+                raw_sf = f"-sh{hashlib.sha256(str(s).encode('utf-8')).hexdigest()[:12]}"
+            seed_suffixes[s] = raw_sf
+        max_seed_suffix_len = max(len(sf) for sf in seed_suffixes.values())
+    else:
+        seed_suffixes = {seed_list[0]: ""}
+        max_seed_suffix_len = 0
 
     for i in range(num_trials):
         trial_seed = zlib.crc32(f"{study_id}:{i}".encode("utf-8")) & 0x7FFFFFFF
@@ -318,7 +359,13 @@ def spawn_proxy_sweep(
         if backends:
             target_be = backends[i % len(backends)]
         else:
-            target_be = choose_optimal_backend("proxy_search", str(base_config.get("model_id", "")), quotas, cloud_only=cloud_only)
+            target_be = choose_optimal_backend(
+                "proxy_search",
+                str(base_config.get("model_id", "")),
+                quotas,
+                cloud_only=cloud_only,
+                allow_paid_escalation=allow_paid_escalation,
+            )
             for q in quotas:
                 if q.get("backend") == target_be:
                     q["active_sessions"] = (q.get("active_sessions") or 0) + len(seed_list)
@@ -338,7 +385,8 @@ def spawn_proxy_sweep(
         for s in seed_list:
             cfg = dict(mutated)
             cfg["seed"] = s
-            jid = trial_head if len(seed_list) == 1 else f"{trial_head}-s{s}"
+            sf = seed_suffixes[s]
+            jid = trial_head if not sf else _bounded_job_id(trial_head, sf, max_len=64)
             _hub_req(
                 "/jobs",
                 method="POST",
@@ -388,22 +436,49 @@ def promote_best_trial_to_cloud(
     except urllib.error.HTTPError as he:
         if he.code != 404:
             raise
-    return _hub_req(
-        "/jobs",
-        method="POST",
-        payload={
-            "job_id": jid,
-            "study_id": study_id,
-            "project": project,
-            "stage": "train",
-            "priority": 90,
-            "target_backend": target_backend,
-            "fallback_backend": fallback_backend,
-            "promote_study": True,
-            "config": scaled,
-            "max_steps": max_steps,
-        },
-    )
+    try:
+        return _hub_req(
+            "/jobs",
+            method="POST",
+            payload={
+                "job_id": jid,
+                "study_id": study_id,
+                "project": project,
+                "stage": "train",
+                "priority": 90,
+                "target_backend": target_backend,
+                "fallback_backend": fallback_backend,
+                "promote_study": True,
+                "config": scaled,
+                "max_steps": max_steps,
+            },
+        )
+    except urllib.error.HTTPError as he:
+        if he.code != 409:
+            raise
+        # Concurrent promote TOCTOU: re-check active promoted job for this study.
+        try:
+            exp_after = _hub_req(f"/export?{urllib.parse.urlencode({'study_id': study_id, 'format': 'json'})}")
+            for ex_row in exp_after.get("rows", []):
+                if ex_row.get("stage") == "train" and ex_row.get("status") not in ("failed", "cancelled", "pruned"):
+                    return {"status": "already_promoted", "job_id": ex_row.get("job_id", jid), "job": ex_row}
+        except Exception:
+            pass
+        try:
+            existing_after = _hub_req(f"/jobs/{urllib.parse.quote(jid, safe='')}")
+            ex_job_after = existing_after.get("job") if isinstance(existing_after, dict) else None
+            if isinstance(ex_job_after, dict):
+                ex_study = ex_job_after.get("study_id")
+                if ex_study and ex_study != study_id:
+                    raise he
+                if ex_job_after.get("stage") == "train":
+                    return {"status": "already_promoted", "job_id": ex_job_after.get("job_id", jid), "job": ex_job_after}
+        except urllib.error.HTTPError as get_err:
+            if get_err is he:
+                raise
+        except Exception:
+            pass
+        return {"status": "already_promoted", "job_id": jid, "job": None}
 
 
 def _finite_float(val: Any) -> float | None:
@@ -556,6 +631,7 @@ def main() -> None:
     p_sweep.add_argument("--backends", default="")
     p_sweep.add_argument("--seeds", default="42", help="Comma-separated seeds for NCKH reproducibility")
     p_sweep.add_argument("--cloud-only", action="store_true", help="Exclude local_4060 from backend selection")
+    p_sweep.add_argument("--allow-paid-escalation", action="store_true", help="Allow escalating from exhausted free backends to paid modal_l4")
     p_sweep.add_argument("--fallback-backend", default="kaggle_t4", help="Fallback backend on preemption")
 
     p_prom = sub.add_parser("promote", help="Auto-pick lowest-loss trial and promote with muP scaling")
@@ -607,6 +683,7 @@ def main() -> None:
             fallback_backend=args.fallback_backend,
             seeds=seed_list,
             cloud_only=args.cloud_only,
+            allow_paid_escalation=True if args.allow_paid_escalation else None,
         )
         print(json.dumps(res, indent=2, ensure_ascii=False))
     elif args.cmd == "promote":

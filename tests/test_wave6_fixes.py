@@ -112,7 +112,10 @@ def test_wave6_vision_worker_env_symlink_and_step_regex() -> None:
         out_dir = root / "out"
         out_dir.mkdir()
         link = out_dir / "leak.txt"
-        os.symlink(target, link)
+        try:
+            os.symlink(target, link)
+        except OSError:
+            pytest.skip("symlinks unavailable in this environment")
         with pytest.raises((ValueError, RuntimeError)):
             _reject_symlinks_in_dir(out_dir)
 
@@ -180,9 +183,9 @@ def test_wave6_ttc_router_eval_exits_nonzero_on_all_errors(tmp_path: Path) -> No
     env["GROQ_API_KEY"] = ""
     env["OPENROUTER_API_KEY"] = ""
     env["GOOGLE_API_KEY"] = ""
-    env["LOCAL_LLM_URL"] = "http://127.0.0.1:1/v1"
+    env["LOCAL_OPENAI_URL"] = "http://127.0.0.1:1/v1"
     proc = subprocess.run(
-        [sys.executable, "plugins/ttc_router.py", "--mode", "eval", "--dataset", str(bench), "--k", "1"],
+        [sys.executable, "plugins/ttc_router.py", "--mode", "eval", "--input-jsonl", str(bench), "--k", "1"],
         env=env,
         capture_output=True,
         text=True,
@@ -198,19 +201,15 @@ def test_wave6_apps_script_bridge_invariants() -> None:
     assert "hasOwnProperty" in bridge
 
 def test_verify_math_works_in_worker_thread() -> None:
-    import importlib.util
+    pytest.importorskip("math_verify")
     import threading
     from engines.data_factory import verify_math
 
     assert verify_math(r"Answer: \boxed{42}", "42")
-    has_mv = importlib.util.find_spec("math_verify") is not None
     results: list[bool] = []
 
     def _run() -> None:
-        if has_mv:
-            results.append(verify_math(r"Result: \boxed{\frac{1}{2}}", "0.5"))
-        else:
-            results.append(verify_math(r"Result: \boxed{42}", "42"))
+        results.append(verify_math(r"Result: \boxed{\frac{1}{2}}", "0.5"))
         results.append(verify_math(r"Result: \boxed{42}", "99"))
 
     t = threading.Thread(target=_run)

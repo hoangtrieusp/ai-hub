@@ -13,8 +13,15 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
-from dotenv import load_dotenv
-from huggingface_hub import HfApi
+try:
+    from dotenv import load_dotenv
+except ImportError:
+    load_dotenv = None  # type: ignore[assignment]
+
+try:
+    from huggingface_hub import HfApi
+except ImportError:
+    HfApi = None  # type: ignore[assignment,misc]
 
 _STRIP_ADMIN_ENV = frozenset({"AI_HUB_ADMIN_TOKEN", "ALERT_WEBHOOK_SECRET", "ALERT_WEBHOOK_URL"})
 
@@ -49,9 +56,9 @@ def _validate_hub_url(raw_url: str) -> str:
         raise ValueError("AI_HUB_URL must include a valid hostname")
     if parsed.username is not None or parsed.password is not None:
         raise ValueError("AI_HUB_URL must not contain embedded credentials")
-    is_local = parsed.scheme == "http" and parsed.hostname in ("127.0.0.1", "localhost")
+    is_local = parsed.scheme == "http" and parsed.hostname in ("127.0.0.1", "localhost", "::1")
     if not (parsed.scheme == "https" or is_local):
-        raise ValueError("AI_HUB_URL must use https:// (or http://127.0.0.1 / localhost)")
+        raise ValueError("AI_HUB_URL must use https:// (or http://127.0.0.1 / localhost / [::1])")
     return clean.rstrip("/")
 
 
@@ -85,8 +92,20 @@ def _worker_subprocess_env() -> dict[str, str]:
 
 
 def main() -> None:
+    if hasattr(sys.stdout, "reconfigure"):
+        try:
+            sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+    if hasattr(sys.stderr, "reconfigure"):
+        try:
+            sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
     repo_root = Path(__file__).resolve().parent
-    load_dotenv(repo_root / ".env")
+    if load_dotenv is not None:
+        load_dotenv(repo_root / ".env")
     failures: list[str] = []
     print("=== 1. ENV CHECK ===")
     for k in (
@@ -238,6 +257,7 @@ def main() -> None:
         }
     ).encode("utf-8")
     enq: dict[str, Any] | None = None
+    enq_maybe_inserted = False
     try:
         raw_enq = _open_no_redirect(
             urllib.request.Request(f"{url}/jobs", data=payload, headers=admin_hdr, method="POST"),
@@ -256,12 +276,33 @@ def main() -> None:
     ) as e:
         print(f"  ENQUEUE: FAIL ({e})")
         failures.append(f"enqueue failed: {e}")
+        # If POST /jobs timed out, dropped, or returned 5xx after server-side insert, clean up orphan.
+        if not isinstance(e, urllib.error.HTTPError) or e.code >= 500:
+            enq_maybe_inserted = True
 
     enq_status = enq.get("status") if isinstance(enq, dict) else None
     if enq is not None:
         print("  ENQUEUE:", enq_status, job_id)
         if not enq_status:
             failures.append(f"enqueue missing status for {job_id}")
+            enq_maybe_inserted = True
+
+    if not enq_status and enq_maybe_inserted:
+        try:
+            _open_no_redirect(
+                urllib.request.Request(
+                    f"{url}/command",
+                    data=json.dumps({"action": "cancel", "job_id": job_id}).encode("utf-8"),
+                    headers=admin_hdr,
+                    method="POST",
+                ),
+                timeout=10,
+                retries=1,
+            )
+            print(f"  ORPHAN_CLEANUP: cancelled {job_id}")
+        except (urllib.error.URLError, TimeoutError, ConnectionError, http.client.HTTPException) as cancel_exc:
+            if not (isinstance(cancel_exc, urllib.error.HTTPError) and cancel_exc.code == 404):
+                print(f"  ORPHAN_CLEANUP_WARN: {cancel_exc}", file=sys.stderr)
 
     job_res = None
     if enq_status:
@@ -357,6 +398,9 @@ def main() -> None:
     print("\n=== 5. HF REPO CHECK & CLEANUP ===")
     if not smoke_completed:
         print("  SKIPPED: smoke job did not complete in Step 4.")
+    elif HfApi is None:
+        print("  HF_CHECK_ERROR: huggingface_hub is not installed.")
+        failures.append("huggingface_hub is not installed")
     else:
         api = HfApi(token=os.environ["HF_TOKEN"].strip())
         repo_id = os.environ["HF_CKPT_REPO"].strip()

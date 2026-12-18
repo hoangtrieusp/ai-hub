@@ -12,25 +12,7 @@ from pathlib import Path
 from typing import Any
 
 _REQUIRED_ENV_KEYS = ("AI_HUB_URL", "AI_HUB_WORKER_TOKEN", "HF_TOKEN", "HF_CKPT_REPO")
-_missing_env_keys = [k for k in _REQUIRED_ENV_KEYS if not (os.environ.get(k) or "").strip()]
-if _missing_env_keys:
-    from kaggle_secrets import UserSecretsClient
 
-    secrets = UserSecretsClient()
-    for key in _missing_env_keys:
-        try:
-            val = (secrets.get_secret(key) or "").strip()
-        except Exception as exc:
-            raise RuntimeError(f"Missing required Kaggle secret: {key}") from exc
-        if not val:
-            raise RuntimeError(f"Missing required Kaggle secret (empty value): {key}")
-        os.environ[key] = val
-for key in _REQUIRED_ENV_KEYS:
-    os.environ[key] = os.environ[key].strip()
-
-os.environ.setdefault("HF_HOME", "/tmp/hf_cache")
-os.environ.setdefault("CKPT_TMP_DIR", "/kaggle/working/ai_hub_ckpts")
-os.environ.setdefault("JAX_COMPILATION_CACHE_DIR", "/kaggle/working/jax_cache")
 # P1-40: Guard __file__ for Kaggle notebook runner and append (not insert(0)) to preserve bundle priority.
 if "__file__" in globals():
     _repo_parent = str(Path(__file__).resolve().parent.parent)
@@ -46,6 +28,24 @@ _PERMANENT_HTTP_RE = re.compile(
     r"(?:HTTP(?:/[0-9.]+)?\s*|STATUS\s*(?:CODE)?\s*[:=]?\s*)(?:401|403|404)\b"
     r"|\b(?:401|403|404)\s*[-:]?\s*(?:CLIENT\s+ERROR|UNAUTHORIZED|FORBIDDEN|NOT\s+FOUND)\b"
 )
+
+
+def _load_kaggle_secrets() -> None:
+    missing_env_keys = [k for k in _REQUIRED_ENV_KEYS if not (os.environ.get(k) or "").strip()]
+    if missing_env_keys:
+        from kaggle_secrets import UserSecretsClient
+
+        secrets = UserSecretsClient()
+        for key in missing_env_keys:
+            try:
+                val = (secrets.get_secret(key) or "").strip()
+            except Exception as exc:
+                raise RuntimeError(f"Missing required Kaggle secret: {key}") from exc
+            if not val:
+                raise RuntimeError(f"Missing required Kaggle secret (empty value): {key}")
+            os.environ[key] = val
+    for key in _REQUIRED_ENV_KEYS:
+        os.environ[key] = os.environ[key].strip()
 
 
 def _get_api() -> HfApi:
@@ -74,6 +74,19 @@ def _is_permanent_hf_error(exc: Exception) -> bool:
     return any(tok in msg for tok in ("UNAUTHORIZED", "FORBIDDEN", "NOT FOUND"))
 
 
+def _validate_remote_key(remote_key: str) -> str:
+    if (
+        not isinstance(remote_key, str)
+        or not remote_key
+        or remote_key.startswith("/")
+        or "\\" in remote_key
+        or "\x00" in remote_key
+        or ".." in Path(remote_key).parts
+    ):
+        raise ValueError(f"Invalid checkpoint remote_key path: {remote_key!r}")
+    return remote_key
+
+
 def _content_addressed_key(remote_key: str, digest: str) -> str:
     short = digest[:12]
     if short in remote_key:
@@ -85,10 +98,11 @@ def _content_addressed_key(remote_key: str, digest: str) -> str:
 
 
 def upload_ckpt(local_path: Path, remote_key: str) -> str:
+    _validate_remote_key(remote_key)
     api = _get_api()
     repo_id = _get_repo_id()
     # P0-20: Content-addressed HF upload key prevents stale worker overwrite.
-    ca_key = _content_addressed_key(remote_key, sha256_file(local_path))
+    ca_key = _validate_remote_key(_content_addressed_key(remote_key, sha256_file(local_path)))
     last_exc: Exception | None = None
     for attempt in range(1, 4):
         try:
@@ -150,12 +164,24 @@ def load_ckpt(uri: str, expected_sha: str, dst: Path) -> None:
     if downloaded is None:
         raise RuntimeError(f"Failed to download/verify checkpoint {uri} after 3 attempts") from last_exc
     dst.parent.mkdir(parents=True, exist_ok=True)
-    tmp_dst = dst.with_name(f".{dst.name}.tmp.{os.getpid()}")
+    tmp_path: Path | None = None
     try:
-        shutil.copyfile(downloaded, tmp_dst)
-        os.replace(tmp_dst, dst)
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            prefix=f".{dst.name}.",
+            suffix=".tmp",
+            dir=str(dst.parent),
+            delete=False,
+        ) as tmp_f:
+            tmp_path = Path(tmp_f.name)
+            with downloaded.open("rb") as src_f:
+                shutil.copyfileobj(src_f, tmp_f)
+            tmp_f.flush()
+            os.fsync(tmp_f.fileno())
+        os.replace(tmp_path, dst)
     except BaseException:
-        tmp_dst.unlink(missing_ok=True)
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
         raise
 
 
@@ -171,23 +197,33 @@ def train_step(cfg: dict[str, Any], step: int, batch_idx: list[int]) -> tuple[fl
 
 def save_ckpt(path: Path, step: int) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    tmp_path: Path | None = None
     try:
-        with os.fdopen(fd, "wb") as f:
-            f.write(f"kaggle-tpu-step-{step}".encode())
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp_name, path)
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            dir=str(path.parent),
+            delete=False,
+        ) as tmp_f:
+            tmp_path = Path(tmp_f.name)
+            tmp_f.write(f"kaggle-tpu-step-{step}".encode())
+            tmp_f.flush()
+            os.fsync(tmp_f.fileno())
+        os.replace(tmp_path, path)
     except BaseException:
-        try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
         raise
 
 
-if __name__ == "__main__":
+def main() -> None:
+    os.environ.setdefault("HF_HOME", "/tmp/hf_cache")
+    os.environ.setdefault("CKPT_TMP_DIR", "/kaggle/working/ai_hub_ckpts")
+    os.environ.setdefault("JAX_COMPILATION_CACHE_DIR", "/kaggle/working/jax_cache")
+    _load_kaggle_secrets()
     validate_worker_env()
+    claim_engine = (os.environ.get("AI_HUB_ENGINE") or "llm").strip().lower() or "llm"
     run_resilient_job(
         backend="kaggle_tpu",
         worker_instance_id=f"kaggle-tpu-{socket.gethostname()}",
@@ -195,5 +231,10 @@ if __name__ == "__main__":
         save_ckpt_fn=save_ckpt,
         upload_ckpt_fn=upload_ckpt,
         load_ckpt_fn=load_ckpt,
+        engine=claim_engine,
         max_wall_seconds=min(parse_wall_seconds(30600), 31800),
     )
+
+
+if __name__ == "__main__":
+    main()

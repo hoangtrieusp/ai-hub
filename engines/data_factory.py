@@ -22,15 +22,23 @@ import threading
 import time
 import unicodedata
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any
+
+try:
+    import resource as _resource
+except ImportError:
+    _resource = None  # type: ignore[assignment]
 
 try:
     from dotenv import load_dotenv
     load_dotenv()
 except ImportError:
     pass
+
+_MAX_RESPONSE_BYTES = 4 * 1024 * 1024  # 4 MiB
 
 _ALLOWED_IMPORTS = frozenset({
     "math", "cmath", "decimal", "fractions", "random", "statistics",
@@ -42,6 +50,7 @@ _FORBIDDEN_NAMES = frozenset({
     "open", "exec", "eval", "compile", "__import__", "breakpoint", "input",
     "getattr", "setattr", "delattr", "globals", "locals", "vars", "dir",
     "memoryview", "type", "object", "super", "format", "format_map",
+    "exit", "quit", "help",
 })
 _FORBIDDEN_ATTRS = frozenset({
     "f_globals", "f_builtins", "f_locals", "f_back",
@@ -123,6 +132,19 @@ def _openai_chat(
     max_retries: int = 3,
     timeout: float = 45.0,
 ) -> str:
+    if not isinstance(base_url, str) or not base_url.strip():
+        raise ValueError("base_url must be a non-empty string")
+    clean_base = base_url.strip().rstrip("/")
+    parsed_url = urllib.parse.urlparse(clean_base)
+    if parsed_url.scheme not in ("http", "https") or not parsed_url.hostname:
+        raise ValueError(
+            f"base_url must use http:// or https:// with a non-empty hostname (got {base_url!r})"
+        )
+    if parsed_url.username is not None or parsed_url.password is not None:
+        raise ValueError(f"base_url must not contain userinfo (got {base_url!r})")
+    if not isinstance(prompt, str) or not prompt.strip():
+        raise ValueError("prompt must be a non-empty string")
+
     body = json.dumps({
         "model": model,
         "messages": [{"role": "user", "content": prompt}],
@@ -133,7 +155,7 @@ def _openai_chat(
     attempts = max(1, int(max_retries))
     for attempt in range(attempts):
         req = urllib.request.Request(
-            f"{base_url.rstrip('/')}/chat/completions",
+            f"{clean_base}/chat/completions",
             data=body,
             headers={
                 "Authorization": f"Bearer {api_key}",
@@ -144,7 +166,12 @@ def _openai_chat(
         )
         try:
             with _NO_REDIRECT_OPENER.open(req, timeout=timeout) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
+                raw_bytes = resp.read(_MAX_RESPONSE_BYTES + 1)
+                if len(raw_bytes) > _MAX_RESPONSE_BYTES:
+                    raise ValueError(
+                        f"Chat completion response exceeded maximum size of {_MAX_RESPONSE_BYTES} bytes"
+                    )
+                data = json.loads(raw_bytes.decode("utf-8"))
                 if not isinstance(data, dict):
                     raise ValueError("Expected JSON object in chat completion response")
                 choices = data.get("choices")
@@ -177,7 +204,6 @@ def _openai_chat(
             http.client.HTTPException,
             json.JSONDecodeError,
             UnicodeDecodeError,
-            ValueError,
         ) as ue:
             last_exc = ue
             if attempt + 1 < attempts:
@@ -188,6 +214,8 @@ def _openai_chat(
 
 
 def generate_with_free_cascade(prompt: str) -> tuple[str, str]:
+    if not isinstance(prompt, str) or not prompt.strip():
+        raise ValueError("prompt must be a non-empty string")
     providers = []
     if (os.environ.get("GROQ_API_KEY") or "").strip():
         providers.append(("groq", "https://api.groq.com/openai/v1", os.environ["GROQ_API_KEY"].strip(), os.environ.get("GROQ_MODEL", "openai/gpt-oss-20b")))
@@ -234,34 +262,55 @@ def extract_boxed(text: str) -> str:
     return lines[-1] if lines else ""
 
 
-def _verify_math_no_signal(gold_clean: str, pred_ans: str) -> bool:
-    """Thread-safe math_verify path that avoids signal.SIGALRM in POSIX worker threads."""
-    from math_verify.grader import sympy_expr_eq
-    from math_verify.parser import (
-        ExprExtractionConfig,
-        LatexExtractionConfig,
-        extract_target_from_pred,
-        get_extraction_regexes,
-    )
-    from sympy import Basic, MatrixBase
+def _verify_math_no_signal(gold_clean: str, pred_ans: str, timeout_s: float = 5.0) -> bool:
+    """Thread-safe math_verify path that avoids signal.SIGALRM and enforces a real timeout."""
+    if isinstance(timeout_s, bool) or not math.isfinite(float(timeout_s)) or float(timeout_s) <= 0:
+        raise ValueError(f"timeout_s must be finite and > 0 (got {timeout_s!r})")
+    timeout_val = float(timeout_s)
 
-    target_res = get_extraction_regexes([LatexExtractionConfig(), ExprExtractionConfig()])
-    gold_list = extract_target_from_pred(
-        gold_clean, target_res, fallback_mode="first_match", extraction_mode="any_match"
-    )
-    pred_list = extract_target_from_pred(
-        pred_ans, target_res, fallback_mode="first_match", extraction_mode="any_match"
-    )
-    for g in gold_list:
-        for p in pred_list:
-            if isinstance(g, (Basic, MatrixBase)) and isinstance(p, (Basic, MatrixBase)):
-                if sympy_expr_eq(g, p, 6, 15, True):
-                    return True
-            elif isinstance(g, str) and isinstance(p, str):
-                g_s, p_s = g.strip(), p.strip()
-                if g_s and p_s and g_s == p_s:
-                    return True
-    return False
+    def _run_verify() -> bool:
+        from math_verify.grader import sympy_expr_eq
+        from math_verify.parser import (
+            ExprExtractionConfig,
+            LatexExtractionConfig,
+            extract_target_from_pred,
+            get_extraction_regexes,
+        )
+        from sympy import Basic, MatrixBase
+
+        target_res = get_extraction_regexes([LatexExtractionConfig(), ExprExtractionConfig()])
+        gold_list = extract_target_from_pred(
+            gold_clean, target_res, fallback_mode="first_match", extraction_mode="any_match"
+        )
+        pred_list = extract_target_from_pred(
+            pred_ans, target_res, fallback_mode="first_match", extraction_mode="any_match"
+        )
+        for g in gold_list:
+            for p in pred_list:
+                if isinstance(g, (Basic, MatrixBase)) and isinstance(p, (Basic, MatrixBase)):
+                    if sympy_expr_eq(g, p, 6, 15, True):
+                        return True
+                elif isinstance(g, str) and isinstance(p, str):
+                    g_s, p_s = g.strip(), p.strip()
+                    if g_s and p_s and g_s == p_s:
+                        return True
+        return False
+
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+    timed_out = False
+    try:
+        fut = pool.submit(_run_verify)
+        return bool(fut.result(timeout=timeout_val))
+    except concurrent.futures.TimeoutError:
+        timed_out = True
+        print(f"[data_factory] _verify_math_no_signal timed out after {timeout_val}s", file=sys.stderr, flush=True)
+        return False
+    finally:
+        if timed_out:
+            pool.shutdown(wait=False, cancel_futures=True)
+            _detach_pool_threads(pool)
+        else:
+            pool.shutdown(wait=True)
 
 
 def verify_math(prediction: str, gold: str) -> bool:
@@ -312,29 +361,43 @@ for _name, _obj in list(vars(test_solution).items()):
 
 
 def _make_posix_preexec(timeout_s: int):
-    def _apply_limits() -> None:
-        os.setsid()
+    if _resource is None:
+        return None
+    raw_limits: list[tuple[int, int]] = [
+        (_resource.RLIMIT_CPU, max(1, int(timeout_s) + 1)),
+        (_resource.RLIMIT_FSIZE, 10 * 1024 * 1024),
+        (_resource.RLIMIT_AS, 512 * 1024 * 1024),
+    ]
+    if hasattr(_resource, "RLIMIT_NPROC"):
+        raw_limits.append((_resource.RLIMIT_NPROC, 64))
+
+    resolved_limits: list[tuple[int, tuple[int, int]]] = []
+    for res_id, soft_target in raw_limits:
         try:
-            import resource
-        except ImportError:
-            return
-        limits = [
-            (resource.RLIMIT_CPU, max(1, int(timeout_s) + 1)),
-            (resource.RLIMIT_FSIZE, 10 * 1024 * 1024),
-            (resource.RLIMIT_AS, 512 * 1024 * 1024),
-        ]
-        if hasattr(resource, "RLIMIT_NPROC"):
-            limits.append((resource.RLIMIT_NPROC, 64))
-        for res_id, soft_target in limits:
+            _cur_soft, cur_hard = _resource.getrlimit(res_id)
+            if cur_hard != _resource.RLIM_INFINITY:
+                target = min(soft_target, cur_hard)
+                hard = cur_hard
+            else:
+                target = soft_target
+                hard = target
+            resolved_limits.append((res_id, (target, hard)))
+        except (ValueError, OSError):
+            pass
+
+    if not resolved_limits:
+        return None
+
+    limits_tuple = tuple(resolved_limits)
+    setrlimit = _resource.setrlimit
+
+    def _apply_limits() -> None:
+        for res_id, pair in limits_tuple:
             try:
-                _cur_soft, cur_hard = resource.getrlimit(res_id)
-                if cur_hard != resource.RLIM_INFINITY:
-                    target = min(soft_target, cur_hard)
-                else:
-                    target = soft_target
-                resource.setrlimit(res_id, (target, target if cur_hard == resource.RLIM_INFINITY else cur_hard))
+                setrlimit(res_id, pair)
             except (ValueError, OSError):
                 pass
+
     return _apply_limits
 
 
@@ -371,7 +434,10 @@ def verify_code(solution_code: str, test_code: str, timeout_s: int = 5) -> bool:
                 "stderr": subprocess.DEVNULL,
             }
             if is_posix:
-                popen_kwargs["preexec_fn"] = _make_posix_preexec(timeout_s)
+                popen_kwargs["start_new_session"] = True
+                preexec = _make_posix_preexec(timeout_s)
+                if preexec is not None:
+                    popen_kwargs["preexec_fn"] = preexec
             proc = subprocess.Popen(cmd, **popen_kwargs)
 
             def _kill_tree() -> None:
@@ -424,6 +490,8 @@ def deduplicate_prompts(items: list[dict[str, Any]], jaccard_thresh: float = 0.8
 
     for item in items:
         raw_p = item.get("prompt")
+        if raw_p is None and "question" in item:
+            raw_p = item.get("question")
         if not isinstance(raw_p, str):
             continue
         norm = re.sub(r"\s+", " ", unicodedata.normalize("NFC", raw_p).strip().lower())
@@ -459,22 +527,39 @@ def deduplicate_prompts(items: list[dict[str, Any]], jaccard_thresh: float = 0.8
     return kept
 
 
+def _validate_rollout_item(item: Any) -> tuple[str, str]:
+    if not isinstance(item, dict):
+        raise ValueError("Invalid item schema: expected dict")
+    task = item.get("task", "math")
+    if not isinstance(task, str) or not task.strip():
+        raise ValueError("Invalid item schema: 'task' must be a non-empty string")
+    task = task.strip()
+    raw_prompt = item.get("prompt")
+    if raw_prompt is None and "question" in item:
+        raw_prompt = item.get("question")
+    if not isinstance(raw_prompt, str) or not raw_prompt.strip():
+        raise ValueError("Invalid item schema: 'prompt' (or 'question') must be a non-empty string")
+    if task == "math":
+        gold = item.get("gold")
+        if gold is None or isinstance(gold, (bool, dict, list)) or not str(gold).strip():
+            raise ValueError("Invalid item schema: math task missing non-empty 'gold'")
+    else:
+        test_code = item.get("test_code")
+        if not isinstance(test_code, str) or not test_code.strip():
+            raise ValueError(f"Invalid item schema: task {task!r} missing non-empty string 'test_code'")
+    return raw_prompt, task
+
+
 def _curate_one(item: dict[str, Any], rollouts_per_item: int) -> dict[str, Any] | None:
     if isinstance(rollouts_per_item, bool) or not isinstance(rollouts_per_item, int) or rollouts_per_item < 1:
         raise ValueError("rollouts_per_item must be an integer >= 1")
-    task = item.get("task", "math")
-    if not isinstance(item.get("prompt"), str) or not item["prompt"].strip():
-        raise ValueError("Invalid item schema: 'prompt' must be a non-empty string")
-    if task == "math" and item.get("gold") is None:
-        raise ValueError("Invalid item schema: math task missing 'gold'")
-    if task != "math" and not item.get("test_code"):
-        raise ValueError(f"Invalid item schema: task {task!r} missing 'test_code'")
+    prompt_text, task = _validate_rollout_item(item)
     passed_traces: list[str] = []
     provider_failures = 0
     last_exc: Exception | None = None
     for _ in range(rollouts_per_item):
         try:
-            trace, _provider = generate_with_free_cascade(item["prompt"])
+            trace, _provider = generate_with_free_cascade(prompt_text)
         except Exception as exc:
             provider_failures += 1
             last_exc = exc
@@ -490,10 +575,10 @@ def _curate_one(item: dict[str, Any], rollouts_per_item: int) -> dict[str, Any] 
     if keep:
         best_trace = max(passed_traces, key=len)
         return {
-            "prompt": item["prompt"],
+            "prompt": prompt_text,
             "gold": item.get("gold", ""),
             "pass_rate": round(pass_rate, 3),
-            "text": f"User: {item['prompt']}\nAssistant: {best_trace}",
+            "text": f"User: {prompt_text}\nAssistant: {best_trace}",
         }
     return None
 
@@ -516,6 +601,18 @@ def curate_s1k_batch(
 ) -> dict[str, Any]:
     if isinstance(rollouts_per_item, bool) or not isinstance(rollouts_per_item, int) or rollouts_per_item < 1:
         raise ValueError("rollouts_per_item must be an integer >= 1")
+    if isinstance(max_workers, bool):
+        raise ValueError(f"max_workers must be an integer between 1 and 64 (got {max_workers!r})")
+    try:
+        workers_limit = int(max_workers)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"max_workers must be an integer between 1 and 64 (got {max_workers!r})") from exc
+    if not isinstance(max_workers, int) and str(max_workers).strip() != str(workers_limit):
+        raise ValueError(f"max_workers must be an integer between 1 and 64 (got {max_workers!r})")
+    if not (1 <= workers_limit <= 64):
+        raise ValueError(f"max_workers must be an integer between 1 and 64 (got {max_workers!r})")
+    max_workers = workers_limit
+
     errors = 0
     timed_out = False
     pending = 0
@@ -528,24 +625,18 @@ def curate_s1k_batch(
 
     valid_items: list[dict[str, Any]] = []
     for idx, item in enumerate(raw_items):
-        if not isinstance(item, dict):
+        try:
+            prompt_text, _task = _validate_rollout_item(item)
+        except ValueError as exc:
             errors += 1
-            _record_error(f"item[{idx}]: expected dict")
+            _record_error(f"item[{idx}]: {exc}")
             continue
-        task = item.get("task", "math")
-        if not isinstance(item.get("prompt"), str) or not item["prompt"].strip():
-            errors += 1
-            _record_error(f"item[{idx}]: invalid or missing 'prompt'")
-            continue
-        if task == "math" and item.get("gold") is None:
-            errors += 1
-            _record_error(f"item[{idx}]: math task missing 'gold'")
-            continue
-        if task != "math" and not item.get("test_code"):
-            errors += 1
-            _record_error(f"item[{idx}]: task {task!r} missing 'test_code'")
-            continue
-        valid_items.append(item)
+        if "prompt" not in item or item.get("prompt") is None:
+            normalized = dict(item)
+            normalized["prompt"] = prompt_text
+            valid_items.append(normalized)
+        else:
+            valid_items.append(item)
 
     unique_items = deduplicate_prompts(valid_items)
     curated_count = 0
@@ -651,8 +742,8 @@ def main() -> None:
     args = parser.parse_args()
     if args.rollouts <= 0:
         parser.error("--rollouts must be > 0")
-    if args.workers <= 0:
-        parser.error("--workers must be > 0")
+    if args.workers < 1 or args.workers > 64:
+        parser.error("--workers must be between 1 and 64")
 
     items: list[dict[str, Any]] = []
     parse_errors = 0

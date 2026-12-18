@@ -28,6 +28,9 @@ CREATE TABLE IF NOT EXISTS jobs (
     target_backend TEXT NOT NULL CHECK (target_backend IN ('local_4060', 'kaggle_t4', 'kaggle_tpu', 'modal_l4', 'modal_a100', 'molab_96g', 'lightning_t4', 'colab_t4', 'colab_tpu', 'gh_actions')),
     fallback_backend TEXT CHECK (fallback_backend IN ('local_4060', 'kaggle_t4', 'kaggle_tpu', 'modal_l4', 'modal_a100', 'molab_96g', 'lightning_t4', 'colab_t4', 'colab_tpu', 'gh_actions')),
     running_backend TEXT CHECK (running_backend IN ('local_4060', 'kaggle_t4', 'kaggle_tpu', 'modal_l4', 'modal_a100', 'molab_96g', 'lightning_t4', 'colab_t4', 'colab_tpu', 'gh_actions')),
+    engine TEXT DEFAULT 'qlora',
+    modality TEXT DEFAULT 'text',
+    task_type TEXT DEFAULT 'sft_lora',
     config_json TEXT NOT NULL,
     mutation_diff TEXT,
     current_step INTEGER NOT NULL DEFAULT 0,
@@ -118,6 +121,8 @@ CREATE TABLE IF NOT EXISTS telemetry (
     lr REAL,
     vram_mb INTEGER,
     tokens_per_sec REAL,
+    throughput REAL,
+    throughput_unit TEXT,
     ts INTEGER NOT NULL DEFAULT (unixepoch())
 );
 CREATE INDEX IF NOT EXISTS idx_telemetry_job_ts ON telemetry(job_id, ts DESC);

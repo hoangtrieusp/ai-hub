@@ -147,10 +147,11 @@ def _is_reaped_409(he: urllib.error.HTTPError) -> bool:
         body = ""
     if not body.strip():
         return True
+    if any(tok in body for tok in ("ckpt", "checkpoint", "duplicate", "already exists", "unique")):
+        if not any(tok in body for tok in ("stale", "reaped", "not_running", "not running", "worker_instance")):
+            return False
     if any(tok in body for tok in ("stale", "reaped", "not_running", "not running", "worker_instance", "owner")):
         return True
-    if any(tok in body for tok in ("ckpt", "checkpoint", "duplicate", "already exists", "unique")):
-        return False
     return True
 
 
@@ -263,7 +264,7 @@ class HubClient:
         parsed = urllib.parse.urlparse(clean_url)
         is_local = (
             parsed.scheme == "http"
-            and parsed.hostname in ("127.0.0.1", "localhost")
+            and parsed.hostname in ("127.0.0.1", "localhost", "::1")
             and parsed.username is None
             and parsed.password is None
         )
@@ -372,7 +373,7 @@ def validate_worker_env(required: tuple[str, ...] = REQUIRED_WORKER_ENV) -> None
         raise RuntimeError(f"Missing or empty required environment variable(s): {', '.join(missing)}")
     url = os.environ["AI_HUB_URL"].strip()
     parsed = urllib.parse.urlparse(url)
-    is_local = parsed.scheme == "http" and parsed.hostname in ("127.0.0.1", "localhost")
+    is_local = parsed.scheme == "http" and parsed.hostname in ("127.0.0.1", "localhost", "::1")
     if not ((parsed.scheme == "https" and parsed.hostname) or is_local) or parsed.username or parsed.password:
         raise RuntimeError("AI_HUB_URL must start with https:// (or http://127.0.0.1 for local dev)")
 
@@ -436,6 +437,102 @@ def _format_exc_error(exc: BaseException) -> str:
     return redact_secrets(msg if msg else type(exc).__name__)
 
 
+_LEGACY_TASK_TYPES: frozenset[str] = frozenset({"sft_lora", "vision"})
+
+
+def _keep_ckpt_dir_enabled() -> bool:
+    for key in ("AI_HUB_KEEP_CKPT_DIR", "AI_HUB_DEBUG_KEEP_CKPT"):
+        if (os.environ.get(key) or "").strip().lower() in ("1", "true", "yes"):
+            return True
+    return False
+
+
+def _extract_zclip_state(latest_ckpt: dict[str, Any] | None) -> dict[str, Any] | None:
+    if not isinstance(latest_ckpt, dict):
+        return None
+    raw: Any = latest_ckpt.get("zclip_state")
+    if raw is None:
+        raw = latest_ckpt.get("zclip_state_json")
+    if raw is None and isinstance(latest_ckpt.get("metadata"), dict):
+        raw = latest_ckpt["metadata"].get("zclip_state")
+    if isinstance(raw, str):
+        raw_str = raw.strip()
+        if not raw_str:
+            return None
+        try:
+            raw = json.loads(raw_str)
+        except Exception:
+            return None
+    return raw if isinstance(raw, dict) else None
+
+
+def is_pluggable_task_type(task_type: str | None, engine: str | None = None) -> bool:
+    """Return True if (task_type, engine) resolves to a non-legacy registered engine."""
+    norm_task = (task_type or "").strip().lower()
+    norm_engine = (engine or "").strip().lower()
+    if not norm_task and not norm_engine:
+        return False
+    try:
+        from engines.registry import resolve_engine
+    except ImportError:
+        return False
+    try:
+        entry = resolve_engine(norm_engine or None, norm_task or None)
+    except ValueError:
+        return False
+    return entry.task_type not in _LEGACY_TASK_TYPES and entry.execution_mode != "subprocess"
+
+
+def dispatch_pluggable_job(
+    config: dict[str, Any],
+    *,
+    backend: str,
+    stage: str = "train",
+    job_id: str = "",
+    work_dir: Path | str | None = None,
+    max_wall_seconds: float = 0.0,
+    should_stop: Callable[[], bool] | None = None,
+) -> dict[str, Any]:
+    """Dispatch a non-legacy registered task_type via engines.registry + engines.multimodal_worker."""
+    from engines.base import EngineSpec
+    from engines.multimodal_worker import run_spec
+    from engines.registry import check_backend_allowed, check_stage_allowed, resolve_engine
+
+    task_type = str(config.get("task_type") or "").strip().lower()
+    engine = str(config.get("engine") or "").strip().lower()
+    entry = resolve_engine(engine or None, task_type or None)
+    if entry.task_type in _LEGACY_TASK_TYPES or entry.execution_mode == "subprocess":
+        raise ValueError(
+            f"Task type {entry.task_type!r} is a legacy subprocess engine and must use its dedicated worker."
+        )
+    if not check_backend_allowed(entry, backend):
+        raise ValueError(f"Backend {backend!r} is not allowed for task_type {entry.task_type!r}")
+    if not check_stage_allowed(entry, stage):
+        raise ValueError(f"Stage {stage!r} is not allowed for task_type {entry.task_type!r}")
+
+    resolved_out = str(work_dir) if work_dir is not None else str(config.get("output_dir") or "./outputs")
+    spec = EngineSpec.from_dict(
+        {
+            **config,
+            "engine": engine or entry.family,
+            "task_type": entry.task_type,
+            "family": entry.family,
+            "modality": entry.modality,
+            "backend": backend,
+            "stage": stage,
+            "job_id": job_id,
+            "output_dir": resolved_out,
+            "max_wall_sec": float(max_wall_seconds or config.get("max_wall_sec") or 0.0),
+        }
+    )
+    result = run_spec(spec, work_dir=work_dir)
+    if (should_stop is not None and should_stop()) or result.status == "preempted":
+        raise PreemptRequestedError(result.error or "preempted")
+    if result.status not in ("completed", "ok"):
+        raise RuntimeError(result.error or f"Pluggable engine {entry.task_type} failed with status={result.status}")
+    return result.to_dict()
+
+
 def run_resilient_job(
     backend: str,
     worker_instance_id: str,
@@ -456,8 +553,6 @@ def run_resilient_job(
     upload_timeout_s: float = 300.0,
 ) -> None:
     is_master = os.environ.get("RANK", "0") == "0"
-    if backend == "local_4060":
-        check_local_vram_gb(_parse_min_vram_gb(5.5))
 
     hub = HubClient(os.environ["AI_HUB_URL"], os.environ["AI_HUB_WORKER_TOKEN"])
     if not is_master:
@@ -496,6 +591,37 @@ def run_resilient_job(
         except Exception as finish_exc:
             print(f"[AI-HUB] /jobs/finish failed for {job_id}: {finish_exc}", file=sys.stderr)
         raise
+
+    if backend == "local_4060":
+        model_id_norm = str(config.get("model_id") or "").strip().lower()
+        skip_vram_gate = (
+            model_id_norm == "smoke-test"
+            or bool(config.get("skip_vram_check"))
+            or (os.environ.get("AI_HUB_SKIP_VRAM_CHECK") or "").strip().lower() in ("1", "true", "yes")
+        )
+        if not skip_vram_gate:
+            min_vram_gb = _parse_min_vram_gb(5.5)
+            if min_vram_gb > 0:
+                try:
+                    check_local_vram_gb(min_vram_gb)
+                except Exception as vram_exc:
+                    try:
+                        hub.post(
+                            "/jobs/finish",
+                            {
+                                "job_id": job_id,
+                                "backend": backend,
+                                "worker_instance_id": worker_instance_id,
+                                "outcome": "preempted",
+                                "elapsed_sec": 0,
+                                "cumulative_elapsed_sec": 0,
+                                "cost_cents": 0,
+                                "error": _format_exc_error(vram_exc),
+                            },
+                        )
+                    except Exception as finish_exc:
+                        print(f"[AI-HUB] /jobs/finish failed for {job_id}: {finish_exc}", file=sys.stderr)
+                    raise
 
     latest_ckpt = claim.get("latest_checkpoint")
     if latest_ckpt is not None and not isinstance(latest_ckpt, dict):
@@ -622,21 +748,20 @@ def run_resilient_job(
                     return alloc_mb
         except Exception:
             pass
-        if stage_handlers and stage in stage_handlers:
-            try:
-                res = subprocess.run(
-                    ["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"],
-                    capture_output=True,
-                    text=True,
-                    timeout=2,
-                    check=False,
-                )
-                if res.returncode == 0 and res.stdout.strip():
-                    vals = [int(ln.strip()) for ln in res.stdout.splitlines() if ln.strip().isdigit()]
-                    if vals:
-                        return max(vals)
-            except Exception:
-                pass
+        try:
+            res = subprocess.run(
+                ["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"],
+                capture_output=True,
+                text=True,
+                timeout=2,
+                check=False,
+            )
+            if res.returncode == 0 and res.stdout.strip():
+                vals = [int(ln.strip()) for ln in res.stdout.splitlines() if ln.strip().isdigit()]
+                if vals:
+                    return max(vals)
+        except Exception:
+            pass
         return None
 
     def _consume_elapsed_and_cost() -> tuple[int, int, int]:
@@ -667,8 +792,15 @@ def run_resilient_job(
             return remote_act if remote_act in ("cancelled", "paused", "pruned") else "preempted"
         return "failed"
 
+    hb_thread_ref: list[threading.Thread | None] = [None]
+    keep_ckpt_dir = _keep_ckpt_dir_enabled()
+
     def _safe_finish(payload: dict[str, Any]) -> None:
         finish_started.set()
+        stop_hb.set()
+        active_hb = hb_thread_ref[0]
+        if active_hb is not None and active_hb.is_alive() and active_hb is not threading.current_thread():
+            active_hb.join(timeout=5.0)
         if "error" in payload and payload["error"] is not None:
             payload = dict(payload)
             payload["error"] = redact_secrets(str(payload["error"]))
@@ -898,6 +1030,7 @@ def run_resilient_job(
             print(f"[AI-HUB] /jobs/finish failed for {job_id}: {finish_exc}", file=sys.stderr)
         raise
 
+    hb_thread_ref[0] = hb_thread
     hb_thread.start()
 
     def _sanitize_score(score: Any, label: str) -> float | None:
@@ -1002,7 +1135,94 @@ def run_resilient_job(
             with _ACTIVE_STEP_LOCK:
                 _ACTIVE_STEP_SETTER = prev_setter
             _restore_signals()
-            _rmtree_force(ckpt_dir)
+            if not keep_ckpt_dir:
+                _rmtree_force(ckpt_dir)
+        return
+
+    job_task_type = str(config.get("task_type") or job.get("task_type") or "").strip().lower()
+    job_engine = str(config.get("engine") or job.get("engine") or engine or "").strip().lower()
+    if (not is_stage_handler_job) and job_task_type and is_pluggable_task_type(job_task_type, job_engine):
+        finish_attempted = False
+        started_ts_plug = _state_flag("started_ts")
+        try:
+            dispatch_cfg = dict(config)
+            dispatch_cfg.setdefault("task_type", job_task_type)
+            if job_engine:
+                dispatch_cfg.setdefault("engine", job_engine)
+            plug_result = dispatch_pluggable_job(
+                dispatch_cfg,
+                backend=backend,
+                stage=stage,
+                job_id=job_id,
+                work_dir=ckpt_dir,
+                max_wall_seconds=max_wall_seconds,
+                should_stop=lambda: (
+                    _is_signaled()
+                    or _state_flag("preempt")
+                    or _state_flag("reaped")
+                    or (time.monotonic() - started_ts_plug) >= max_wall_seconds
+                ),
+            )
+            stop_hb.set()
+            hb_thread.join(timeout=5.0)
+            if not _state_flag("reaped"):
+                final_elapsed, cum_sec, final_cents = _consume_elapsed_and_cost()
+                wall_hit = (time.monotonic() - started_ts_plug) >= max_wall_seconds
+                remote_act = str(_state_flag("remote_action") or "continue")
+                if _is_signaled() or _state_flag("preempt") or wall_hit:
+                    plug_outcome = remote_act if remote_act in ("cancelled", "paused", "pruned") else "preempted"
+                else:
+                    plug_outcome = "completed"
+                fp_plug: dict[str, Any] = {
+                    "job_id": job_id,
+                    "backend": backend,
+                    "worker_instance_id": worker_instance_id,
+                    "outcome": plug_outcome,
+                    "elapsed_sec": final_elapsed,
+                    "cumulative_elapsed_sec": cum_sec,
+                    "cost_cents": final_cents,
+                }
+                if plug_outcome == "completed":
+                    metrics = plug_result.get("metrics") if isinstance(plug_result, dict) else None
+                    raw_score = metrics.get("eval_score") if isinstance(metrics, dict) else None
+                    clean_score = _sanitize_score(raw_score, "eval_score")
+                    if clean_score is not None:
+                        fp_plug["eval_score"] = clean_score
+                else:
+                    fp_plug["error"] = sig_reason[0] or _state_flag("preempt_reason") or ("wall_clock_cap" if wall_hit else plug_outcome)
+                finish_attempted = True
+                _safe_finish(fp_plug)
+        except BaseException as exc:
+            stop_hb.set()
+            hb_thread.join(timeout=5.0)
+            if not finish_attempted and not _state_flag("reaped"):
+                final_elapsed, cum_sec, final_cents = _consume_elapsed_and_cost()
+                out_st = _compute_exc_outcome(exc)
+                try:
+                    finish_attempted = True
+                    _safe_finish(
+                        {
+                            "job_id": job_id,
+                            "backend": backend,
+                            "worker_instance_id": worker_instance_id,
+                            "outcome": out_st,
+                            "elapsed_sec": final_elapsed,
+                            "cumulative_elapsed_sec": cum_sec,
+                            "cost_cents": final_cents,
+                            "error": _format_exc_error(exc),
+                            **_job_meta_fields(),
+                        }
+                    )
+                except Exception as finish_exc:
+                    print(f"[AI-HUB] /jobs/finish failed for {job_id}: {finish_exc}", file=sys.stderr)
+            raise
+        finally:
+            cancel_hard_kill.set()
+            stop_hb.set()
+            hb_thread.join(timeout=5.0)
+            _restore_signals()
+            if not keep_ckpt_dir:
+                _rmtree_force(ckpt_dir)
         return
 
     finish_attempted = False
@@ -1088,11 +1308,15 @@ def run_resilient_job(
                 )
             except Exception as finish_exc:
                 print(f"[AI-HUB] /jobs/finish failed for {job_id}: {finish_exc}", file=sys.stderr)
-        _rmtree_force(ckpt_dir)
+        if not keep_ckpt_dir:
+            _rmtree_force(ckpt_dir)
         raise
 
     cursor = FeistelDataCursor(dataset_len=dataset_len, seed=cursor_seed, start_idx=cursor_idx)
     zclip = ZClipGuard()
+    saved_zclip_state = _extract_zclip_state(latest_ckpt)
+    if saved_zclip_state is not None:
+        zclip.load_state_dict(saved_zclip_state)
 
     uploader = concurrent.futures.ThreadPoolExecutor(max_workers=1)
     pending_future: concurrent.futures.Future[Any] | None = None
@@ -1122,6 +1346,7 @@ def run_resilient_job(
         gnorm: float | None,
         c_idx: int,
         remote_suffix: str = "",
+        zclip_state: dict[str, Any] | None = None,
     ) -> None:
         should_unlink = False
         try:
@@ -1151,6 +1376,7 @@ def run_resilient_job(
                     "val_loss": val_loss,
                     "grad_norm": gnorm,
                     "backend_used": backend,
+                    **({"zclip_state": zclip_state} if zclip_state is not None else {}),
                 },
             )
             with state_lock:
@@ -1187,7 +1413,7 @@ def run_resilient_job(
 
             if _is_signaled() or _state_flag("preempt") or (time.monotonic() - start_time) >= max_wall_seconds:
                 with state_lock:
-                    reason = sig_reason[0] or state["preempt_reason"] or "wall_clock_cap"
+                    reason = state["preempt_reason"] or sig_reason[0] or "wall_clock_cap"
                     remote_act = state["remote_action"]
                     cur_s = state["step"]
                     cur_l = state["loss"]
@@ -1226,15 +1452,36 @@ def run_resilient_job(
                             p = ckpt_dir / ckpt_name
                             save_ckpt_fn(p, cur_s)
                             remote_suffix = "_preempt" if (timed_out_upload or prev_upload_err) else ""
-                            _upload_and_commit(p, cur_s, cur_l, cur_g, cursor.idx, remote_suffix=remote_suffix)
-                            if not _state_flag("reaped"):
-                                last_committed_step = cur_s
+                            zclip_snap = zclip.state_dict()
+                            preempt_exec = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+                            preempt_fut = preempt_exec.submit(
+                                _upload_and_commit,
+                                p,
+                                cur_s,
+                                cur_l,
+                                cur_g,
+                                cursor.idx,
+                                remote_suffix,
+                                zclip_snap,
+                            )
+                            try:
+                                preempt_fut.result(timeout=upload_timeout_s)
+                                if not _state_flag("reaped"):
+                                    last_committed_step = cur_s
+                            except TimeoutError:
+                                timed_out_upload = True
+                                _detach_executor_threads(preempt_exec)
+                                reason = f"{reason}; ckpt_upload_timeout={upload_timeout_s}s"
+                            finally:
+                                preempt_exec.shutdown(wait=False, cancel_futures=True)
                         except Exception as pre_exc:
                             reason = f"{reason}; ckpt_save_err={_format_exc_error(pre_exc)}"
                 if _state_flag("reaped"):
                     return
-                if reason.startswith("zero_step_timeout_"):
+                if reason.startswith(("zero_step_timeout_", "hb_outage_")) or remote_act == "abort":
                     outcome = "failed"
+                elif remote_act == "monthly_budget_cap":
+                    outcome = "paused"
                 elif remote_act in ("cancelled", "paused", "pruned"):
                     outcome = remote_act
                 else:
@@ -1297,7 +1544,7 @@ def run_resilient_job(
                     continue
                 p = ckpt_dir / f"step_{cur_step}.safetensors"
                 save_ckpt_fn(p, cur_step)
-                pending_future = uploader.submit(_upload_and_commit, p, cur_step, float(loss), float(gnorm), cursor.idx)
+                pending_future = uploader.submit(_upload_and_commit, p, cur_step, float(loss), float(gnorm), cursor.idx, "", zclip.state_dict())
                 in_flight_step = cur_step
 
         post_loop_upload_err = False
@@ -1324,7 +1571,41 @@ def run_resilient_job(
             remote_suffix = "_final" if post_loop_upload_err else ""
             p = ckpt_dir / (f"step_{final_step}_final.safetensors" if post_loop_upload_err else f"step_{final_step}.safetensors")
             save_ckpt_fn(p, final_step)
-            _upload_and_commit(p, final_step, _state_flag("loss"), _state_flag("gnorm"), cursor.idx, remote_suffix=remote_suffix)
+            try:
+                _upload_and_commit(
+                    p,
+                    final_step,
+                    _state_flag("loss"),
+                    _state_flag("gnorm"),
+                    cursor.idx,
+                    remote_suffix=remote_suffix,
+                    zclip_state=zclip.state_dict(),
+                )
+                if not _state_flag("reaped"):
+                    last_committed_step = final_step
+            except Exception as final_up_exc:
+                stop_hb.set()
+                hb_thread.join(timeout=5.0)
+                if not finish_attempted and not _state_flag("reaped"):
+                    final_elapsed, cum_sec, final_cents = _consume_elapsed_and_cost()
+                    try:
+                        finish_attempted = True
+                        _safe_finish(
+                            {
+                                "job_id": job_id,
+                                "backend": backend,
+                                "worker_instance_id": worker_instance_id,
+                                "outcome": "failed",
+                                "elapsed_sec": final_elapsed,
+                                "cumulative_elapsed_sec": cum_sec,
+                                "cost_cents": final_cents,
+                                "error": f"Final checkpoint upload failed: {_format_exc_error(final_up_exc)}",
+                                **_job_meta_fields(),
+                            }
+                        )
+                    except Exception as finish_exc:
+                        print(f"[AI-HUB] /jobs/finish failed for {job_id}: {finish_exc}", file=sys.stderr)
+                raise
 
         if _state_flag("reaped"):
             print(f"[AI-HUB] Worker reaped (409) before eval for {job_id}, aborting.")
@@ -1332,9 +1613,11 @@ def run_resilient_job(
 
         if _is_signaled() or _state_flag("preempt"):
             remote_act = str(_state_flag("remote_action") or "continue")
-            pre_reason = sig_reason[0] or str(_state_flag("preempt_reason") or "")
-            if pre_reason.startswith("zero_step_timeout_"):
+            pre_reason = str(_state_flag("preempt_reason") or "") or sig_reason[0]
+            if pre_reason.startswith(("zero_step_timeout_", "hb_outage_")) or remote_act == "abort":
                 outcome = "failed"
+            elif remote_act == "monthly_budget_cap":
+                outcome = "paused"
             elif remote_act in ("cancelled", "paused", "pruned"):
                 outcome = remote_act
             else:
@@ -1369,9 +1652,11 @@ def run_resilient_job(
         final_elapsed, cum_sec, final_cents = _consume_elapsed_and_cost()
         if _is_signaled() or _state_flag("preempt"):
             remote_act = str(_state_flag("remote_action") or "continue")
-            pre_reason = sig_reason[0] or str(_state_flag("preempt_reason") or "")
-            if pre_reason.startswith("zero_step_timeout_"):
+            pre_reason = str(_state_flag("preempt_reason") or "") or sig_reason[0]
+            if pre_reason.startswith(("zero_step_timeout_", "hb_outage_")) or remote_act == "abort":
                 outcome = "failed"
+            elif remote_act == "monthly_budget_cap":
+                outcome = "paused"
             elif remote_act in ("cancelled", "paused", "pruned"):
                 outcome = remote_act
             else:
@@ -1433,5 +1718,5 @@ def run_resilient_job(
         uploader.shutdown(wait=wait_uploader, cancel_futures=(not wait_uploader))
         if not wait_uploader:
             _detach_executor_threads(uploader)
-        if wait_uploader and not timed_out_upload and not _state_flag("upload_failed"):
+        if not keep_ckpt_dir and not timed_out_upload and not _state_flag("upload_failed"):
             _rmtree_force(ckpt_dir)

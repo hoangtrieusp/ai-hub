@@ -34,7 +34,16 @@ vision_cache = modal.Volume.from_name("ai-hub-vision-cache", create_if_missing=T
 image = (
     modal.Image.debian_slim(python_version="3.11")
     .pip_install(
-        "torch",
+        "torch==2.5.1",
+        "torchvision==0.20.1",
+        "Pillow>=10.0",
+        "opencv-python-headless>=4.9",
+        "timm>=1.0",
+        "albumentations>=1.4",
+        "pycocotools>=2.0",
+        "transformers>=4.45",
+        "peft>=0.13",
+        "diffusers>=0.30",
         "numpy",
         "scipy",
         "nibabel",
@@ -74,15 +83,41 @@ _SECRET_REDACT_RE = re.compile(
     r"(?i)(Bearer\s+[A-Za-z0-9._\-~+/=]+|hf_[A-Za-z0-9]{8,}|gsk_[A-Za-z0-9]{8,}"
     r"|(?:token|key|secret|password|apikey|api_key)\s*[=:]\s*[^\s&;'\"]+)"
 )
-_STRIP_SUBPROCESS_SECRETS = {
-    "HF_TOKEN",
-    "AI_HUB_ADMIN_TOKEN",
-    "AI_HUB_WORKER_TOKEN",
-    "ALERT_WEBHOOK_SECRET",
-    "GROQ_API_KEY",
-    "OPENAI_API_KEY",
-    "MODAL_TOKEN_ID",
-    "MODAL_TOKEN_SECRET",
+_ALLOWED_SUBPROCESS_ENV_KEYS = {
+    "PATH",
+    "HOME",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "LANG",
+    "LC_ALL",
+    "AI_HUB_CACHE_DIR",
+    "HF_HOME",
+    "TORCH_HOME",
+    "XDG_CACHE_HOME",
+    "TIMM_CACHE_DIR",
+    "MPLCONFIGDIR",
+    "OMP_NUM_THREADS",
+    "MKL_NUM_THREADS",
+    "OPENBLAS_NUM_THREADS",
+    "NUMEXPR_NUM_THREADS",
+    "CUDA_VISIBLE_DEVICES",
+    "PYTORCH_CUDA_ALLOC_CONF",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "REQUESTS_CA_BUNDLE",
+    "CURL_CA_BUNDLE",
+}
+_METADATA_HOSTS = {
+    "metadata.google.internal",
+    "metadata.goog",
+    "metadata",
+    "instance-data",
+}
+_METADATA_IPS = {
+    ipaddress.ip_address("169.254.169.254"),
+    ipaddress.ip_address("100.100.100.200"),
+    ipaddress.ip_address("fd00:ec2::254"),
 }
 
 
@@ -196,17 +231,37 @@ def _safe_extract_zip(
                         target.unlink(missing_ok=True)
                     raise
 
-            dest_root.mkdir(parents=True, exist_ok=True)
-            for item in staging_dir.iterdir():
-                dst_item = dest_root / item.name
-                if dst_item.exists() or dst_item.is_symlink():
-                    if dst_item.is_dir() and not dst_item.is_symlink():
-                        _rmtree_force(dst_item)
-                    else:
-                        dst_item.unlink(missing_ok=True)
-                shutil.move(str(item), str(dst_item))
+            # Defense-in-depth: verify no symlinks exist anywhere in staged extraction.
+            for dirpath, dirnames, filenames in os.walk(staging_dir, followlinks=False):
+                if os.path.islink(dirpath):
+                    raise ValueError(f"Refusing symlink directory in extracted archive: {dirpath}")
+                for name in dirnames + filenames:
+                    full = os.path.join(dirpath, name)
+                    if os.path.islink(full):
+                        raise ValueError(f"Refusing symlink in extracted archive: {full}")
+
+            # Atomic directory swap so stale files from prior extractions cannot remain.
+            backup_dir: Path | None = None
+            swapped = False
+            if dest_root.exists() or dest_root.is_symlink():
+                backup_dir = dest_root.parent / f".{dest_root.name}.{os.getpid()}.{time.monotonic_ns()}.bak"
+                os.rename(dest_root, backup_dir)
+            try:
+                os.rename(staging_dir, dest_root)
+                swapped = True
+            except BaseException:
+                if backup_dir is not None and (backup_dir.exists() or backup_dir.is_symlink()) and not dest_root.exists():
+                    try:
+                        os.rename(backup_dir, dest_root)
+                    except OSError:
+                        pass
+                raise
+            finally:
+                if swapped and backup_dir is not None:
+                    _rmtree_force(backup_dir)
         finally:
-            _rmtree_force(staging_dir)
+            if staging_dir.exists() or staging_dir.is_symlink():
+                _rmtree_force(staging_dir)
 
 
 def _sha256_file(path: Path) -> str:
@@ -217,11 +272,89 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def _validate_https_url(url: str) -> None:
+_DNS_PIN_LOCK = threading.Lock()
+_DNS_PIN_REFCOUNT = 0
+_DNS_PIN_ORIG: Any = None
+_DNS_PIN_LOCAL = threading.local()
+
+
+def _is_blocked_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
+        ip_obj = ip_obj.ipv4_mapped
+    return (
+        ip_obj in _METADATA_IPS
+        or ip_obj.is_private
+        or ip_obj.is_loopback
+        or ip_obj.is_link_local
+        or ip_obj.is_reserved
+        or ip_obj.is_multicast
+        or ip_obj.is_unspecified
+        or not ip_obj.is_global
+    )
+
+
+def _pinned_getaddrinfo(
+    host: Any,
+    port: Any,
+    family: int = 0,
+    type: int = 0,
+    proto: int = 0,
+    flags: int = 0,
+) -> Any:
+    pins: dict[tuple[str, int], list[Any]] | None = getattr(_DNS_PIN_LOCAL, "pins", None)
+    if pins and isinstance(host, str):
+        try:
+            port_int = int(port) if port is not None else 0
+        except (TypeError, ValueError):
+            port_int = -1
+        key = (host.strip().rstrip(".").lower(), port_int)
+        if key in pins:
+            infos = pins[key]
+            if family:
+                filtered = [i for i in infos if i[0] == family]
+                if filtered:
+                    return filtered
+            return list(infos)
+    assert _DNS_PIN_ORIG is not None
+    return _DNS_PIN_ORIG(host, port, family, type, proto, flags)
+
+
+@contextlib.contextmanager
+def _pin_dns_for_thread(host: str, port: int, infos: list[Any]):
+    global _DNS_PIN_REFCOUNT, _DNS_PIN_ORIG
+    key = (host.strip().rstrip(".").lower(), int(port))
+    pins = getattr(_DNS_PIN_LOCAL, "pins", None)
+    if pins is None:
+        pins = {}
+        _DNS_PIN_LOCAL.pins = pins
+    prev = pins.get(key)
+    pins[key] = list(infos)
+    with _DNS_PIN_LOCK:
+        if _DNS_PIN_REFCOUNT == 0:
+            _DNS_PIN_ORIG = socket.getaddrinfo
+            socket.getaddrinfo = _pinned_getaddrinfo  # type: ignore[assignment]
+        _DNS_PIN_REFCOUNT += 1
+    try:
+        yield
+    finally:
+        if prev is None:
+            pins.pop(key, None)
+        else:
+            pins[key] = prev
+        with _DNS_PIN_LOCK:
+            _DNS_PIN_REFCOUNT -= 1
+            if _DNS_PIN_REFCOUNT == 0 and _DNS_PIN_ORIG is not None:
+                socket.getaddrinfo = _DNS_PIN_ORIG  # type: ignore[assignment]
+                _DNS_PIN_ORIG = None
+
+
+def _validate_https_url(url: str) -> tuple[str, int, list[Any]]:
     parsed = urllib.parse.urlparse(url)
     if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password:
         raise ValueError(f"Prefetch URL must be plain https:// without credentials: {_redact_secrets(url)!r}")
-    host = parsed.hostname
+    host = parsed.hostname.strip().rstrip(".").lower()
+    if not host or host in _METADATA_HOSTS:
+        raise ValueError(f"Prefetch host {host!r} is not allowed")
     port = parsed.port or 443
     try:
         infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
@@ -232,8 +365,9 @@ def _validate_https_url(url: str) -> None:
     for _fam, _type, _proto, _canon, sockaddr in infos:
         ip_str = sockaddr[0]
         ip_obj = ipaddress.ip_address(ip_str)
-        if not ip_obj.is_global:
-            raise ValueError(f"Prefetch host {host!r} resolved to non-global IP {ip_str!r}")
+        if _is_blocked_ip(ip_obj):
+            raise ValueError(f"Prefetch host {host!r} resolved to blocked/non-global IP {ip_str!r}")
+    return host, port, list(infos)
 
 
 def _retry_sleep(attempt: int, retry_after: str | None = None) -> float:
@@ -267,14 +401,15 @@ def _get_following_validated_redirects(
 ) -> Any:
     current_url = url
     for _hop in range(max_redirects + 1):
-        _validate_https_url(current_url)
-        resp = requests_mod.get(
-            current_url,
-            headers=headers,
-            stream=True,
-            timeout=timeout_s,
-            allow_redirects=False,
-        )
+        host, port, validated_infos = _validate_https_url(current_url)
+        with _pin_dns_for_thread(host, port, validated_infos):
+            resp = requests_mod.get(
+                current_url,
+                headers=headers,
+                stream=True,
+                timeout=timeout_s,
+                allow_redirects=False,
+            )
         if resp.status_code in _REDIRECT_STATUSES:
             location = resp.headers.get("Location")
             resp.close()
@@ -334,13 +469,31 @@ def _resumable_download(
         try:
             with _get_following_validated_redirects(requests, url, headers=headers, timeout_s=timeout_s) as resp:
                 if resp.status_code == 416 and existing > 0:
-                    if expected_sha and _sha256_file(part_path).lower() == expected_sha:
-                        last_exc = None
-                        downloaded_ok = True
-                        break
-                    part_path.unlink(missing_ok=True)
-                    if_range_validator = None
-                    last_exc = RuntimeError(f"HTTP 416 on stale partial file ({existing} bytes); restarting")
+                    if expected_sha:
+                        if _sha256_file(part_path).lower() == expected_sha:
+                            last_exc = None
+                            downloaded_ok = True
+                            break
+                        part_path.unlink(missing_ok=True)
+                        if_range_validator = None
+                        last_exc = RuntimeError(
+                            f"HTTP 416 with SHA-256 mismatch on partial file ({existing} bytes); restarting"
+                        )
+                    else:
+                        cr_416 = (resp.headers.get("Content-Range") or "").strip()
+                        m_416 = re.match(r"^bytes\s+\*/(\d+)$", cr_416, re.IGNORECASE)
+                        if m_416 and int(m_416.group(1)) == existing:
+                            if existing > max_bytes:
+                                part_path.unlink(missing_ok=True)
+                                raise ValueError(
+                                    f"Remote file exceeds max download size ({existing} > {max_bytes})"
+                                )
+                            last_exc = None
+                            downloaded_ok = True
+                            break
+                        part_path.unlink(missing_ok=True)
+                        if_range_validator = None
+                        last_exc = RuntimeError(f"HTTP 416 on stale partial file ({existing} bytes); restarting")
                     if attempt < max_retries:
                         time.sleep(_retry_sleep(attempt))
                         continue
@@ -750,7 +903,7 @@ def _run_backend(backend: str) -> None:
 
 
 def _sanitized_prefetch_env() -> dict[str, str]:
-    env = {k: v for k, v in os.environ.items() if k.upper() not in _STRIP_SUBPROCESS_SECRETS}
+    env = {k: v for k, v in os.environ.items() if k.upper() in _ALLOWED_SUBPROCESS_ENV_KEYS}
     env["PYTHONUNBUFFERED"] = "1"
     env["PYTHONUTF8"] = "1"
     return env
@@ -833,26 +986,47 @@ def prefetch_mri_cache() -> str:
                         continue
                     raise
 
-            # Run bundle preprocessing in an isolated subprocess with all control-plane/HF secrets stripped.
+            # Parse bundle config/sources safely via AST literal evaluation (no dynamic code execution) and run
+            # preprocessing in an isolated subprocess with a strict allowlisted secret-free environment.
             helper = (
-                "import json, sys\n"
-                "from pathlib import Path\n"
+                "import ast, json, sys\n"
+                "from pathlib import Path, PurePosixPath\n"
                 "td_root = Path(sys.argv[1]).resolve()\n"
                 "data_cache = Path(sys.argv[2]).resolve()\n"
-                "src = (td_root / 'run_w4.py').read_text(encoding='utf-8')\n"
-                "marker = 'with tempfile.TemporaryDirectory() as folder:'\n"
-                "if marker not in src:\n"
-                "    raise ValueError(f'Expected marker not found in run_w4.py: {marker!r}')\n"
-                "ns = {}\n"
-                "exec(src.split(marker, 1)[0], ns)\n"
-                "cfg = ns['cfg']\n"
+                "cfg_json = td_root / 'config.json'\n"
+                "cfg = None\n"
+                "sources = None\n"
+                "if cfg_json.is_file():\n"
+                "    cfg = json.loads(cfg_json.read_text(encoding='utf-8'))\n"
+                "run_w4 = td_root / 'run_w4.py'\n"
+                "if run_w4.is_file():\n"
+                "    src = run_w4.read_text(encoding='utf-8')\n"
+                "    marker = 'with tempfile.TemporaryDirectory() as folder:'\n"
+                "    prefix = src.split(marker, 1)[0] if marker in src else src\n"
+                "    tree = ast.parse(prefix, filename='run_w4.py')\n"
+                "    for node in tree.body:\n"
+                "        if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):\n"
+                "            name = node.targets[0].id\n"
+                "            if name == 'cfg' and cfg is None:\n"
+                "                cfg = ast.literal_eval(node.value)\n"
+                "            elif name == 'sources' and sources is None:\n"
+                "                sources = ast.literal_eval(node.value)\n"
+                "if not isinstance(cfg, dict) or 'split' not in cfg:\n"
+                "    raise ValueError('Bundle must provide literal cfg dict with split')\n"
                 "cfg['cache_workers'] = 8\n"
-                "for f, d in ns['sources'].items():\n"
-                "    p = (td_root / f).resolve()\n"
-                "    if not p.is_relative_to(td_root):\n"
-                "        raise ValueError(f'Source path escapes temp dir: {f!r}')\n"
-                "    p.parent.mkdir(parents=True, exist_ok=True)\n"
-                "    p.write_text(d, encoding='utf-8')\n"
+                "if sources is not None:\n"
+                "    if not isinstance(sources, dict):\n"
+                "        raise ValueError('Bundle sources must be a dict')\n"
+                "    for f, d in sources.items():\n"
+                "        if not isinstance(f, str) or not isinstance(d, str) or '\\' in f or f.startswith('/'):\n"
+                "            raise ValueError(f'Invalid source entry: {f!r}')\n"
+                "        if '..' in PurePosixPath(f).parts:\n"
+                "            raise ValueError(f'Source path traversal: {f!r}')\n"
+                "        p = (td_root / f).resolve()\n"
+                "        if not p.is_relative_to(td_root):\n"
+                "            raise ValueError(f'Source path escapes temp dir: {f!r}')\n"
+                "        p.parent.mkdir(parents=True, exist_ok=True)\n"
+                "        p.write_text(d, encoding='utf-8')\n"
                 "sys.path.insert(0, str(td_root))\n"
                 "from hntrack.volume_w1 import load_w1_cache\n"
                 "train, dev = load_w1_cache(cfg['split'], data_cache, cfg)\n"
@@ -866,6 +1040,7 @@ def prefetch_mri_cache() -> str:
                 text=True,
                 encoding="utf-8",
                 errors="replace",
+                timeout=3300,
                 check=False,
             )
             if proc.returncode != 0:

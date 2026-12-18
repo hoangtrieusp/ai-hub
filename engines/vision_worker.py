@@ -30,10 +30,11 @@ except ImportError:
     pass
 
 try:
-    from huggingface_hub import HfApi, hf_hub_download
+    from huggingface_hub import HfApi, hf_hub_download, snapshot_download
 except ImportError:
     HfApi = None  # type: ignore[assignment]
     hf_hub_download = None  # type: ignore[assignment]
+    snapshot_download = None  # type: ignore[assignment]
 
 import worker_wrapper
 from worker_wrapper import run_resilient_job
@@ -59,7 +60,7 @@ _SAFE_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$")
 _ANSI_CSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 _PROGRESS_KW = r"(?:of|loss|lr|grad|val|eval|train|acc|dice|mem|tok|sec|ms|it/s|s/it|done|batch|step|epoch|iter(?:ation)?)\b"
 _STEP_RE = re.compile(
-    r"\b(step|epoch|iter(?:ation)?|batch)"
+    r"(?<![\w\-./])(step|epoch|iter(?:ation)?|batch)"
     r"(?:"
     r"[ \t]*=[ \t]*(\d+)"
     r"|[ \t]*\[[ \t]*(\d+)(?:[ \t]*/[ \t]*\d+)?[ \t]*\]"
@@ -69,10 +70,22 @@ _STEP_RE = re.compile(
     r")",
     re.IGNORECASE,
 )
-_CONFIG_LINE_RE = re.compile(r"\b(?:config|args|hparams|namespace|hyperparam)\b", re.IGNORECASE)
+_CONFIG_LINE_RE = re.compile(
+    r"\b(?:config|args|hparams|namespace|hyperparam(?:eter)?s?|argparse|cli_args)\b",
+    re.IGNORECASE,
+)
 _PROGRESS_CONTEXT_RE = re.compile(r"\b(?:loss|lr|grad|acc|dice|it/s|s/it|done|step|epoch|iter(?:ation)?)\b|/\d+", re.IGNORECASE)
 
-_STRIP_ENV_KEYS = {"AI_HUB_ADMIN_TOKEN", "AI_HUB_WORKER_TOKEN", "HF_TOKEN"}
+_STRIP_ENV_KEYS = {
+    "AI_HUB_ADMIN_TOKEN",
+    "AI_HUB_WORKER_TOKEN",
+    "HF_TOKEN",
+    "CLOUDFLARE_API_TOKEN",
+    "WANDB_API_KEY",
+    "OPENAI_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "GEMINI_API_KEY",
+}
 _BLOCKED_OVERRIDE_KEYS = {
     "LD_PRELOAD",
     "LD_LIBRARY_PATH",
@@ -351,20 +364,23 @@ def _retry_call(fn: Callable[[], Any], label: str, max_attempts: int = 3, base_d
 def _parse_step_from_line(line: str) -> int | None:
     stripped = _ANSI_CSI_RE.sub("", line)
     clean = (stripped[:512] + "\x00") if len(stripped) > 512 else stripped
+    if _CONFIG_LINE_RE.search(clean):
+        return None
     best_prio = -1
     best_val: int | None = None
-    is_config_line = bool(_CONFIG_LINE_RE.search(clean))
     has_progress_ctx = bool(_PROGRESS_CONTEXT_RE.search(clean))
     for m in _STEP_RE.finditer(clean):
         kw = (m.group(1) or "").lower()
         raw = m.group(2) or m.group(3) or m.group(4)
         if raw is None:
             continue
-        if kw == "batch" and m.group(2) is not None and (is_config_line or not has_progress_ctx):
+        if kw == "batch" and m.group(2) is not None and not has_progress_ctx:
             continue
         try:
             val = int(raw)
         except ValueError:
+            continue
+        if val <= 0:
             continue
         if kw in ("step", "iter", "iteration"):
             prio = 3
@@ -410,19 +426,39 @@ def _run_subprocess_monitored(
     proc = subprocess.Popen(cmd, **popen_kwargs)
     assert proc.stdout is not None
     out_q: queue.Queue[str | None] = queue.Queue(maxsize=4096)
+    stop_reader = threading.Event()
+    max_lines_per_tick = 256
+    max_drain_sec_per_tick = 0.25
+
+    def _enqueue_bounded(item: str | None) -> None:
+        while not stop_reader.is_set():
+            try:
+                out_q.put_nowait(item)
+                return
+            except queue.Full:
+                try:
+                    old = out_q.get_nowait()
+                    if old is None:
+                        try:
+                            out_q.put_nowait(None)
+                        except queue.Full:
+                            pass
+                        return
+                except queue.Empty:
+                    pass
 
     def _reader() -> None:
         assert proc.stdout is not None
         try:
             for raw_line in proc.stdout:
-                out_q.put(raw_line)
-        except ValueError:
+                if stop_reader.is_set():
+                    break
+                _enqueue_bounded(raw_line)
+        except (ValueError, OSError):
             pass
         finally:
-            try:
-                out_q.put(None, timeout=1.0)
-            except queue.Full:
-                pass
+            if not stop_reader.is_set():
+                _enqueue_bounded(None)
 
     reader = threading.Thread(target=_reader, daemon=True)
     reader.start()
@@ -433,7 +469,7 @@ def _run_subprocess_monitored(
         nonlocal last_output_ts, max_seen_step, log_write_failed
         last_output_ts = time.monotonic()
         step_val = _parse_step_from_line(item)
-        if step_val is not None and step_val > max_seen_step:
+        if step_val is not None and step_val > 0 and step_val > max_seen_step:
             max_seen_step = step_val
             _report_stage_step(max_seen_step)
         sys.stdout.write(item)
@@ -454,8 +490,10 @@ def _run_subprocess_monitored(
     try:
         with log_path.open("w", encoding="utf-8", buffering=1) as lf:
             while True:
-                # Drain any queued output BEFORE evaluating watchdogs.
-                while True:
+                # Drain bounded batch of queued output BEFORE evaluating watchdogs so floods cannot starve them.
+                drained = 0
+                drain_deadline = time.monotonic() + max_drain_sec_per_tick
+                while drained < max_lines_per_tick and time.monotonic() < drain_deadline:
                     try:
                         queued = out_q.get_nowait()
                     except queue.Empty:
@@ -464,6 +502,7 @@ def _run_subprocess_monitored(
                         eof = True
                         break
                     _handle_line(queued, lf)
+                    drained += 1
 
                 if eof and proc.poll() is not None:
                     break
@@ -525,11 +564,68 @@ def _run_subprocess_monitored(
         _terminate_process_group(proc, force_pg=True)
         raise
     finally:
+        stop_reader.set()
         try:
             if proc.stdout is not None:
                 proc.stdout.close()
         except OSError:
             pass
+        reader.join(timeout=1.0)
+
+
+def _best_effort_resume_download(
+    hf_repo: str,
+    hf_token: str,
+    remote_run_path: str,
+    output_dir: Path,
+    work_root: Path,
+) -> bool:
+    if snapshot_download is None:
+        print("[AI-HUB VISION] Skipping resume download: huggingface_hub.snapshot_download unavailable", flush=True)
+        return False
+    resume_tmp = Path(tempfile.mkdtemp(dir=work_root, prefix="_resume_")).resolve()
+    try:
+        print(f"[AI-HUB VISION] Attempting best-effort resume download from {hf_repo}/{remote_run_path}...", flush=True)
+        _retry_call(
+            lambda: snapshot_download(
+                repo_id=hf_repo,
+                repo_type="model",
+                token=hf_token,
+                allow_patterns=f"{remote_run_path}/**",
+                local_dir=str(resume_tmp),
+            ),
+            label="resume_snapshot_download",
+            max_attempts=2,
+        )
+        src_dir = (resume_tmp / remote_run_path).resolve()
+        if not src_dir.is_relative_to(resume_tmp) or not src_dir.is_dir():
+            print(f"[AI-HUB VISION] No prior resume artifacts found at {hf_repo}/{remote_run_path}", flush=True)
+            return False
+        _reject_symlinks_in_dir(src_dir)
+        out_root = output_dir.resolve()
+        restored = 0
+        for item in src_dir.iterdir():
+            dst_item = (out_root / item.name).resolve()
+            if not dst_item.is_relative_to(out_root):
+                raise ValueError(f"Unsafe resume artifact path: {item.name!r}")
+            if dst_item.exists() or dst_item.is_symlink():
+                if dst_item.is_dir() and not dst_item.is_symlink():
+                    _rmtree_force(dst_item)
+                else:
+                    dst_item.unlink(missing_ok=True)
+            shutil.move(str(item), str(dst_item))
+            restored += 1
+        print(f"[AI-HUB VISION] Restored {restored} resume artifact(s) into {output_dir}", flush=True)
+        return restored > 0
+    except Exception as exc:
+        print(
+            f"[AI-HUB VISION] Best-effort resume download from {hf_repo}/{remote_run_path} skipped/failed: {exc}",
+            file=sys.stderr,
+            flush=True,
+        )
+        return False
+    finally:
+        _rmtree_force(resume_tmp)
 
 
 def _run_vision_stage(
@@ -640,6 +736,26 @@ def _run_vision_stage(
         elapsed_prep = time.monotonic() - stage_start_ts
         remaining_wall = max(30, int(max_wall_seconds - elapsed_prep))
 
+        resume_dir_env = str(os.environ.get("AI_HUB_RESUME_DIR", "")).strip()
+        raw_suffix = Path(resume_dir_env).name if resume_dir_env else "latest"
+        run_suffix = (
+            raw_suffix
+            if (_SAFE_ID_RE.match(raw_suffix) and raw_suffix not in (".", "..") and ".." not in raw_suffix)
+            else "latest"
+        )
+        if not resume_dir_env:
+            os.environ["AI_HUB_RESUME_DIR"] = str(output_dir)
+        remote_run_path = f"runs/{job_tag}/{run_suffix}"
+
+        if bool(config.get("resume")) and output_dir.exists() and not any(output_dir.iterdir()):
+            _best_effort_resume_download(
+                hf_repo=hf_repo,
+                hf_token=hf_token,
+                remote_run_path=remote_run_path,
+                output_dir=output_dir,
+                work_root=work_root,
+            )
+
         log_path = output_dir / "run.log"
         print(
             f"[AI-HUB VISION] Executing: {' '.join(cmd)} "
@@ -649,8 +765,6 @@ def _run_vision_stage(
         rc = -1
         upload_exc: Exception | None = None
         commit_exc: Exception | None = None
-        run_suffix = uuid.uuid4().hex[:12]
-        remote_run_path = f"runs/{job_tag}/{run_suffix}"
         try:
             rc = _run_subprocess_monitored(
                 cmd=cmd,

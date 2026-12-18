@@ -15,6 +15,100 @@ var MAX_PROCESSED_PROPS_ = 100;
 var PRUNE_PROCESSED_TO_ = 80;
 var RESERVED_DAILY_QUOTA_ = 10;
 
+var ALLOWED_BACKENDS_ = {
+  local_4060: true,
+  kaggle_t4: true,
+  kaggle_tpu: true,
+  modal_l4: true,
+  modal_a100: true,
+  molab_96g: true,
+  lightning_t4: true,
+  colab_t4: true,
+  colab_tpu: true,
+  gh_actions: true
+};
+
+var ALLOWED_PATCH_KEYS_ = {
+  lr: true,
+  effective_lr: true,
+  batch_size: true,
+  global_batch_size: true,
+  micro_batch_size: true,
+  grad_accum: true,
+  grad_accum_steps: true,
+  seq_len: true,
+  max_steps: true,
+  epochs: true,
+  warmup_steps: true,
+  warmup_ratio: true,
+  weight_decay: true,
+  lora_r: true,
+  lora_alpha: true,
+  lora_dropout: true,
+  seed: true,
+  eval_steps: true,
+  save_steps: true,
+  min_eval_score: true,
+  precision: true,
+  dtype: true,
+  model_id: true,
+  dataset_path: true,
+  input_jsonl: true
+};
+
+function validateHubUrl_(rawUrl) {
+  if (typeof rawUrl !== "string") return null;
+  if (!rawUrl) return null;
+  // Reject any whitespace or ASCII control characters.
+  if (/[\s\x00-\x1f\x7f]/.test(rawUrl)) return null;
+  var url = rawUrl.replace(/\/+$/, "");
+  // Require strict https:// scheme.
+  if (!/^https:\/\//i.test(url)) return null;
+  // Disallow query strings, fragments, or backslashes in the base hub URL.
+  if (/[?#\\]/.test(url)) return null;
+  var rest = url.slice(8); // after "https://"
+  if (!rest) return null;
+  var slashIdx = rest.indexOf("/");
+  var authority = slashIdx === -1 ? rest : rest.slice(0, slashIdx);
+  if (!authority) return null;
+  // Disallow embedded credentials (user:pass@ or user@).
+  if (authority.indexOf("@") !== -1) return null;
+  // Validate host[:port] (DNS hostname, IPv4, or bracketed IPv6).
+  if (!/^(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*|\[[0-9A-Fa-f:]+\])(?::[0-9]{1,5})?$/.test(authority)) {
+    return null;
+  }
+  return url;
+}
+
+function validatePatch_(rawPatch) {
+  if (!rawPatch || typeof rawPatch !== "object" || Array.isArray(rawPatch)) {
+    return { ok: false, error: "patch must be a plain JSON object" };
+  }
+  var cleanPatch = {};
+  for (var k in rawPatch) {
+    if (!Object.prototype.hasOwnProperty.call(rawPatch, k)) continue;
+    if (k === "__proto__" || k === "constructor" || k === "prototype") {
+      return { ok: false, error: "forbidden patch key: " + k };
+    }
+    if (!Object.prototype.hasOwnProperty.call(ALLOWED_PATCH_KEYS_, k)) {
+      return { ok: false, error: "disallowed patch key: " + k };
+    }
+    var val = rawPatch[k];
+    var t = typeof val;
+    if (val !== null && t !== "string" && t !== "number" && t !== "boolean") {
+      return { ok: false, error: "patch value for " + k + " must be a primitive" };
+    }
+    if (t === "number" && !isFinite(val)) {
+      return { ok: false, error: "patch numeric value for " + k + " must be finite" };
+    }
+    cleanPatch[k] = val;
+  }
+  if (JSON.stringify(cleanPatch).length > 4096) {
+    return { ok: false, error: "patch exceeds 4096 byte limit" };
+  }
+  return { ok: true, value: cleanPatch };
+}
+
 function constantTimeEqual_(a, b) {
   if (typeof a !== "string" || typeof b !== "string") return false;
   if (!a || !b) return false;
@@ -246,16 +340,17 @@ function pollCommands() {
     console.error("pollCommands disabled: unable to resolve effective user email");
     return;
   }
-  var hubUrl = String(props.getProperty("AI_HUB_URL") || "").replace(/\/+$/, "");
+  var rawHubUrl = props.getProperty("AI_HUB_URL");
   var adminToken = String(props.getProperty("AI_HUB_ADMIN_TOKEN") || "");
   var cmdSecret = String(props.getProperty("CMD_SECRET") || "");
   var webhookSecret = String(props.getProperty("WEBHOOK_SECRET") || "");
-  if (!hubUrl || !adminToken || !cmdSecret) {
+  if (!rawHubUrl || !adminToken || !cmdSecret) {
     console.error("pollCommands disabled: missing AI_HUB_URL, AI_HUB_ADMIN_TOKEN, or CMD_SECRET");
     return;
   }
-  if (!/^https:\/\//i.test(hubUrl)) {
-    console.error("pollCommands disabled: AI_HUB_URL must start with https://");
+  var hubUrl = validateHubUrl_(String(rawHubUrl));
+  if (!hubUrl) {
+    console.error("pollCommands disabled: invalid AI_HUB_URL (must be https:// without credentials, whitespace, or control chars)");
     return;
   }
   if (webhookSecret && constantTimeEqual_(cmdSecret, webhookSecret)) {
@@ -348,11 +443,49 @@ function pollCommands() {
         }
         var cleanCmd = { action: action, job_id: jid };
         if (action === "retry") {
-          if (typeof cmdObj.target_backend === "string" && cmdObj.target_backend.trim()) {
-            cleanCmd.target_backend = cmdObj.target_backend.trim();
+          if (cmdObj.target_backend !== undefined && cmdObj.target_backend !== null) {
+            var tb = typeof cmdObj.target_backend === "string" ? cmdObj.target_backend.trim() : "";
+            if (!tb || !Object.prototype.hasOwnProperty.call(ALLOWED_BACKENDS_, tb)) {
+              console.warn("Rejected disallowed target_backend: " + String(cmdObj.target_backend));
+              markMessageProcessed_(msgId, cache, props);
+              safeMarkRead_(msg);
+              processed++;
+              if (canSendEmail_(false)) {
+                try {
+                  GmailApp.sendEmail(
+                    owner,
+                    "[AI-HUB-ACK] Command Rejected (Invalid Backend)",
+                    "Job: " + jid + "\nInvalid target_backend: " + String(cmdObj.target_backend || "(empty)")
+                  );
+                } catch (mailErr) {
+                  console.error("ACK sendEmail failed: " + mailErr);
+                }
+              }
+              continue;
+            }
+            cleanCmd.target_backend = tb;
           }
-          if (cmdObj.patch && typeof cmdObj.patch === "object" && !Array.isArray(cmdObj.patch)) {
-            cleanCmd.patch = cmdObj.patch;
+          if (cmdObj.patch !== undefined && cmdObj.patch !== null) {
+            var patchCheck = validatePatch_(cmdObj.patch);
+            if (!patchCheck.ok) {
+              console.warn("Rejected invalid retry patch: " + patchCheck.error);
+              markMessageProcessed_(msgId, cache, props);
+              safeMarkRead_(msg);
+              processed++;
+              if (canSendEmail_(false)) {
+                try {
+                  GmailApp.sendEmail(
+                    owner,
+                    "[AI-HUB-ACK] Command Rejected (Invalid Patch)",
+                    "Job: " + jid + "\nReason: " + patchCheck.error
+                  );
+                } catch (mailErr) {
+                  console.error("ACK sendEmail failed: " + mailErr);
+                }
+              }
+              continue;
+            }
+            cleanCmd.patch = patchCheck.value;
           }
         }
 

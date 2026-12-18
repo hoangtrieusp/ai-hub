@@ -43,9 +43,6 @@ jobs:
           "huggingface_hub==0.29.3"
           "math-verify==0.7.0"
           "pytest==8.3.5"
-          "datasketch==1.6.5"
-          "pyarrow==19.0.1"
-          "httpx==0.28.1"
           "python-dotenv==1.0.1"
       - name: Run factory stage & report to D1
         id: run_stage

@@ -5,7 +5,7 @@
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![Cloudflare Workers](https://img.shields.io/badge/Cloudflare-Workers%20%2B%20D1-F38020?logo=cloudflare&logoColor=white)](cloudflare/worker.ts)
 
-Hệ thống điều phối huấn luyện AI, tạo dữ liệu và nghiên cứu tự động đa nền tảng với chi phí **$0/tháng** (100% Free-Tier). Hệ thống kết hợp GPU cục bộ (GPU NVIDIA cục bộ (ngưỡng VRAM tùy chỉnh qua `LOCAL_MIN_VRAM_GB`)) với hạ tầng cloud miễn phí (Cloudflare Worker/D1, Hugging Face Hub Xet, Kaggle T4/TPU, Modal L4/A100, GitHub Actions và Gmail `[AI-HUB]`), tự động lưu checkpoint và chuyển máy khi bị ngắt — **hoạt động 24/7 ngay cả khi tắt máy tính cá nhân**.
+Hệ thống điều phối huấn luyện AI, tạo dữ liệu và nghiên cứu tự động đa nền tảng với chi phí **$0/tháng** (100% Free-Tier). Hệ thống kết hợp GPU NVIDIA cục bộ (ngưỡng VRAM tùy chỉnh qua `LOCAL_MIN_VRAM_GB`) với hạ tầng cloud miễn phí (Cloudflare Worker/D1, Hugging Face Hub Xet, Kaggle T4/TPU, Modal L4/A100, GitHub Actions và Gmail `[AI-HUB]`), tự động lưu checkpoint và chuyển máy khi bị ngắt — **hoạt động 24/7 ngay cả khi tắt máy tính cá nhân**.
 
 ---
 
@@ -45,7 +45,7 @@ flowchart TB
 
 ### Phần mềm trên máy tính (Windows 11 / Linux)
 - **Python 3.11+** (`python --version`)
-- **Node.js 20+** & **npm** (`node -v`) — dùng cho Cloudflare Wrangler
+- **Node.js 22+** & **npm** (`node -v`) — dùng cho Cloudflare Wrangler
 - **Git** & **GitHub CLI (`gh`)** (`gh auth login`)
 - (Khuyên dùng nếu chạy local) **GPU NVIDIA + CUDA** cho `local_4060`
 
@@ -185,7 +185,7 @@ Quay về thư mục gốc `ai-hub` và chạy:
 python healthcheck.py
 ```
 
-Lệnh này sẽ tự động kiểm tra: 4 biến `.env` bắt buộc (`AI_HUB_URL`, `AI_HUB_ADMIN_TOKEN`, `HF_TOKEN`, `HF_CKPT_REPO`) và cảnh báo nếu thiếu `ALERT_WEBHOOK_URL`, biên dịch toàn bộ file Python, kiểm tra bảo mật RBAC (từ chối token sai và `AI_HUB_WORKER_TOKEN` trên `/status` với HTTP 401), đẩy 1 smoke job qua `train_local.py`, xác nhận file checkpoint có mặt trên Hugging Face (rồi tự dọn dẹp), kiểm tra trạng thái hoàn tất trên D1 và bộ lọc export.
+Lệnh này sẽ tự động kiểm tra: 5 biến `.env` bắt buộc (`AI_HUB_URL`, `AI_HUB_ADMIN_TOKEN`, `AI_HUB_WORKER_TOKEN`, `HF_TOKEN`, `HF_CKPT_REPO`) và cảnh báo nếu thiếu `ALERT_WEBHOOK_URL`, biên dịch toàn bộ file Python, kiểm tra bảo mật RBAC (từ chối token sai và `AI_HUB_WORKER_TOKEN` trên `/status` với HTTP 401), đẩy 1 smoke job qua `train_local.py`, xác nhận file checkpoint có mặt trên Hugging Face (rồi tự dọn dẹp), kiểm tra trạng thái hoàn tất trên D1 và bộ lọc export.
 
 ### Bước 9: Bật Cloud Auto-Dispatcher 24/7 (tắt PC vẫn chạy)
 
@@ -214,7 +214,7 @@ Lệnh này sẽ tự động kiểm tra: 4 biến `.env` bắt buộc (`AI_HUB_
 ### Điều phối & theo dõi
 
 ```bash
-# Chạy điều phối trên PC (tận dụng GPU NVIDIA cục bộ (ngưỡng VRAM tùy chỉnh qua `LOCAL_MIN_VRAM_GB`) + cloud, tự giữ máy không sleep)
+# Chạy điều phối trên PC (tận dụng GPU NVIDIA cục bộ với ngưỡng VRAM qua LOCAL_MIN_VRAM_GB + cloud, tự giữ máy không sleep)
 python dispatch.py --loop 60
 
 # Chặn job train nếu điểm eval dưới ngưỡng
@@ -244,6 +244,33 @@ python engines/auto_research.py promote --project nckh-demo --study st1 --target
 - **Tự nghiên cứu HPO (`engines/auto_research.py`):** Thử nghiệm cấu hình nhỏ trên máy rẻ rồi tự scale `μP` đẩy lên cloud mạnh.
 - **Gộp LoRA trên CPU (`plugins/merge_soar.py`):** TIES + trực giao Gram-Schmidt không tốn VRAM.
 - **Suy luận tăng cường (`plugins/ttc_router.py`):** `s1` budget forcing, `First Finish Search` song song, `Symbolic-MoE`.
+
+### Universal Multi-Model Registry (`engines/registry.py`)
+
+`engines/registry.py` cung cấp registry lazy-loading thống nhất cho **11 nhóm mô hình (families)** và **46 loại tác vụ (`task_type`)**, điều phối qua runner chung `engines/multimodal_worker.py` (giữ tương thích ngược với các alias cũ như `qlora`, `llm`, `vision`):
+
+| Family | Số `task_type` | Ví dụ `task_type` | Extra trong `pyproject.toml` |
+|---|---:|---|---|
+| `llm` | 7 | `sft_lora`, `sft_full`, `cpt`, `pref_dpo`, `pref_orpo`, `pref_kto`, `pref_simpo` | `llm`, `llm-trl` |
+| `llm_rl` | 1 | `rl_grpo` | `rl` |
+| `embed` | 2 | `embedding`, `reranker` | `embed` |
+| `compress` | 3 | `distill`, `prune`, `quantize` | `compress`, `quant` |
+| `vision` | 7 | `vision`, `vision_cls`, `vision_det`, `vision_seg`, `vision_ocr`, `vision_depth`, `vision_restore` | `vision` |
+| `vlm` | 4 | `qwen25_vl_lora`, `llava_lora`, `gemma3_vl_lora`, `vlm_sft` | `vlm` |
+| `audio` | 4 | `whisper_asr_lora`, `whisper_asr_ft`, `tts_clone`, `audio_cls` | `audio` |
+| `diffusion` | 4 | `sdxl_lora`, `flux_lora`, `dreambooth`, `controlnet` | `diffusion` |
+| `tabular` | 5 | `xgboost`, `lightgbm`, `catboost`, `sklearn`, `pytorch_mlp` | `tabular` |
+| `timeseries` | 3 | `patchtst`, `chronos_ft`, `chronos_eval` | `timeseries` |
+| `graph_rl` | 6 | `pyg_node_cls`, `pyg_link_pred`, `pyg_graph_cls`, `sb3_ppo`, `sb3_sac`, `sb3_dqn` | `graph`, `rl` |
+
+Cài đặt chọn lọc thư viện theo từng nhóm tác vụ từ `pyproject.toml` (tránh tải các gói nặng không cần thiết):
+
+```bash
+pip install -e '.[llm-trl]'      # DPO/ORPO/KTO/SimPO/Full SFT/CPT
+pip install -e '.[vision]'       # Classification/Detection/Segmentation/OCR/Depth
+pip install -e '.[tabular]'      # XGBoost, LightGBM, CatBoost, scikit-learn
+pip install -e '.[audio,vlm]'    # Kết hợp nhiều extra cùng lúc (hỗ trợ: llm, llm-trl, rl, embed, compress, quant, vision, vlm, audio, diffusion, tabular, timeseries, graph, dev)
+```
 
 ### Quy tắc chọn Backend để tối ưu $0/tháng
 

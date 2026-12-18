@@ -87,6 +87,55 @@ def _normalize_posix_path(path_str: str) -> str:
     return path_str.replace("\\", "/")
 
 
+def _safe_unlink(path: Path, *, allowed_dir: Path | None = None) -> None:
+    """Remove a local file only if it is not a symlink and (when specified) lives under allowed_dir."""
+    try:
+        if path.is_symlink():
+            return
+        if allowed_dir is not None:
+            resolved_dir = allowed_dir.resolve()
+            resolved_parent = path.parent.resolve()
+            if resolved_parent != resolved_dir and resolved_dir not in resolved_parent.parents:
+                return
+        path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def export_merged_model(
+    model: Any,
+    tokenizer: Any,
+    output_dir: str | Path,
+    export_format: str = "hf",
+) -> Path:
+    """Merge LoRA adapters (when present) and export the model in HF or GGUF format."""
+    fmt = str(export_format or "hf").strip().lower()
+    if fmt not in ("hf", "gguf"):
+        raise ValueError(f"Unsupported export_format: {export_format!r} (expected 'hf' or 'gguf')")
+
+    out_dir = Path(output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    if fmt == "gguf":
+        if hasattr(model, "save_pretrained_gguf"):
+            model.save_pretrained_gguf(str(out_dir), tokenizer, quantization_method="q4_k_m")
+            return out_dir
+        raise RuntimeError(
+            "GGUF export requires Unsloth's save_pretrained_gguf() method on the model; "
+            "use export_format='hf' for standard PEFT models or convert the merged HF directory with llama.cpp."
+        )
+
+    if hasattr(model, "save_pretrained_merged"):
+        model.save_pretrained_merged(str(out_dir), tokenizer, save_method="merged_16bit")
+        return out_dir
+
+    target_model = model.merge_and_unload() if hasattr(model, "merge_and_unload") else model
+    target_model.save_pretrained(str(out_dir), safe_serialization=True)
+    if tokenizer is not None and hasattr(tokenizer, "save_pretrained"):
+        tokenizer.save_pretrained(str(out_dir))
+    return out_dir
+
+
 def _retry_hf_call(fn: Callable[[], Any], label: str, max_attempts: int = 3, base_delay: float = 2.0) -> Any:
     last_exc: Exception | None = None
     for attempt in range(1, max_attempts + 1):
@@ -127,16 +176,32 @@ class UnslothQLoRATrainer:
         self.zclip = ZClipGuard()
         self.dataset: list[dict[str, str]] = []
         self.dataset_sha256: str = ""
+        self.model_id: str = ""
+        self.lora_r: int | None = None
+        self.lora_alpha: int | None = None
+        self.strict_resume: bool = False
         self.effective_lr: float | None = None
         self._weight_decay: float = 0.01
         self.device = "cuda"
         self._pending_ckpt: Path | None = None
+        self._warned_seq_len: tuple[int, int] | None = None
+        self._last_config: dict[str, Any] = {}
 
     def prepare(self, config: dict[str, Any]) -> int:
+        self._last_config = dict(config)
+        self.strict_resume = bool(config.get("strict_resume", False))
         if config.get("model_id") == "smoke-test":
             self.is_smoke = True
+            self.model_id = "smoke-test"
             self.dataset_sha256 = ""
             return 100
+        if config.get("model_id") is not None:
+            self.model_id = str(config["model_id"])
+        if config.get("lora_r") is not None:
+            self.lora_r = _parse_int_cfg(config, "lora_r", 16, min_val=1)
+            self.lora_alpha = _parse_int_cfg(config, "lora_alpha", self.lora_r * 2, min_val=1)
+        elif config.get("lora_alpha") is not None:
+            self.lora_alpha = _parse_int_cfg(config, "lora_alpha", 32, min_val=1)
         self._load_dataset(config)
         return len(self.dataset)
 
@@ -196,28 +261,108 @@ class UnslothQLoRATrainer:
             self.optimizer.load_state_dict(state_blob)
         self._reapply_optimizer_hparams()
 
-    def _validate_lora_load(self, state: dict[str, Any], ckpt_label: Any) -> None:
-        ckpt_lora_keys = {k for k in state if "lora_" in k}
-        result = self.model.load_state_dict(state, strict=False)
-        missing_lora = [k for k in getattr(result, "missing_keys", ()) if "lora_" in k]
-        unexpected_lora = [k for k in getattr(result, "unexpected_keys", ()) if "lora_" in k]
-        matched_lora = ckpt_lora_keys - set(unexpected_lora)
-        if not matched_lora:
+    def _validate_ckpt_provenance(self, meta: dict[str, str], ckpt_label: Any) -> None:
+        mismatches: list[str] = []
+        ckpt_ds_sha = str(meta.get("dataset_sha256", "") or "")
+        if ckpt_ds_sha and self.dataset_sha256 and ckpt_ds_sha != self.dataset_sha256:
+            mismatches.append(f"dataset_sha256 (ckpt={ckpt_ds_sha}, current={self.dataset_sha256})")
+        ckpt_model_id = str(meta.get("model_id", "") or "")
+        if ckpt_model_id and self.model_id and ckpt_model_id != self.model_id:
+            mismatches.append(f"model_id (ckpt={ckpt_model_id!r}, current={self.model_id!r})")
+        ckpt_lora_r = str(meta.get("lora_r", "") or "")
+        if ckpt_lora_r and self.lora_r is not None and ckpt_lora_r != str(self.lora_r):
+            mismatches.append(f"lora_r (ckpt={ckpt_lora_r}, current={self.lora_r})")
+        ckpt_lora_alpha = str(meta.get("lora_alpha", "") or "")
+        if ckpt_lora_alpha and self.lora_alpha is not None and ckpt_lora_alpha != str(self.lora_alpha):
+            mismatches.append(f"lora_alpha (ckpt={ckpt_lora_alpha}, current={self.lora_alpha})")
+        if mismatches:
             raise RuntimeError(
-                f"Resume checkpoint {ckpt_label} matched zero lora_ keys "
-                f"(missing={len(missing_lora)}, unexpected={len(unexpected_lora)})"
-            )
-        if missing_lora or unexpected_lora:
-            raise RuntimeError(
-                f"Resume checkpoint {ckpt_label} LoRA key mismatch: "
-                f"missing_lora={missing_lora}, unexpected_lora={unexpected_lora}"
+                f"Resume checkpoint {ckpt_label} provenance mismatch: {'; '.join(mismatches)}"
             )
 
+    def _validate_lora_load(self, state: dict[str, Any], ckpt_label: Any) -> None:
+        if not state:
+            raise RuntimeError(f"Resume checkpoint {ckpt_label} contains no parameter tensors")
+        ckpt_lora_keys = {k for k in state if "lora_" in k}
+        ckpt_non_lora_keys = set(state.keys()) - ckpt_lora_keys
+        result = self.model.load_state_dict(state, strict=False)
+        missing_keys = list(getattr(result, "missing_keys", ()))
+        unexpected_keys = list(getattr(result, "unexpected_keys", ()))
+        missing_lora = [k for k in missing_keys if "lora_" in k]
+        unexpected_lora = [k for k in unexpected_keys if "lora_" in k]
+
+        if ckpt_lora_keys:
+            matched_lora = ckpt_lora_keys - set(unexpected_lora)
+            if not matched_lora:
+                raise RuntimeError(
+                    f"Resume checkpoint {ckpt_label} matched zero lora_ keys "
+                    f"(missing={len(missing_lora)}, unexpected={len(unexpected_lora)})"
+                )
+            if missing_lora or unexpected_lora:
+                raise RuntimeError(
+                    f"Resume checkpoint {ckpt_label} LoRA key mismatch: "
+                    f"missing_lora={missing_lora}, unexpected_lora={unexpected_lora}"
+                )
+            unexpected_non_lora = [k for k in unexpected_keys if k in ckpt_non_lora_keys]
+            if unexpected_non_lora:
+                msg = (
+                    f"Resume checkpoint {ckpt_label} had {len(unexpected_non_lora)} unexpected non-LoRA key(s): "
+                    f"{unexpected_non_lora[:5]}"
+                )
+                if self.strict_resume:
+                    raise RuntimeError(f"strict_resume=True: {msg}")
+                print(f"[train_unsloth] WARNING: {msg}", file=sys.stderr, flush=True)
+        else:
+            # Full fine-tuning or non-LoRA parameter checkpoint
+            matched_non_lora = ckpt_non_lora_keys - set(unexpected_keys)
+            if not matched_non_lora:
+                raise RuntimeError(
+                    f"Resume checkpoint {ckpt_label} matched zero parameter keys "
+                    f"(missing={len(missing_keys)}, unexpected={len(unexpected_keys)})"
+                )
+            if missing_lora:
+                raise RuntimeError(
+                    f"Resume checkpoint {ckpt_label} has no lora_ keys but target model expects "
+                    f"{len(missing_lora)} LoRA key(s): {missing_lora[:5]}"
+                )
+            if unexpected_keys:
+                msg = (
+                    f"Resume checkpoint {ckpt_label} (non-LoRA weights) had {len(unexpected_keys)} unexpected key(s): "
+                    f"{unexpected_keys[:5]}"
+                )
+                if self.strict_resume:
+                    raise RuntimeError(f"strict_resume=True: {msg}")
+                print(f"[train_unsloth] WARNING: {msg}", file=sys.stderr, flush=True)
+
+    def _validate_max_seq_len(self, max_seq_len: int) -> int:
+        model_cfg = getattr(self.model, "config", None)
+        max_pos = getattr(model_cfg, "max_position_embeddings", None)
+        if isinstance(max_pos, int) and not isinstance(max_pos, bool) and max_pos >= 2:
+            if max_seq_len > max_pos:
+                pair = (max_seq_len, max_pos)
+                if self._warned_seq_len != pair:
+                    self._warned_seq_len = pair
+                    print(
+                        f"[train_unsloth] WARNING: configured seq_len ({max_seq_len}) exceeds model "
+                        f"config.max_position_embeddings ({max_pos}); clamping seq_len to {max_pos}.",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                return max_pos
+        return max_seq_len
+
+    def _should_use_autocast(self) -> bool:
+        """Use explicit torch.amp.autocast only on CUDA PEFT fallback; Unsloth manages dtype=None natively."""
+        return self.device == "cuda" and self.using_peft_fallback
+
     def _setup(self, config: dict[str, Any]) -> None:
+        self._last_config = dict(config)
+        self.strict_resume = bool(config.get("strict_resume", self.strict_resume))
         if self.initialized:
             return
         if config.get("model_id") == "smoke-test":
             self.is_smoke = True
+            self.model_id = "smoke-test"
             self.initialized = True
             return
 
@@ -239,6 +384,10 @@ class UnslothQLoRATrainer:
         model_id = config.get("model_id", "unsloth/Qwen2.5-1.5B-Instruct-bnb-4bit")
         max_seq_len = _parse_int_cfg(config, "seq_len", 1024, min_val=2)
         lora_r = _parse_int_cfg(config, "lora_r", 16, min_val=1)
+        lora_alpha = _parse_int_cfg(config, "lora_alpha", lora_r * 2, min_val=1)
+        self.model_id = str(model_id)
+        self.lora_r = lora_r
+        self.lora_alpha = lora_alpha
         lr = _parse_float_cfg(config, "lr", 2e-4, strictly_positive=True)
         weight_decay = _parse_float_cfg(config, "weight_decay", 0.01, min_val=0.0)
 
@@ -268,7 +417,7 @@ class UnslothQLoRATrainer:
             self.model = FastLanguageModel.get_peft_model(
                 self.model,
                 r=lora_r,
-                lora_alpha=lora_r * 2,
+                lora_alpha=lora_alpha,
                 lora_dropout=0.0,
                 target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],
                 use_gradient_checkpointing="unsloth",
@@ -322,12 +471,23 @@ class UnslothQLoRATrainer:
                         )
                 except Exception as bnb_exc:
                     print(
-                        f"[train_unsloth] Warning: BitsAndBytesConfig setup failed ({type(bnb_exc).__name__}: {bnb_exc}); loading without 4-bit quantization.",
+                        f"[train_unsloth] WARNING: 4-bit quantization unavailable in PEFT fallback on CUDA "
+                        f"({type(bnb_exc).__name__}: {bnb_exc}); loading without 4-bit quantization.",
                         file=sys.stderr,
                         flush=True,
                     )
             base = AutoModelForCausalLM.from_pretrained(model_id, **load_kwargs)
-            is_kbit = bool(getattr(base, "is_loaded_in_4bit", False) or getattr(base, "is_loaded_in_8bit", False))
+            is_4bit = bool(getattr(base, "is_loaded_in_4bit", False))
+            is_8bit = bool(getattr(base, "is_loaded_in_8bit", False))
+            is_kbit = is_4bit or is_8bit
+            if self.device == "cuda" and not is_4bit:
+                print(
+                    "[train_unsloth] WARNING: PEFT fallback on CUDA is running WITHOUT 4-bit quantization "
+                    f"(is_loaded_in_8bit={is_8bit}, dtype={fallback_dtype}); "
+                    "VRAM consumption will be substantially higher.",
+                    file=sys.stderr,
+                    flush=True,
+                )
             if is_kbit:
                 base = prepare_model_for_kbit_training(base)
             else:
@@ -341,13 +501,15 @@ class UnslothQLoRATrainer:
                     base.to(self.device)
             peft_cfg = LoraConfig(
                 r=lora_r,
-                lora_alpha=lora_r * 2,
+                lora_alpha=lora_alpha,
                 target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],
             )
             self.model = get_peft_model(base, peft_cfg)
 
         if self.tokenizer.pad_token is None:
             self.tokenizer.pad_token = self.tokenizer.eos_token
+        self.tokenizer.padding_side = "right"
+        self._validate_max_seq_len(max_seq_len)
 
         use_fp16_scaler = bool(self.device == "cuda" and not torch.cuda.is_bf16_supported())
         self.use_fp16_scaler = use_fp16_scaler
@@ -366,14 +528,26 @@ class UnslothQLoRATrainer:
         if not self.dataset:
             self._load_dataset(config)
         if self._pending_ckpt is not None and self._pending_ckpt.exists():
+            from safetensors import safe_open
             from safetensors.torch import load_file
+            with safe_open(str(self._pending_ckpt), framework="pt", device="cpu") as sf:
+                pending_meta = sf.metadata() or {}
+            self._validate_ckpt_provenance(pending_meta, self._pending_ckpt)
             state = load_file(str(self._pending_ckpt))
             self._validate_lora_load(state, self._pending_ckpt)
             opt_path = Path(f"{self._pending_ckpt}.opt.pt")
             if opt_path.exists():
                 self._apply_opt_state(opt_path)
-                opt_path.unlink(missing_ok=True)
-            self._pending_ckpt.unlink(missing_ok=True)
+                _safe_unlink(opt_path, allowed_dir=self._pending_ckpt.parent)
+            else:
+                msg = (
+                    f"Resume checkpoint {self._pending_ckpt} is missing optimizer sidecar {opt_path}; "
+                    "resuming with fresh optimizer state."
+                )
+                if self.strict_resume:
+                    raise RuntimeError(f"strict_resume=True: {msg}")
+                print(f"[train_unsloth] WARNING: {msg}", file=sys.stderr, flush=True)
+            _safe_unlink(self._pending_ckpt, allowed_dir=self._pending_ckpt.parent)
             self._pending_ckpt = None
         self.initialized = True
 
@@ -430,6 +604,33 @@ class UnslothQLoRATrainer:
             return text + eos
         return text
 
+    def _tokenize_with_eos(self, texts: list[str], max_seq_len: int) -> Any:
+        enc = self.tokenizer(
+            [self._append_eos(t) for t in texts],
+            return_tensors="pt",
+            padding=True,
+            truncation=True,
+            max_length=max_seq_len,
+        )
+        raw_eos_id = getattr(self.tokenizer, "eos_token_id", None)
+        if isinstance(raw_eos_id, (list, tuple)) and raw_eos_id:
+            raw_eos_id = raw_eos_id[0]
+        if isinstance(raw_eos_id, int) and not isinstance(raw_eos_id, bool):
+            input_ids = enc["input_ids"]
+            if input_ids.ndim == 2 and input_ids.shape[1] > 0:
+                attn = enc.get("attention_mask")
+                for row_idx in range(input_ids.shape[0]):
+                    if attn is not None:
+                        non_pad = attn[row_idx].nonzero(as_tuple=False)
+                        if non_pad.numel() == 0:
+                            continue
+                        last_idx = int(non_pad[-1].item())
+                    else:
+                        last_idx = input_ids.shape[1] - 1
+                    if int(input_ids[row_idx, last_idx].item()) != raw_eos_id:
+                        input_ids[row_idx, last_idx] = raw_eos_id
+        return enc
+
     def train_step(self, config: dict[str, Any], step: int, batch_indices: list[int]) -> tuple[float, float]:
         if config.get("model_id") == "smoke-test":
             self.is_smoke = True
@@ -439,7 +640,7 @@ class UnslothQLoRATrainer:
 
         self._setup(config)
         self.model.train()
-        max_seq_len = _parse_int_cfg(config, "seq_len", 1024, min_val=2)
+        max_seq_len = self._validate_max_seq_len(_parse_int_cfg(config, "seq_len", 1024, min_val=2))
         micro_bs = _parse_int_cfg(config, "micro_batch_size", 1, min_val=1)
         oom_exc_type = getattr(getattr(torch, "cuda", None), "OutOfMemoryError", None)
 
@@ -448,14 +649,8 @@ class UnslothQLoRATrainer:
         total_valid_tokens = 0
         for start in range(0, len(batch_indices), micro_bs):
             chunk_idx = batch_indices[start : start + micro_bs]
-            texts = [self._append_eos(str(self.dataset[i % len(self.dataset)]["text"])) for i in chunk_idx]
-            enc_cpu = self.tokenizer(
-                texts,
-                return_tensors="pt",
-                padding=True,
-                truncation=True,
-                max_length=max_seq_len,
-            )
+            texts = [str(self.dataset[i % len(self.dataset)]["text"]) for i in chunk_idx]
+            enc_cpu = self._tokenize_with_eos(texts, max_seq_len)
             labels_cpu = enc_cpu["input_ids"].clone()
             if "attention_mask" in enc_cpu:
                 labels_cpu[enc_cpu["attention_mask"] == 0] = -100
@@ -482,7 +677,7 @@ class UnslothQLoRATrainer:
                 out = None
                 loss = None
                 try:
-                    if self.device == "cuda":
+                    if self._should_use_autocast():
                         amp_dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
                         with torch.amp.autocast("cuda", dtype=amp_dtype):
                             out = self.model(**enc)
@@ -494,21 +689,33 @@ class UnslothQLoRATrainer:
                         if out.loss is None:
                             raise RuntimeError(f"Model returned loss=None at step {step}")
                         loss = out.loss * weight
+                    loss_val = float(loss.detach().cpu())
+                    if not math.isfinite(loss_val):
+                        print(
+                            f"[train_unsloth] ERROR: Non-finite forward loss ({loss_val}) at step {step}; "
+                            "failing cleanly without GradScaler retry.",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                        self.optimizer.zero_grad(set_to_none=True)
+                        raise RuntimeError(f"Non-finite forward loss at step {step}: loss={loss_val}")
                     if self.scaler is not None and self.scaler.is_enabled():
                         self.scaler.scale(loss).backward()
                     else:
                         loss.backward()
-                    total_loss += float(loss.detach().cpu())
+                    total_loss += loss_val
                 except Exception as exc:
                     if oom_exc_type is not None and isinstance(exc, oom_exc_type):
-                        del out, loss, enc, labels
-                        self.optimizer.zero_grad(set_to_none=True)
-                        if hasattr(torch, "cuda") and torch.cuda.is_available():
-                            torch.cuda.empty_cache()
-                        raise oom_exc_type(
+                        oom_msg = (
                             f"CUDA out of memory at step {step} "
                             f"(seq_len={max_seq_len}, micro_bs={micro_bs}): {exc}"
-                        ) from exc
+                        )
+                        del out, loss, enc, labels
+                        self.optimizer.zero_grad(set_to_none=True)
+                        gc.collect()
+                        if hasattr(torch, "cuda") and torch.cuda.is_available():
+                            torch.cuda.empty_cache()
+                        raise oom_exc_type(oom_msg) from None
                     raise
                 finally:
                     out = None
@@ -516,15 +723,22 @@ class UnslothQLoRATrainer:
                     enc = None
                     labels = None
 
+            if not math.isfinite(total_loss):
+                print(
+                    f"[train_unsloth] ERROR: Non-finite forward loss ({total_loss}) at step {step}; "
+                    "failing cleanly without GradScaler retry.",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                self.optimizer.zero_grad(set_to_none=True)
+                raise RuntimeError(f"Non-finite forward loss at step {step}: loss={total_loss}")
+
             scaler_active = bool(self.scaler is not None and self.scaler.is_enabled())
             if scaler_active:
                 self.scaler.unscale_(self.optimizer)
 
             gnorm = float(torch.nn.utils.clip_grad_norm_(self.model.parameters(), 1.0))
-            if not math.isfinite(total_loss) and not (scaler_active and self.use_fp16_scaler):
-                self.optimizer.zero_grad(set_to_none=True)
-                raise RuntimeError(f"Non-finite forward loss at step {step}: loss={total_loss}")
-            if scaler_active and self.use_fp16_scaler and (not math.isfinite(total_loss) or not math.isfinite(gnorm)):
+            if scaler_active and self.use_fp16_scaler and not math.isfinite(gnorm):
                 self._scaler_overflows += 1
                 self.optimizer.zero_grad(set_to_none=True)
                 new_scale = max(2.0 ** -10, self.scaler.get_scale() * self.scaler.get_backoff_factor())
@@ -532,14 +746,8 @@ class UnslothQLoRATrainer:
                 growth_tracker = getattr(self.scaler, "_growth_tracker", None)
                 if growth_tracker is not None and hasattr(growth_tracker, "fill_"):
                     growth_tracker.fill_(0)
-                if not math.isfinite(total_loss) and _ov_attempt >= 2:
-                    raise RuntimeError(
-                        f"Non-finite forward loss persisted after GradScaler retries at step {step}: loss={total_loss}"
-                    )
                 if self._scaler_overflows <= max_scaler_overflows:
                     continue
-                if not math.isfinite(total_loss):
-                    raise RuntimeError(f"Non-finite forward loss persisted after GradScaler retries at step {step}: loss={total_loss}")
                 raise RuntimeError(f"Repeated FP16 GradScaler overflow at step {step}: loss={total_loss}")
 
             self._scaler_overflows = 0
@@ -573,11 +781,28 @@ class UnslothQLoRATrainer:
         import torch
         from safetensors.torch import save_file
 
-        lora_state = {k: v.detach().cpu().contiguous() for k, v in self.model.state_dict().items() if "lora_" in k}
-        if not lora_state:
-            raise RuntimeError("No lora_ parameters found; refusing to save empty checkpoint")
+        full_sd = self.model.state_dict()
+        trainable_names: set[str] = set()
+        if hasattr(self.model, "named_parameters"):
+            trainable_names = {
+                n for n, param in self.model.named_parameters() if getattr(param, "requires_grad", False)
+            }
+        ckpt_state = {
+            k: v.detach().cpu().contiguous()
+            for k, v in full_sd.items()
+            if "lora_" in k or k in trainable_names
+        }
+        if not ckpt_state:
+            raise RuntimeError("No trainable or lora_ parameters found; refusing to save empty checkpoint")
 
-        meta = {"step": str(step), "dataset_len": str(len(self.dataset))}
+        meta = {
+            "step": str(step),
+            "dataset_len": str(len(self.dataset)),
+            "dataset_sha256": str(self.dataset_sha256 or ""),
+            "model_id": str(self.model_id or ""),
+            "lora_r": str(self.lora_r) if self.lora_r is not None else "",
+            "lora_alpha": str(self.lora_alpha) if self.lora_alpha is not None else "",
+        }
         local_path.parent.mkdir(parents=True, exist_ok=True)
         tmp_opt: Path | None = None
         tmp_local: Path | None = None
@@ -603,17 +828,18 @@ class UnslothQLoRATrainer:
             fd_local, tmp_local_name = tempfile.mkstemp(dir=local_path.parent, prefix=f".{local_path.name}.", suffix=".tmp")
             os.close(fd_local)
             tmp_local = Path(tmp_local_name)
-            save_file(lora_state, str(tmp_local), metadata=meta)
+            save_file(ckpt_state, str(tmp_local), metadata=meta)
+            # Replace model weights BEFORE optimizer state so .opt.pt never outruns .safetensors on crash.
+            os.replace(tmp_local, local_path)
+            tmp_local = None
             if tmp_opt is not None:
                 os.replace(tmp_opt, opt_path)
                 tmp_opt = None
-            os.replace(tmp_local, local_path)
-            tmp_local = None
         except BaseException:
             if tmp_opt is not None:
-                tmp_opt.unlink(missing_ok=True)
+                _safe_unlink(tmp_opt, allowed_dir=local_path.parent)
             if tmp_local is not None:
-                tmp_local.unlink(missing_ok=True)
+                _safe_unlink(tmp_local, allowed_dir=local_path.parent)
             raise
 
     def _download_hf_verified(
@@ -646,10 +872,7 @@ class UnslothQLoRATrainer:
             if sha256_file(downloaded) == expected_sha:
                 return downloaded
             if attempt == 0:
-                try:
-                    downloaded.unlink(missing_ok=True)
-                except OSError:
-                    pass
+                # Never unlink shared HF cache symlinks; retry with force_download=True instead.
                 continue
             raise RuntimeError(f"SHA-256 mismatch on {uri_label}")
         raise RuntimeError(f"SHA-256 mismatch on {uri_label}")
@@ -690,11 +913,9 @@ class UnslothQLoRATrainer:
                 meta = sf.metadata() or {}
                 expected_opt_sha = meta.get("opt_sha256", "")
         except Exception as meta_exc:
-            try:
-                downloaded.unlink(missing_ok=True)
-            except OSError:
-                pass
             raise RuntimeError(f"Failed to read safetensors metadata for {uri}: {meta_exc}") from meta_exc
+
+        self._validate_ckpt_provenance(meta, uri)
 
         opt_downloaded: Path | None = None
         if expected_opt_sha:
@@ -712,6 +933,14 @@ class UnslothQLoRATrainer:
                 raise RuntimeError(f"Missing required opt sidecar {uri}.opt.pt: {opt_exc}") from opt_exc
             if not opt_downloaded.exists():
                 raise RuntimeError(f"Missing required opt sidecar {uri}.opt.pt")
+        else:
+            msg = (
+                f"Resume checkpoint {uri} has no opt_sha256 metadata (.opt.pt sidecar missing); "
+                "optimizer state will not be restored."
+            )
+            if self.strict_resume:
+                raise RuntimeError(f"strict_resume=True: {msg}")
+            print(f"[train_unsloth] WARNING: {msg}", file=sys.stderr, flush=True)
 
         if self.initialized:
             state = load_file(str(downloaded))
@@ -722,7 +951,7 @@ class UnslothQLoRATrainer:
             dst.parent.mkdir(parents=True, exist_ok=True)
             resume_copy = dst.parent / f"{dst.name}.pending.safetensors"
             pending_opt = Path(f"{resume_copy}.opt.pt")
-            pending_opt.unlink(missing_ok=True)
+            _safe_unlink(pending_opt, allowed_dir=dst.parent)
             shutil.copyfile(downloaded, resume_copy)
             if opt_downloaded is not None and opt_downloaded.exists():
                 shutil.copyfile(opt_downloaded, pending_opt)
@@ -751,7 +980,7 @@ class UnslothQLoRATrainer:
         rows = [json.loads(ln) for ln in resolved_val.read_text(encoding="utf-8-sig").splitlines() if ln.strip()]
         if not rows:
             return None
-        max_seq_len = _parse_int_cfg(config, "seq_len", 1024, min_val=2)
+        max_seq_len = self._validate_max_seq_len(_parse_int_cfg(config, "seq_len", 1024, min_val=2))
         max_eval_samples = _parse_int_cfg(config, "eval_max_samples", 64, min_val=1)
         self.model.eval()
         losses: list[float] = []
@@ -763,13 +992,7 @@ class UnslothQLoRATrainer:
             amp_dtype = torch.bfloat16 if (self.device == "cuda" and torch.cuda.is_bf16_supported()) else torch.float16
             with torch.inference_mode():
                 for r in rows[:max_eval_samples]:
-                    enc = self.tokenizer(
-                        [self._append_eos(str(r["text"]))],
-                        return_tensors="pt",
-                        padding=True,
-                        truncation=True,
-                        max_length=max_seq_len,
-                    ).to(self.device)
+                    enc = self._tokenize_with_eos([str(r["text"])], max_seq_len).to(self.device)
                     labels = enc["input_ids"].clone()
                     if "attention_mask" in enc:
                         labels[enc["attention_mask"] == 0] = -100
@@ -777,7 +1000,7 @@ class UnslothQLoRATrainer:
                     if valid_tokens <= 0:
                         continue
                     enc["labels"] = labels
-                    if self.device == "cuda":
+                    if self._should_use_autocast():
                         with torch.amp.autocast("cuda", dtype=amp_dtype):
                             out = self.model(**enc)
                     else:
@@ -813,6 +1036,16 @@ class UnslothQLoRATrainer:
             return None
         clamped_loss = max(0.0, min(mean_loss, 20.0))
         return round(math.exp(-clamped_loss), 4)
+
+    def maybe_export_merged(self, config: dict[str, Any] | None = None) -> Path | None:
+        cfg = config if config is not None else self._last_config
+        if self.is_smoke or not self.initialized or not cfg.get("export_merged"):
+            return None
+        export_format = str(cfg.get("export_format", "hf"))
+        out_dir = cfg.get("export_output_dir") or (
+            Path(os.environ.get("CKPT_TMP_DIR", tempfile.gettempdir())) / "merged_export"
+        )
+        return export_merged_model(self.model, self.tokenizer, out_dir, export_format=export_format)
 
 
 def _content_addressed_remote_key(remote_key: str, digest: str) -> str:
@@ -888,6 +1121,9 @@ def run_qlora_worker(backend: str = "local_4060", max_wall_seconds: int = 34200,
     if "dataset_sha256_fn" in sig_params:
         run_kwargs["dataset_sha256_fn"] = lambda: trainer.dataset_sha256
     run_resilient_job(**run_kwargs)
+    exported_dir = trainer.maybe_export_merged()
+    if exported_dir is not None:
+        print(f"[train_unsloth] Exported merged model to {exported_dir}", file=sys.stderr, flush=True)
 
 
 if __name__ == "__main__":
