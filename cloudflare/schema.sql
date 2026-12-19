@@ -180,3 +180,8 @@ CREATE TABLE IF NOT EXISTS alert_dedup (
 
 CREATE INDEX IF NOT EXISTS idx_alert_dedup_last_sent
     ON alert_dedup(last_sent_at);
+
+-- Wave 12: Partial index for stale-worker cleanup cron (D1 Free read-budget protection)
+CREATE INDEX IF NOT EXISTS idx_jobs_stale_workers
+    ON jobs(status, updated_at)
+    WHERE worker_instance_id IS NOT NULL AND status IN ('paused', 'pruned', 'cancelled');

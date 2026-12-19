@@ -36,7 +36,9 @@ except ImportError:  # pragma: no cover
     _requests = None
 
 _SECRET_RE = re.compile(
-    r"(Bearer\s+\S+|hf_[A-Za-z0-9]{10,}|ghp_[A-Za-z0-9]{10,}|sk-[A-Za-z0-9\-_]{10,}|token=[A-Za-z0-9_\-\.]+)",
+    r"(Bearer\s+\S+|hf_[A-Za-z0-9]{10,}|gh[pousr]_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{10,}|"
+    r"sk-[A-Za-z0-9\-_]{10,}|gsk_[A-Za-z0-9]{10,}|"
+    r"(?:token|api_key|secret|password)=[^\s&]+|https?://[^\s/@:]+:[^\s/@]+@)",
     re.IGNORECASE,
 )
 
@@ -121,13 +123,30 @@ def _load_env() -> None:
         pass
 
 
+def is_valid_hub_url(hub_url: str) -> bool:
+    try:
+        parsed = urllib.parse.urlparse(hub_url)
+    except Exception:
+        return False
+    if parsed.username or parsed.password or not parsed.hostname:
+        return False
+    if parsed.scheme == "https":
+        return True
+    return parsed.scheme == "http" and parsed.hostname in ("127.0.0.1", "localhost", "::1")
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> Any:
+        raise urllib.error.HTTPError(req.full_url, code, f"Redirect blocked ({code})", headers, fp)
+
+
 def _hub_config(args: argparse.Namespace) -> tuple[str, str]:
     hub_url = (getattr(args, "hub_url", None) or os.environ.get("AI_HUB_URL") or "").strip().rstrip("/")
     token = (getattr(args, "admin_token", None) or os.environ.get("AI_HUB_ADMIN_TOKEN") or "").strip()
     if not hub_url:
         raise SystemExit("[aihub] ERROR: AI_HUB_URL is not set. Set it in .env or pass --hub-url.\nHint: Run 'aihub doctor' to check your configuration.")
-    if not hub_url.startswith(("https://", "http://127.0.0.1", "http://localhost")):
-        raise SystemExit("[aihub] ERROR: AI_HUB_URL must use https:// (or localhost for local testing).")
+    if not is_valid_hub_url(hub_url):
+        raise SystemExit("[aihub] ERROR: AI_HUB_URL must use https:// (or exact loopback http://127.0.0.1|localhost).")
     return hub_url, token
 
 
@@ -195,7 +214,8 @@ def hub_request(
             else:
                 data = json.dumps(payload).encode("utf-8") if payload is not None else None
                 req = urllib.request.Request(url, data=data, headers=headers, method=method)
-                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                opener = urllib.request.build_opener(_NoRedirectHandler())
+                with opener.open(req, timeout=timeout) as resp:
                     raw = resp.read().decode("utf-8", errors="replace").strip()
                     return json.loads(raw) if raw else {}
         except urllib.error.HTTPError as exc:
@@ -358,7 +378,8 @@ def _cmd_watch(args: argparse.Namespace) -> int:
             polls += 1
             elapsed = time.monotonic() - start_ts
             if args.job_id:
-                job = hub_request(hub_url, f"/jobs/{urllib.parse.quote(args.job_id, safe='')}", method="GET", token=token)
+                raw_resp = hub_request(hub_url, f"/jobs/{urllib.parse.quote(args.job_id, safe='')}", method="GET", token=token)
+                job = raw_resp.get("job") if isinstance(raw_resp.get("job"), dict) else raw_resp
                 st = str(job.get("status") or "unknown")
                 cur = int(job.get("current_step") or 0)
                 mx = int(job.get("max_steps") or 0)

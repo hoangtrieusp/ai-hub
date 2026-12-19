@@ -106,7 +106,7 @@ def main() -> int:
     try:
         from engines.train_unsloth import run_qlora_worker
 
-        run_qlora_worker(backend=backend)
+        run_qlora_worker(backend=backend, max_wall_seconds=max_wall_sec)
         return 0
     except Exception as exc:
         print(f"[COLAB] ERROR: worker failed: {redact_secrets(str(exc))}", file=sys.stderr, flush=True)

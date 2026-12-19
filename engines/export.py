@@ -27,12 +27,13 @@ def generate_ollama_modelfile(
     num_ctx: int = 4096,
 ) -> str:
     """Render a clean Ollama Modelfile referencing a local GGUF artifact."""
-    gguf = Path(gguf_path)
-    if not str(gguf).strip():
-        raise ValueError("gguf_path must be non-empty")
+    raw_path = str(gguf_path)
+    if not raw_path.strip() or any(ch in raw_path for ch in ("\r", "\n", "\x00")):
+        raise ValueError("gguf_path must be non-empty and contain no control characters")
+    gguf = Path(raw_path)
     if num_ctx < 256:
         raise ValueError("num_ctx must be >= 256")
-    safe_sys = system_prompt.replace('"""', '\\"\\"\\"')
+    safe_sys = system_prompt.replace("\\", "\\\\").replace('"""', '\\"\\"\\"')
     return (
         f"FROM {gguf.as_posix()}\n"
         f"PARAMETER temperature {temperature}\n"
@@ -80,6 +81,7 @@ def export_to_gguf(
     subprocess.run(
         [sys.executable, str(converter), str(src), "--outfile", str(f16_path), "--outtype", outtype],
         check=True,
+        timeout=3600,
     )
     if q in ("f16", "bf16", "q8_0"):
         f16_path.replace(final_path)
@@ -93,8 +95,10 @@ def export_to_gguf(
                     break
         if not quant_bin:
             raise RuntimeError("llama-quantize binary not found for sub-8-bit GGUF quantization")
-        subprocess.run([quant_bin, str(f16_path), str(final_path), q.upper()], check=True)
-        f16_path.unlink(missing_ok=True)
+        try:
+            subprocess.run([quant_bin, str(f16_path), str(final_path), q.upper()], check=True, timeout=3600)
+        finally:
+            f16_path.unlink(missing_ok=True)
 
     modelfile_path: Path | None = None
     if write_modelfile:

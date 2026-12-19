@@ -170,16 +170,31 @@ function textResponse(body: string, contentType: string, status = 200): Response
   });
 }
 
+function isValidHttpsUrl(raw: string | undefined): boolean {
+  if (!raw) return false;
+  try {
+    const u = new URL(raw);
+    return u.protocol === "https:" && !u.username && !u.password && Boolean(u.hostname);
+  } catch {
+    return false;
+  }
+}
+
+function normalizeEngineTag(engine: string): string {
+  return engine === "llm" ? "qlora" : engine;
+}
+
 function buildCorsHeaders(request: Request, env: Env): Record<string, string> {
   const origin = request.headers.get("Origin");
-  if (!origin) return {};
+  if (!origin || origin === "null") return {};
   const allowedRaw = (env.ALLOWED_ORIGINS || "").trim();
+  if (!allowedRaw) return {};
   let allowOrigin = "";
-  if (!allowedRaw || allowedRaw === "*") {
-    allowOrigin = origin === "null" ? "*" : origin;
+  if (allowedRaw === "*") {
+    allowOrigin = "*";
   } else {
     const allowed = new Set(allowedRaw.split(",").map((s) => s.trim()).filter(Boolean));
-    if (allowed.has(origin) || allowed.has("*")) {
+    if (allowed.has(origin)) {
       allowOrigin = origin;
     }
   }
@@ -187,8 +202,8 @@ function buildCorsHeaders(request: Request, env: Env): Record<string, string> {
   return {
     "Access-Control-Allow-Origin": allowOrigin,
     "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-    "Access-Control-Allow-Headers": "Authorization, Content-Type, If-None-Match, X-D1-Bookmark",
-    "Access-Control-Expose-Headers": "ETag, X-D1-Bookmark",
+    "Access-Control-Allow-Headers": "Authorization, Content-Type, If-None-Match, X-D1-Bookmark, X-Request-Id",
+    "Access-Control-Expose-Headers": "ETag, X-D1-Bookmark, X-Request-Id",
     "Access-Control-Max-Age": "600",
     Vary: "Origin",
   };
@@ -460,8 +475,8 @@ async function sendGeminiAlert(
     console.warn("sendGeminiAlert skipped: ALERT_WEBHOOK_URL or ALERT_WEBHOOK_SECRET missing");
     return;
   }
-  if (!env.ALERT_WEBHOOK_URL.startsWith("https://")) {
-    console.error("sendGeminiAlert rejected: ALERT_WEBHOOK_URL must use https://");
+  if (!isValidHttpsUrl(env.ALERT_WEBHOOK_URL)) {
+    console.error("sendGeminiAlert rejected: ALERT_WEBHOOK_URL must be a valid https:// URL without credentials");
     return;
   }
   const cleanTitle = sanitizeUntrusted(eventTitle, 80);
@@ -488,8 +503,8 @@ async function sendGeminiAlert(
   if (jobIdRaw && isSafeId(jobIdRaw)) {
     safeDetails.retry_cmd = `aihub retry ${jobIdRaw}`;
     safeDetails.watch_cmd = `aihub watch ${jobIdRaw}`;
-    if (env.DASHBOARD_URL && env.DASHBOARD_URL.startsWith("https://")) {
-      safeDetails.dashboard_url = `${env.DASHBOARD_URL.replace(/\/+$/, "")}#job=${encodeURIComponent(jobIdRaw)}`;
+    if (isValidHttpsUrl(env.DASHBOARD_URL)) {
+      safeDetails.dashboard_url = `${env.DASHBOARD_URL!.replace(/\/+$/, "")}#job=${encodeURIComponent(jobIdRaw)}`;
     }
   }
   const payload = JSON.stringify({
@@ -685,15 +700,22 @@ function csvCell(val: unknown): string {
 
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+    const rawReqId = (request.headers.get("X-Request-Id") || "").trim();
+    const reqId = rawReqId && isSafeId(rawReqId) ? rawReqId : crypto.randomUUID();
+    const attachReqId = (resp: Response): Response => {
+      const headers = new Headers(resp.headers);
+      headers.set("X-Request-Id", reqId);
+      return new Response(resp.body, { status: resp.status, statusText: resp.statusText, headers });
+    };
     if (request.method === "OPTIONS") {
-      return new Response(null, { status: 204, headers: { ...SECURITY_HEADERS, ...buildCorsHeaders(request, env) } });
+      return new Response(null, { status: 204, headers: { ...SECURITY_HEADERS, ...buildCorsHeaders(request, env), "X-Request-Id": reqId } });
     }
     try {
       const resp = await this.handleFetch(request, env, ctx);
-      return withCors(resp, request, env);
+      return attachReqId(withCors(resp, request, env));
     } catch (err) {
-      console.error("Unhandled worker error:", err instanceof Error ? err.name : "unknown");
-      return withCors(json({ error: "Internal server error" }, 500), request, env);
+      console.error(`Unhandled worker error [req_id=${reqId}]:`, err instanceof Error ? err.name : "unknown");
+      return attachReqId(withCors(json({ error: "Internal server error", request_id: reqId }, 500), request, env));
     }
   },
 
@@ -836,7 +858,7 @@ export default {
       const taskTypeRes = resolveJobTag(body.task_type, config.task_type, "sft_lora", "task_type");
       if (!taskTypeRes.ok) return taskTypeRes.response;
 
-      const jobEngine = engineRes.value;
+      const jobEngine = normalizeEngineTag(engineRes.value);
       const jobModality = modalityRes.value;
       const jobTaskType = taskTypeRes.value;
 
@@ -1067,7 +1089,7 @@ export default {
              LEFT JOIN jobs p ON j.parent_job_id = p.job_id
              WHERE j.status IN ('queued', 'preempted')
                AND (? IS NULL OR j.job_id = ?)
-               AND (? IS NULL OR COALESCE(NULLIF(j.engine, ''), CASE WHEN json_valid(j.config_json) THEN json_extract(j.config_json, '$.engine') END, 'qlora') = ?)
+               AND (? IS NULL OR CASE COALESCE(NULLIF(j.engine, ''), CASE WHEN json_valid(j.config_json) THEN json_extract(j.config_json, '$.engine') END, 'qlora') WHEN 'llm' THEN 'qlora' ELSE COALESCE(NULLIF(j.engine, ''), CASE WHEN json_valid(j.config_json) THEN json_extract(j.config_json, '$.engine') END, 'qlora') END = ?)
                AND (j.target_backend = ? OR (j.status = 'preempted' AND j.fallback_backend = ?))
                AND (j.parent_job_id IS NULL OR p.status = 'completed')
                AND NOT EXISTS (
@@ -1105,8 +1127,8 @@ export default {
           workerId,
           requestedJobId,
           requestedJobId,
-          requestedEngine,
-          requestedEngine,
+          requestedEngine ? normalizeEngineTag(requestedEngine) : null,
+          requestedEngine ? normalizeEngineTag(requestedEngine) : null,
           backend,
           backend,
           backend
@@ -1968,10 +1990,12 @@ export default {
         where.push(`j.status = 'completed'`);
       }
       if (project) {
+        if (!isSafeId(project)) return json({ error: "Invalid project" }, 400);
         where.push(`j.project = ?`);
         binds.push(project);
       }
       if (studyId) {
+        if (!isSafeId(studyId)) return json({ error: "Invalid study_id" }, 400);
         where.push(`j.study_id = ?`);
         binds.push(studyId);
       }
@@ -2132,9 +2156,6 @@ export default {
     }
 
     if (request.method === "POST" && path === "/admin/quotas") {
-      const parsed = await readJsonObject(request);
-      if (!parsed.ok) return parsed.response;
-      const body = parsed.data;
       const backend = typeof body.backend === "string" ? body.backend.trim() : "";
       if (!backend || !VALID_BACKENDS.has(backend)) {
         return json({ error: "Invalid or unsupported backend" }, 400);
@@ -2173,6 +2194,9 @@ export default {
 
     if (request.method === "GET" && path === "/events") {
       const jobId = (url.searchParams.get("job_id") || "").trim();
+      if (jobId && !isSafeId(jobId) && !/^quota:[a-z0-9_]{1,40}$/.test(jobId)) {
+        return json({ error: "Invalid job_id" }, 400);
+      }
       const rawLimit = Number(url.searchParams.get("limit") || "50");
       const limit = Number.isFinite(rawLimit) ? Math.min(100, Math.max(1, Math.trunc(rawLimit))) : 50;
       const cursor = (url.searchParams.get("cursor") || "").trim();
@@ -2360,7 +2384,9 @@ export default {
         `SELECT job_id, running_backend,
                 MAX(60, unixepoch() - COALESCE(last_heartbeat_at, started_at, updated_at)) AS est_sec
          FROM jobs
-         WHERE status = 'running' AND COALESCE(last_heartbeat_at, updated_at) < unixepoch() - 300`
+         WHERE status = 'running'
+           AND ((last_heartbeat_at IS NOT NULL AND last_heartbeat_at < unixepoch() - 300)
+                OR (last_heartbeat_at IS NULL AND updated_at < unixepoch() - 300))`
       ).all<{ job_id: string; running_backend: string | null; est_sec: number }>();
       const preMap = new Map<string, { backend: string | null; estSec: number }>();
       for (const row of preReap.results ?? []) {
@@ -2383,7 +2409,9 @@ export default {
                    worker_instance_id = NULL,
                    last_error = 'heartbeat_timeout_reaped',
                    updated_at = unixepoch()
-               WHERE job_id = ? AND status = 'running' AND COALESCE(last_heartbeat_at, updated_at) < unixepoch() - 300
+               WHERE job_id = ? AND status = 'running'
+                 AND ((last_heartbeat_at IS NOT NULL AND last_heartbeat_at < unixepoch() - 300)
+                      OR (last_heartbeat_at IS NULL AND updated_at < unixepoch() - 300))
                RETURNING job_id, status`
             ).bind(jid)
           );
@@ -2411,10 +2439,12 @@ export default {
       logErr("scheduled zombie reap failed:", err);
     }
 
-    try {
-      await cascadeFailedDependencies(env.DB);
-    } catch (err) {
-      logErr("scheduled DAG cascade failed:", err);
+    if (zombieResults.some((z) => z.status === "failed")) {
+      try {
+        await cascadeFailedDependencies(env.DB);
+      } catch (err) {
+        logErr("scheduled DAG cascade failed:", err);
+      }
     }
 
     try {
@@ -2520,6 +2550,7 @@ export default {
               ? `ZOMBIE FATAL ${fatalZombies[0].job_id}`
               : `ZOMBIE FATAL (${fatalZombies.length} jobs)`;
           await sendGeminiAlert(env, title, {
+            ...(fatalZombies.length === 1 ? { job_id: fatalZombies[0].job_id } : {}),
             count: fatalZombies.length,
             job_ids: fatalZombies.slice(0, 20).map((z) => z.job_id),
             truncated: fatalZombies.length > 20,

@@ -244,9 +244,22 @@
     return { u, t };
   }
 
+  function isAllowedHubUrl(raw) {
+    try {
+      const parsed = new URL(raw);
+      if (parsed.username || parsed.password) return false;
+      if (parsed.protocol === "https:") return true;
+      if (parsed.protocol === "http:" && ["127.0.0.1", "localhost", "[::1]"].includes(parsed.hostname)) return true;
+      return false;
+    } catch {
+      return false;
+    }
+  }
+
   async function api(path, opts = {}) {
     const { u, t } = creds();
     if (!u) throw new Error("Set Control Plane URL first");
+    if (!isAllowedHubUrl(u)) throw new Error("Control Plane URL must use https:// (or localhost)");
     const headers = Object.assign({ Accept: "application/json" }, opts.headers || {});
     if (t) headers.Authorization = "Bearer " + t;
     const res = await fetch(u + path, Object.assign({}, opts, { headers }));
@@ -255,7 +268,7 @@
       sessionStorage.removeItem("aihub_token");
       state.autoSec = 0;
       $("refreshSel").value = "0";
-      throw new Error(`Auth failed (${res.status}) ? check Admin Token`);
+      throw new Error(`Auth failed (${res.status}) · check Admin Token`);
     }
     const text = await res.text();
     const data = text ? JSON.parse(text) : {};
@@ -401,16 +414,16 @@
         api(`/jobs/${encodeURIComponent(jobId)}`, { signal: state.drawerController.signal }),
         api(`/events?job_id=${encodeURIComponent(jobId)}&limit=50`, { signal: state.drawerController.signal })
       ]);
-      const j = jobRes.data;
+      const j = (jobRes.data && jobRes.data.job) ? jobRes.data.job : (jobRes.data || {});
       const evs = evRes.data.events || [];
       const body = $("drawerBody");
       body.replaceChildren(
         el("div", { class: "row", style: "margin-bottom:8px" },
-          el("span", { class: `pill ${j.status}` }, String(j.status)),
-          el("span", { class: "muted" }, `stage=${j.stage} ? backend=${j.running_backend || j.target_backend}`)
+          el("span", { class: `pill ${j.status || "queued"}` }, String(j.status || "unknown")),
+          el("span", { class: "muted" }, `stage=${j.stage || "-"} · backend=${j.running_backend || j.target_backend || "-"}`)
         ),
         el("div", { class: "muted", style: "font-size:.82rem;margin-bottom:8px" },
-          `steps=${j.current_step ?? 0}/${j.max_steps ?? "-"} ? retries=${j.retry_count ?? 0} ? preempts=${j.preempt_count ?? 0}`
+          `steps=${j.current_step ?? 0}/${j.max_steps ?? "-"} · retries=${j.retry_count ?? 0} · preempts=${j.preempt_count ?? 0}`
         ),
         j.last_error ? el("pre", { style: "border-color:var(--err);color:var(--err)" }, String(j.last_error)) : null,
         el("h2", { style: "margin-top:12px" }, "Config JSON"),
@@ -444,8 +457,13 @@
       const ms = Math.round(performance.now() - t0);
       const ok = Boolean(hz.data.ok);
       $("healthDot").className = "dot " + (ok ? "ok" : "err");
-      const d1Txt = hz.data.d1_ok ? ` ? D1 ${hz.data.d1_latency_ms}ms` : "";
-      $("healthText").textContent = `${ok ? "Healthy" : "Degraded"} ? ${ms}ms${d1Txt}`;
+      const d1Txt = hz.data.d1_ok ? ` · D1 ${hz.data.d1_latency_ms}ms` : "";
+      $("healthText").textContent = `${ok ? "Healthy" : "Degraded"} · ${ms}ms${d1Txt}`;
+      if (!t) {
+        $("syncText").textContent = "Enter Admin Token to load jobs";
+        state.inFlight = false;
+        return;
+      }
 
       const [stRes, evRes] = await Promise.all([
         api("/status", { signal: state.controller.signal, headers: state.statusEtag ? { "If-None-Match": state.statusEtag } : {} }),
@@ -459,7 +477,11 @@
         state.jobs = Array.from(merged.values());
         state.counts = stRes.data.counts || state.counts;
         state.quotas = stRes.data.quotas || [];
+        state.blocked = stRes.data.blocked_jobs || [];
         renderKpis(); renderJobs(); renderQuotas();
+        if (state.blocked.length > 0) {
+          toast(`${state.blocked.length} job(s) blocked by failed parent dependencies`, "err");
+        }
       }
       if (!evRes.notModified && evRes.data) {
         state.eventsEtag = evRes.etag;
@@ -503,7 +525,7 @@
     const estUsd = ((RATES[backend] || 0) * sec).toFixed(3);
     const valid = idOk && jsonOk && Boolean($("fProject").value.trim());
     $("btnSubmitJob").disabled = !valid;
-    $("dryRunPreview").textContent = `Dry-run: ID ${idOk ? "OK" : "invalid"} ? JSON ${jsonOk ? "OK" : "invalid"} ? Est. cost $${estUsd}`;
+    $("dryRunPreview").textContent = `Dry-run: ID ${idOk ? "OK" : "invalid"} · JSON ${jsonOk ? "OK" : "invalid"} · Est. cost $${estUsd}`;
   }
 
   // Event wiring

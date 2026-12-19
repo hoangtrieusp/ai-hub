@@ -1115,7 +1115,7 @@ def run_qlora_worker(backend: str = "local_4060", max_wall_seconds: int = 34200,
         "eval_fn": trainer.eval_val,
         "job_id": job_id,
         "max_wall_seconds": max_wall_seconds,
-        "engine": "llm",
+        "engine": "qlora",
     }
     sig_params = inspect.signature(run_resilient_job).parameters
     if "dataset_sha256_fn" in sig_params:

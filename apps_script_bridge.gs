@@ -129,7 +129,7 @@ function extractEmail_(fromHeader) {
 }
 
 function isCriticalAlert_(subject) {
-  return /^(\[AI-HUB(?:-NOTIFY)?\]\s*)+(ZOMBIE\s+)?FATAL\b/i.test(String(subject || "").trim());
+  return /^(?:\[AI-HUB(?:-NOTIFY)?\]\s*)+\[?(?:ZOMBIE\s+)?FATAL\]?\b/i.test(String(subject || "").trim());
 }
 
 function canSendEmail_(isCritical) {
@@ -146,7 +146,7 @@ function canSendEmail_(isCritical) {
     return true;
   } catch (e) {
     console.warn("canSendEmail_ quota check failed (isCritical=" + isCritical + "): " + e);
-    return true;
+    return Boolean(isCritical);
   }
 }
 
@@ -289,39 +289,40 @@ function doPost(e) {
     rawSubject = "Notification";
   }
   var subject = rawSubject.indexOf("[AI-HUB-NOTIFY]") === 0 ? rawSubject : "[AI-HUB-NOTIFY] " + rawSubject;
-  var isCritical = isCriticalAlert_(subject);
+  var dataSeverity = (payload.data && typeof payload.data === "object") ? String(payload.data.severity || "").toUpperCase() : "";
+  var isCritical = isCriticalAlert_(subject) || dataSeverity === "FATAL";
   if (!canSendEmail_(isCritical)) {
     return ContentService.createTextOutput("Quota Reserved");
   }
 
-  // Apply a separate 10/10m rate-limit cap to FATAL alerts so alert storms cannot drain daily Gmail quota.
-  if (!isCritical) {
-    var rlLock = LockService.getScriptLock();
-    var rlKey = (isFatal ? "notify_fatal_rl_" : "notify_rl_") + Math.floor(Date.now() / 600000);
-    var cache = CacheService.getScriptCache();
-    var gotRl = false;
-    try {
-      gotRl = rlLock.tryLock(3000);
-    } catch (lockErr) {
-      console.error("doPost rate-limit lock error: " + lockErr);
-      return ContentService.createTextOutput("Busy - Retry");
-    }
-    if (!gotRl) {
-      console.warn("doPost rate-limit lock busy for key=" + rlKey);
-      return ContentService.createTextOutput("Busy - Retry");
-    }
-    try {
-      var count = parseInt(cache.get(rlKey) || "0", 10);
-      if (count >= 20) return ContentService.createTextOutput("Rate Limited");
-      cache.put(rlKey, String(count + 1), 660);
-    } catch (cacheErr) {
-      console.warn("doPost rate-limit cache error (key=" + rlKey + "): " + cacheErr);
-    } finally {
-      rlLock.releaseLock();
-    }
+  // Rate-limit both tiers (10/10m for FATAL, 20/10m for non-critical) so alert storms cannot drain daily Gmail quota.
+  var rlCap = isCritical ? 10 : 20;
+  var rlLock = LockService.getScriptLock();
+  var rlKey = (isCritical ? "notify_fatal_rl_" : "notify_rl_") + Math.floor(Date.now() / 600000);
+  var cache = CacheService.getScriptCache();
+  var gotRl = false;
+  try {
+    gotRl = rlLock.tryLock(3000);
+  } catch (lockErr) {
+    console.error("doPost rate-limit lock error: " + lockErr);
+    return ContentService.createTextOutput("Busy - Retry");
+  }
+  if (!gotRl) {
+    console.warn("doPost rate-limit lock busy for key=" + rlKey);
+    return ContentService.createTextOutput("Busy - Retry");
+  }
+  try {
+    var count = parseInt(cache.get(rlKey) || "0", 10);
+    if (count >= rlCap) return ContentService.createTextOutput("Rate Limited");
+    cache.put(rlKey, String(count + 1), 660);
+  } catch (cacheErr) {
+    console.warn("doPost rate-limit cache error (key=" + rlKey + "): " + cacheErr);
+  } finally {
+    rlLock.releaseLock();
   }
 
-  var rawBody = JSON.stringify(payload.data || {}, null, 2);
+  var tsHeader = payload.timestamp ? ("Timestamp: " + String(payload.timestamp).slice(0, 64) + "\n\n") : "";
+  var rawBody = tsHeader + JSON.stringify(payload.data || {}, null, 2);
   var body = (rawBody.length > 8000 ? rawBody.slice(0, 8000) + "\n...[truncated]" : rawBody)
     .replace(/\[AI-HUB-CMD\]/g, "[AI-HUB-CMD-ESCAPED]");
   try {

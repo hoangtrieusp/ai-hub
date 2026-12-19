@@ -14,9 +14,14 @@ import argparse
 import json
 import os
 import sys
+from pathlib import Path
 from typing import Any, Iterable
 
-from cli import hub_request, redact_secrets
+_REPO_ROOT = str(Path(__file__).resolve().parent.parent)
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+
+from cli import hub_request, is_valid_hub_url, redact_secrets
 
 _TERMINAL_CLEANUP_STATUSES = frozenset({"failed", "cancelled", "pruned"})
 _MANAGED_PREFIXES = ("ckpts/", "vision_bundles/")
@@ -61,7 +66,8 @@ def fetch_active_job_ids(hub_url: str, admin_token: str) -> tuple[set[str], bool
             st = str(job.get("status") or "")
             if jid and st not in _TERMINAL_CLEANUP_STATUSES:
                 active_ids.add(jid)
-    return active_ids, bool(status_data.get("truncated", False))
+    # Fallback to /status only returns a bounded window; mark truncated=True so --apply refuses to delete.
+    return active_ids, True
 
 
 def delete_hf_paths_batch(repo_id: str, paths: list[str], token: str, repo_type: str = "model") -> int:
@@ -100,6 +106,9 @@ def main(argv: list[str] | None = None) -> int:
 
     if not args.hub_url or not args.admin_token:
         print("[gc] ERROR: AI_HUB_URL and AI_HUB_ADMIN_TOKEN are required", file=sys.stderr)
+        return 1
+    if not is_valid_hub_url(args.hub_url):
+        print("[gc] ERROR: AI_HUB_URL must use https:// (or loopback)", file=sys.stderr)
         return 1
     if not args.hf_repo or not args.hf_token:
         print("[gc] ERROR: HF_CKPT_REPO and HF_TOKEN are required", file=sys.stderr)

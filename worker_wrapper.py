@@ -663,8 +663,18 @@ def run_resilient_job(
     def _handle_signal(signum: int, _frame: Any) -> None:
         sig_reason[0] = f"signal_{signum}"
         sig_flag[0] = True
+        prev = prev_sigterm if signum == signal.SIGTERM else (prev_sigint if signum == signal.SIGINT else prev_sigbreak)
+        if callable(prev):
+            try:
+                prev(signum, _frame)
+            except Exception:
+                pass
 
     def _is_signaled() -> bool:
+        if os.environ.get("AI_HUB_PREEMPT_REQUESTED") == "1":
+            if not sig_reason[0]:
+                sig_reason[0] = "env_preempt_requested"
+            sig_flag[0] = True
         if sig_flag[0]:
             if not sig_event.is_set():
                 sig_event.set()
