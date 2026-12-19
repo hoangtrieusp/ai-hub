@@ -168,8 +168,9 @@ def test_worker_admin_quotas_events_dashboard_and_docker_security():
     assert 'path === "/admin/quotas"' in worker_ts
     assert 'path === "/events"' in worker_ts
     assert "recordJobEvent" in worker_ts
-    assert "DISCORD_WEBHOOK_URL" in worker_ts
-    assert "TELEGRAM_BOT_TOKEN" in worker_ts
+    assert "DISCORD_WEBHOOK_URL" not in worker_ts
+    assert "TELEGRAM_BOT_TOKEN" not in worker_ts
+    assert "ALERT_WEBHOOK_URL" in worker_ts
 
     dashboard_html = (ROOT / "dashboard" / "index.html").read_text(encoding="utf-8")
     assert "sessionStorage" in dashboard_html

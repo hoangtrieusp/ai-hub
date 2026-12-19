@@ -1,105 +1,606 @@
+<!DOCTYPE html>
 <!-- SPDX-FileCopyrightText: 2026 Hoàng Triều <https://github.com/hoangtrieusp> -->
 <!-- SPDX-License-Identifier: Apache-2.0 -->
-<!doctype html>
 <html lang="en">
 <head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>ai-hub Control Plane Dashboard</title>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src https: http://127.0.0.1:* http://localhost:*; object-src 'none'; base-uri 'none'">
+  <title>ai-hub Control Plane Monitor</title>
   <style>
-    :root { --bg:#0f172a; --card:#1e293b; --muted:#94a3b8; --text:#f8fafc; --acc:#38bdf8; }
-    * { box-sizing:border-box; }
-    body { margin:0; font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif; background:var(--bg); color:var(--text); padding:20px; }
-    h1,h2 { margin:0 0 12px; font-weight:600; }
-    .bar { display:flex; flex-wrap:wrap; gap:8px; margin-bottom:16px; align-items:center; }
-    input,button { padding:8px 12px; border-radius:8px; border:1px solid #334155; background:#0b1220; color:var(--text); }
-    button { background:#0284c7; border-color:#0284c7; cursor:pointer; font-weight:600; }
-    button.danger { background:#b91c1c; border-color:#b91c1c; padding:4px 8px; font-size:12px; }
-    button.sec { background:#334155; border-color:#475569; padding:4px 8px; font-size:12px; }
-    .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(320px,1fr)); gap:16px; }
-    .card { background:var(--card); border-radius:12px; padding:16px; border:1px solid #334155; }
-    table { width:100%; border-collapse:collapse; font-size:13px; }
-    th,td { text-align:left; padding:8px 6px; border-bottom:1px solid #334155; }
-    .pill { display:inline-block; padding:2px 8px; border-radius:999px; font-size:11px; font-weight:600; }
-    .running,.completed { background:#14532d; color:#86efac; }
-    .queued,.preempted { background:#78350f; color:#fde68a; }
-    .failed,.cancelled { background:#7f1d1d; color:#fca5a5; }
-    .quota-bar { height:8px; background:#0f172a; border-radius:4px; overflow:hidden; margin-top:4px; }
-    .quota-fill { height:100%; background:var(--acc); }
-    .muted { color:var(--muted); font-size:12px; }
+    :root {
+      --bg:#0b1120; --surface:#111827; --card:#172133; --border:#263449;
+      --fg:#e5edf7; --muted:#94a3b8; --acc:#38bdf8; --ok:#22c55e; --warn:#f59e0b; --err:#ef4444; --purple:#a78bfa;
+      --shadow:0 12px 32px rgba(0,0,0,.35);
+    }
+    [data-theme="light"] {
+      --bg:#f1f5f9; --surface:#ffffff; --card:#ffffff; --border:#cbd5e1;
+      --fg:#0f172a; --muted:#475569; --acc:#0284c7; --ok:#16a34a; --warn:#d97706; --err:#dc2626; --purple:#7c3aed;
+      --shadow:0 8px 24px rgba(15,23,42,.08);
+    }
+    * { box-sizing: border-box; }
+    body { margin:0; font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif; background:var(--bg); color:var(--fg); padding:18px; line-height:1.45; }
+    .container { max-width:1360px; margin:0 auto; }
+    header { display:flex; flex-wrap:wrap; gap:10px; align-items:center; justify-content:space-between; margin-bottom:16px; }
+    .brand { display:flex; align-items:center; gap:10px; }
+    h1 { margin:0; font-size:1.25rem; letter-spacing:-.01em; }
+    h2 { margin:0 0 10px; font-size:.95rem; color:var(--muted); text-transform:uppercase; letter-spacing:.05em; }
+    .row { display:flex; gap:8px; flex-wrap:wrap; align-items:center; }
+    input, select, textarea, button {
+      background:var(--surface); color:var(--fg); border:1px solid var(--border);
+      border-radius:8px; padding:7px 10px; font-size:.86rem; font-family:inherit;
+    }
+    input:focus, select:focus, textarea:focus { outline:2px solid var(--acc); outline-offset:1px; }
+    button { cursor:pointer; font-weight:500; transition:opacity .15s, border-color .15s; }
+    button:hover:not(:disabled) { border-color:var(--acc); }
+    button:disabled { opacity:.5; cursor:not-allowed; }
+    button.primary { background:var(--acc); color:#04121f; border-color:transparent; font-weight:600; }
+    button.danger { border-color:rgba(239,68,68,.45); color:var(--err); }
+    button.sm { padding:4px 8px; font-size:.76rem; border-radius:6px; }
+    .card { background:var(--card); border:1px solid var(--border); border-radius:12px; padding:14px; box-shadow:var(--shadow); }
+    .kpis { display:grid; grid-template-columns:repeat(auto-fit,minmax(145px,1fr)); gap:10px; margin-bottom:14px; }
+    .kpi { background:var(--card); border:1px solid var(--border); border-radius:10px; padding:12px 14px; cursor:pointer; transition:border-color .15s, transform .1s; }
+    .kpi:hover { border-color:var(--acc); transform:translateY(-1px); }
+    .kpi.active { border-color:var(--acc); box-shadow:0 0 0 1px var(--acc); }
+    .kpi-label { font-size:.74rem; text-transform:uppercase; color:var(--muted); letter-spacing:.05em; }
+    .kpi-val { font-size:1.55rem; font-weight:700; margin-top:2px; }
+    .main-grid { display:grid; grid-template-columns:minmax(0,2.2fr) minmax(290px,1fr); gap:14px; }
+    @media (max-width:960px) { .main-grid { grid-template-columns:1fr; } }
+    .badge { display:inline-flex; align-items:center; gap:6px; padding:4px 10px; border-radius:999px; font-size:.78rem; font-weight:600; border:1px solid var(--border); background:var(--surface); }
+    .dot { width:8px; height:8px; border-radius:50%; background:var(--muted); }
+    .dot.ok { background:var(--ok); } .dot.warn { background:var(--warn); } .dot.err { background:var(--err); }
+    .pill { display:inline-block; padding:2px 8px; border-radius:999px; font-size:.73rem; font-weight:600; text-transform:lowercase; }
+    .pill.queued { background:rgba(56,189,248,.16); color:var(--acc); }
+    .pill.running { background:rgba(245,158,11,.18); color:var(--warn); }
+    .pill.completed { background:rgba(34,197,94,.18); color:var(--ok); }
+    .pill.failed, .pill.cancelled { background:rgba(239,68,68,.18); color:var(--err); }
+    .pill.paused, .pill.preempted, .pill.pruned { background:rgba(167,139,250,.18); color:var(--purple); }
+    .filters { display:flex; flex-wrap:wrap; gap:6px; margin-bottom:10px; align-items:center; }
+    .chip { padding:4px 10px; border-radius:999px; font-size:.77rem; background:var(--surface); border:1px solid var(--border); color:var(--muted); cursor:pointer; }
+    .chip.active { background:rgba(56,189,248,.18); color:var(--acc); border-color:var(--acc); }
+    .table-wrap { overflow-x:auto; }
+    table { width:100%; border-collapse:collapse; font-size:.84rem; }
+    th, td { text-align:left; padding:8px 6px; border-bottom:1px solid var(--border); vertical-align:middle; }
+    th { color:var(--muted); font-weight:600; font-size:.76rem; text-transform:uppercase; }
+    tbody tr { cursor:pointer; }
+    tbody tr:hover { background:rgba(56,189,248,.06); }
+    .bar { height:8px; background:var(--surface); border:1px solid var(--border); border-radius:999px; overflow:hidden; margin:4px 0 10px; }
+    .bar-fill { height:100%; background:var(--ok); transition:width .25s; }
+    .bar-fill.warn { background:var(--warn); }
+    .bar-fill.crit { background:var(--err); }
+    .event-item { font-size:.8rem; padding:6px 0; border-bottom:1px dashed var(--border); }
+    .muted { color:var(--muted); }
+    .mono { font-family:ui-monospace,SFMono-Regular,Consolas,monospace; }
+    dialog { background:var(--card); color:var(--fg); border:1px solid var(--border); border-radius:12px; padding:18px; width:min(540px,94vw); box-shadow:var(--shadow); }
+    dialog::backdrop { background:rgba(2,6,23,.65); backdrop-filter:blur(2px); }
+    .form-grid { display:grid; grid-template-columns:1fr 1fr; gap:10px; }
+    @media (max-width:560px) { .form-grid { grid-template-columns:1fr; } }
+    .field { display:flex; flex-direction:column; gap:4px; font-size:.8rem; }
+    .field.full { grid-column:1 / -1; }
+    .drawer { position:fixed; top:0; right:0; width:min(480px,95vw); height:100vh; background:var(--card); border-left:1px solid var(--border); padding:18px; overflow-y:auto; transform:translateX(100%); transition:transform .2s ease; z-index:40; box-shadow:var(--shadow); }
+    .drawer.open { transform:translateX(0); }
+    pre { background:var(--surface); border:1px solid var(--border); border-radius:8px; padding:10px; overflow-x:auto; font-size:.78rem; margin:6px 0; }
+    .toasts { position:fixed; bottom:16px; right:16px; display:flex; flex-direction:column; gap:8px; z-index:60; max-width:360px; }
+    .toast { background:var(--surface); border:1px solid var(--border); border-left:4px solid var(--acc); border-radius:8px; padding:10px 12px; font-size:.84rem; box-shadow:var(--shadow); }
+    .toast.ok { border-left-color:var(--ok); } .toast.err { border-left-color:var(--err); } .toast.warn { border-left-color:var(--warn); }
+    .kbd { font-size:.72rem; padding:1px 5px; border:1px solid var(--border); border-radius:4px; color:var(--muted); }
   </style>
 </head>
 <body>
-  <h1>ai-hub Live Monitor</h1>
-  <div class="bar">
-    <input id="hubUrl" size="44" placeholder="https://ai-hub-control-plane....workers.dev" />
-    <input id="adminToken" type="password" size="28" placeholder="AI_HUB_ADMIN_TOKEN (session only)" />
-    <button onclick="saveAndRefresh()">Connect &amp; Refresh</button>
-    <span id="healthBadge" class="muted">Not connected</span>
+<div class="container">
+  <header>
+    <div class="brand">
+      <h1>ai-hub Monitor</h1>
+      <span id="healthBadge" class="badge"><span id="healthDot" class="dot"></span><span id="healthText">Disconnected</span></span>
+      <span id="syncText" class="muted" style="font-size:.78rem"></span>
+    </div>
+    <div class="row">
+      <input id="hubUrl" type="url" placeholder="https://ai-hub-control-plane....workers.dev" size="34" aria-label="Control Plane URL">
+      <input id="adminToken" type="password" placeholder="Admin Bearer Token" size="18" aria-label="Admin Bearer Token">
+      <select id="refreshSel" aria-label="Auto refresh interval">
+        <option value="0">Auto: Off</option>
+        <option value="5">Auto: 5s</option>
+        <option value="10" selected>Auto: 10s</option>
+        <option value="30">Auto: 30s</option>
+      </select>
+      <button id="btnRefresh" class="primary" type="button">Refresh</button>
+      <button id="btnNewJob" type="button">+ New Job</button>
+      <button id="btnTheme" type="button" title="Toggle Dark/Light theme">Theme</button>
+    </div>
+  </header>
+
+  <section id="kpiStrip" class="kpis" aria-label="Job KPIs"></section>
+
+  <div class="main-grid">
+    <section class="card">
+      <div class="row" style="justify-content:space-between;margin-bottom:8px">
+        <h2 style="margin:0">Jobs</h2>
+        <span class="muted" style="font-size:.75rem">Shortcuts: <span class="kbd">/</span> search <span class="kbd">r</span> refresh <span class="kbd">n</span> new <span class="kbd">Esc</span> close</span>
+      </div>
+      <div class="filters">
+        <input id="searchInput" type="search" placeholder="Filter by job_id, project, stage, backend..." style="flex:1;min-width:190px">
+        <div id="statusChips" class="row"></div>
+        <select id="backendFilter" aria-label="Filter by backend"><option value="">All Backends</option></select>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Job ID</th><th>Stage</th><th>Status</th><th>Backend</th><th>Progress</th><th>Metric</th><th>Actions</th></tr></thead>
+          <tbody id="jobsBody"><tr><td colspan="7" class="muted">Enter Control Plane URL + Token and click Refresh.</td></tr></tbody>
+        </table>
+      </div>
+    </section>
+
+    <div style="display:flex;flex-direction:column;gap:14px">
+      <section class="card">
+        <h2>Backend Quotas</h2>
+        <div id="quotasBox" class="muted">Not connected.</div>
+      </section>
+      <section class="card">
+        <h2>Recent Audit Events</h2>
+        <div id="eventsBox" class="muted">Not connected.</div>
+      </section>
+    </div>
   </div>
-  <div class="grid">
-    <div class="card"><h2>Backend Quotas</h2><div id="quotasBox" class="muted">No data</div></div>
-    <div class="card"><h2>Audit Events (Latest)</h2><div id="eventsBox" class="muted">No data</div></div>
+</div>
+
+<aside id="detailDrawer" class="drawer" aria-label="Job details">
+  <div class="row" style="justify-content:space-between;margin-bottom:10px">
+    <h2 id="drawerTitle" style="margin:0">Job Detail</h2>
+    <button id="btnCloseDrawer" class="sm" type="button">Close</button>
   </div>
-  <div class="card" style="margin-top:16px;">
-    <h2>Jobs</h2>
-    <table>
-      <thead><tr><th>Job ID</th><th>Status</th><th>Engine</th><th>Backend</th><th>Step</th><th>Actions</th></tr></thead>
-      <tbody id="jobsBody"><tr><td colspan="6" class="muted">Connect to load jobs</td></tr></tbody>
-    </table>
+  <div id="drawerBody" class="muted">Select a job row to inspect.</div>
+</aside>
+
+<dialog id="submitModal">
+  <form id="submitForm" method="dialog">
+    <div class="row" style="justify-content:space-between;margin-bottom:12px">
+      <h2 style="margin:0">Submit New Job</h2>
+      <button id="btnCloseModal" class="sm" type="button">Close</button>
+    </div>
+    <div class="form-grid">
+      <label class="field">Job ID<input id="fJobId" required pattern="[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}" placeholder="exp-sft-001"></label>
+      <label class="field">Project<input id="fProject" required placeholder="my-project"></label>
+      <label class="field">Stage
+        <select id="fStage"><option value="train">train</option><option value="eval">eval</option><option value="proxy_search">proxy_search</option><option value="data_prep">data_prep</option></select>
+      </label>
+      <label class="field">Target Backend
+        <select id="fBackend"><option value="kaggle_t4">kaggle_t4 (free)</option><option value="colab_t4">colab_t4 (free)</option><option value="local_4060">local_4060 (free)</option><option value="modal_l4">modal_l4</option><option value="modal_a100">modal_a100</option></select>
+      </label>
+      <label class="field">Max Steps<input id="fMaxSteps" type="number" min="1" value="100"></label>
+      <label class="field">Est. Duration (sec)<input id="fEstSec" type="number" min="60" value="1800"></label>
+      <label class="field full">Config JSON<textarea id="fConfig" rows="4">{"engine":"qlora","task_type":"sft_lora"}</textarea></label>
+    </div>
+    <div id="dryRunPreview" class="muted" style="font-size:.8rem;margin:10px 0"></div>
+    <div class="row" style="justify-content:flex-end">
+      <button id="btnSubmitJob" class="primary" type="submit">Submit Job</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="confirmModal">
+  <h2 id="confirmTitle" style="margin-bottom:8px">Confirm Action</h2>
+  <p id="confirmMsg" style="margin:0 0 14px;font-size:.9rem"></p>
+  <div class="row" style="justify-content:flex-end">
+    <button id="btnConfirmCancel" type="button">Cancel</button>
+    <button id="btnConfirmOk" class="primary" type="button">Confirm</button>
   </div>
-  <script>
-    const hubInput = document.getElementById("hubUrl");
-    const tokInput = document.getElementById("adminToken");
-    hubInput.value = sessionStorage.getItem("aihub_url") || "";
-    tokInput.value = sessionStorage.getItem("aihub_token") || "";
-    const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[c]));
-    async function api(path, opts = {}) {
-      const base = hubInput.value.trim().replace(/\/+$/, "");
-      const tok = tokInput.value.trim();
-      const headers = Object.assign({ "Accept": "application/json" }, opts.headers || {});
-      if (tok) headers["Authorization"] = "Bearer " + tok;
-      const res = await fetch(base + path, Object.assign({}, opts, { headers }));
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(data.error || ("HTTP " + res.status));
-      return data;
+</dialog>
+
+<div id="toasts" class="toasts" aria-live="polite"></div>
+
+<script>
+(() => {
+  const RATES = { local_4060:0, kaggle_t4:0, colab_t4:0, modal_l4:0.000222, modal_a100:0.000694 };
+  const SAFE_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
+  const state = {
+    jobs: [], counts: { queued:0, running:0, completed:0, failed:0, paused:0, cancelled:0, preempted:0 },
+    quotas: [], events: [], statusFilter: "all", backendFilter: "", search: "",
+    autoSec: Number(localStorage.getItem("aihub_auto_sec") ?? "10"),
+    countdown: 0, inFlight: false, controller: null, drawerController: null,
+    statusEtag: null, eventsEtag: null, pendingConfirm: null
+  };
+
+  const $ = (id) => document.getElementById(id);
+  function el(tag, attrs, ...children) {
+    const node = document.createElement(tag);
+    if (attrs) {
+      for (const [k, v] of Object.entries(attrs)) {
+        if (k === "class") node.className = v;
+        else if (k === "dataset") Object.assign(node.dataset, v);
+        else if (k.startsWith("aria-")) node.setAttribute(k, String(v));
+        else if (v !== null && v !== undefined) node.setAttribute(k, String(v));
+      }
     }
-    async function sendCmd(action, jobId) {
-      try {
-        await api("/command", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action, job_id: jobId }) });
-        await refresh();
-      } catch (e) { alert("Command failed: " + e.message); }
+    for (const ch of children) {
+      if (ch === null || ch === undefined) continue;
+      node.appendChild(typeof ch === "string" ? document.createTextNode(ch) : ch);
     }
-    async function refresh() {
-      const badge = document.getElementById("healthBadge");
-      try {
-        const h = await api("/healthz");
-        badge.textContent = h.ok ? "Healthy" : "Degraded";
-        const st = await api("/status");
-        const jobs = st.recent_jobs || st.runnable || [];
-        document.getElementById("jobsBody").innerHTML = jobs.length
-          ? jobs.map(j => `<tr><td><code>${esc(j.job_id)}</code></td><td><span class="pill ${esc(j.status)}">${esc(j.status)}</span></td><td>${esc(j.engine || "qlora")}</td><td>${esc(j.target_backend)}</td><td>${esc(j.current_step ?? 0)} / ${esc(j.max_steps ?? 0)}</td><td><button class="sec" onclick="sendCmd('retry','${esc(j.job_id)}')">Retry</button> <button class="danger" onclick="sendCmd('cancel','${esc(j.job_id)}')">Cancel</button></td></tr>`).join("")
-          : '<tr><td colspan="6" class="muted">No jobs</td></tr>';
-        const quotas = st.quotas || [];
-        document.getElementById("quotasBox").innerHTML = quotas.map(q => {
-          const lim = Number(q.monthly_limit_cents || 0), used = Number(q.used_cents || 0);
-          const pct = lim > 0 ? Math.min(100, Math.round((used / lim) * 100)) : 0;
-          return `<div style="margin-bottom:10px;"><div><strong>${esc(q.backend)}</strong> <span class="muted">used_sec=${esc(q.used_sec)} | cents=${used}/${lim}</span></div><div class="quota-bar"><div class="quota-fill" style="width:${pct}%"></div></div></div>`;
-        }).join("") || '<span class="muted">No quota rows</span>';
-        try {
-          const ev = await api("/events?limit=15");
-          const rows = ev.events || [];
-          document.getElementById("eventsBox").innerHTML = rows.length
-            ? rows.map(r => `<div class="muted"><code>${esc(r.job_id)}</code> — <strong>${esc(r.event_type)}</strong> (${esc(r.actor)})</div>`).join("")
-            : '<span class="muted">No events yet</span>';
-        } catch (_) {}
-      } catch (e) { badge.textContent = "Error: " + e.message; }
+    return node;
+  }
+
+  function toast(msg, kind = "info") {
+    const t = el("div", { class: `toast ${kind}` }, msg);
+    $("toasts").appendChild(t);
+    setTimeout(() => t.remove(), 4000);
+  }
+
+  function fmtDur(sec) {
+    const s = Math.max(0, Math.floor(Number(sec) || 0));
+    const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60);
+    return h > 0 ? `${h}h ${m}m` : `${m}m ${s % 60}s`;
+  }
+
+  function initTheme() {
+    const saved = localStorage.getItem("aihub_theme") || "dark";
+    document.documentElement.dataset.theme = saved;
+    $("btnTheme").textContent = saved === "dark" ? "Light" : "Dark";
+  }
+
+  function creds() {
+    const u = $("hubUrl").value.trim().replace(/\/+$/, "");
+    const t = $("adminToken").value.trim();
+    if (u) localStorage.setItem("aihub_url", u);
+    if (t) sessionStorage.setItem("aihub_token", t);
+    return { u, t };
+  }
+
+  async function api(path, opts = {}) {
+    const { u, t } = creds();
+    if (!u) throw new Error("Set Control Plane URL first");
+    const headers = Object.assign({ Accept: "application/json" }, opts.headers || {});
+    if (t) headers.Authorization = "Bearer " + t;
+    const res = await fetch(u + path, Object.assign({}, opts, { headers }));
+    if (res.status === 304) return { notModified: true, etag: res.headers.get("ETag") };
+    if (res.status === 401 || res.status === 403) {
+      sessionStorage.removeItem("aihub_token");
+      state.autoSec = 0;
+      $("refreshSel").value = "0";
+      throw new Error(`Auth failed (${res.status}) ? check Admin Token`);
     }
-    function saveAndRefresh() {
-      sessionStorage.setItem("aihub_url", hubInput.value.trim());
-      sessionStorage.setItem("aihub_token", tokInput.value.trim());
-      refresh();
+    const text = await res.text();
+    const data = text ? JSON.parse(text) : {};
+    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    return { data, etag: res.headers.get("ETag") };
+  }
+
+  function renderKpis() {
+    const box = $("kpiStrip");
+    box.replaceChildren();
+    const defs = [
+      ["all", "Total Active/Recent", state.jobs.length, "var(--fg)"],
+      ["queued", "Queued", state.counts.queued || 0, "var(--acc)"],
+      ["running", "Running", state.counts.running || 0, "var(--warn)"],
+      ["completed", "Succeeded", state.counts.completed || 0, "var(--ok)"],
+      ["failed", "Failed", state.counts.failed || 0, "var(--err)"],
+      ["paused", "Paused", state.counts.paused || 0, "var(--purple)"]
+    ];
+    for (const [key, label, val, color] of defs) {
+      const card = el("div", { class: "kpi" + (state.statusFilter === key ? " active" : ""), dataset: { status: key } },
+        el("div", { class: "kpi-label" }, label),
+        el("div", { class: "kpi-val", style: `color:${color}` }, String(val))
+      );
+      card.addEventListener("click", () => { state.statusFilter = key; renderKpis(); renderChips(); renderJobs(); });
+      box.appendChild(card);
     }
-  </script>
+  }
+
+  function renderChips() {
+    const box = $("statusChips");
+    box.replaceChildren();
+    for (const st of ["all", "queued", "running", "completed", "failed", "paused", "preempted"]) {
+      const c = el("button", { type: "button", class: "chip" + (state.statusFilter === st ? " active" : "") }, st);
+      c.addEventListener("click", () => { state.statusFilter = st; renderKpis(); renderChips(); renderJobs(); });
+      box.appendChild(c);
+    }
+  }
+
+  function renderJobs() {
+    const tbody = $("jobsBody");
+    tbody.replaceChildren();
+    const q = state.search.toLowerCase();
+    const filtered = state.jobs.filter((j) => {
+      if (state.statusFilter !== "all" && j.status !== state.statusFilter) return false;
+      const b = j.running_backend || j.target_backend || "";
+      if (state.backendFilter && b !== state.backendFilter) return false;
+      if (q) {
+        const hay = `${j.job_id} ${j.project || ""} ${j.stage || ""} ${b} ${j.status || ""}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+    if (!filtered.length) {
+      tbody.appendChild(el("tr", null, el("td", { colspan: "7", class: "muted" }, "No jobs match current filters.")));
+      return;
+    }
+    for (const j of filtered) {
+      const st = String(j.status || "queued");
+      const b = j.running_backend || j.target_backend || "-";
+      const step = `${j.current_step ?? 0}/${j.max_steps ?? "-"}`;
+      const metric = typeof j.eval_score === "number" ? `eval ${j.eval_score.toFixed(4)}`
+        : (typeof j.best_val_loss === "number" ? `loss ${j.best_val_loss.toFixed(4)}` : "-");
+      const actCell = el("td", { class: "row" });
+      if (["queued", "preempted", "running"].includes(st)) {
+        actCell.appendChild(el("button", { type: "button", class: "sm", dataset: { action: "pause", jobId: j.job_id } }, "Pause"));
+      }
+      if (st === "paused") {
+        actCell.appendChild(el("button", { type: "button", class: "sm", dataset: { action: "resume", jobId: j.job_id } }, "Resume"));
+      }
+      if (["failed", "cancelled", "preempted", "paused"].includes(st)) {
+        actCell.appendChild(el("button", { type: "button", class: "sm", dataset: { action: "retry", jobId: j.job_id } }, "Retry"));
+      }
+      if (!["completed", "cancelled", "pruned"].includes(st)) {
+        actCell.appendChild(el("button", { type: "button", class: "sm danger", dataset: { action: "cancel", jobId: j.job_id } }, "Cancel"));
+      }
+      const tr = el("tr", { dataset: { rowJobId: j.job_id } },
+        el("td", { class: "mono" }, String(j.job_id)),
+        el("td", null, String(j.stage || "-")),
+        el("td", null, el("span", { class: `pill ${st}` }, st)),
+        el("td", null, String(b)),
+        el("td", { class: "mono" }, step),
+        el("td", { class: "mono" }, metric),
+        actCell
+      );
+      tbody.appendChild(tr);
+    }
+  }
+
+  function renderQuotas() {
+    const box = $("quotasBox");
+    box.replaceChildren();
+    if (!state.quotas.length) { box.textContent = "No quota rows."; return; }
+    const sel = $("backendFilter");
+    const prev = sel.value;
+    sel.replaceChildren(el("option", { value: "" }, "All Backends"));
+    for (const q of state.quotas) {
+      sel.appendChild(el("option", { value: q.backend }, q.backend));
+      const limSec = Number(q.weekly_limit_sec || q.monthly_limit_sec || 0);
+      const usedSec = Number(q.used_sec || 0);
+      const limCents = Number(q.monthly_limit_cents || 0);
+      const usedCents = Number(q.used_cents || 0);
+      const pctSec = limSec > 0 ? Math.min(100, (usedSec / limSec) * 100) : 0;
+      const pctCents = limCents > 0 ? Math.min(100, (usedCents / limCents) * 100) : 0;
+      const pct = Math.max(pctSec, pctCents);
+      const cls = pct >= 90 ? "crit" : (pct >= 75 ? "warn" : "");
+      const warnTag = pct >= 90 ? " !!" : (pct >= 75 ? " !" : "");
+      box.appendChild(el("div", null,
+        el("div", { class: "row", style: "justify-content:space-between;font-size:.82rem" },
+          el("strong", null, `${q.backend}${warnTag}`),
+          el("span", { class: "muted mono" }, `${fmtDur(usedSec)} ? $${(usedCents/100).toFixed(2)}/$${(limCents/100).toFixed(2)}`)
+        ),
+        el("div", { class: "bar", role: "progressbar", "aria-valuenow": Math.round(pct), "aria-valuemax": "100" },
+          el("div", { class: `bar-fill ${cls}`, style: `width:${pct.toFixed(1)}%` })
+        )
+      ));
+    }
+    sel.value = prev;
+  }
+
+  function renderEvents() {
+    const box = $("eventsBox");
+    box.replaceChildren();
+    if (!state.events.length) { box.textContent = "No audit events yet."; return; }
+    for (const e of state.events.slice(0, 15)) {
+      box.appendChild(el("div", { class: "event-item" },
+        el("span", { class: "mono" }, String(e.job_id || "-")),
+        " ? ",
+        el("strong", null, String(e.event_type || "")),
+        " ",
+        el("span", { class: "muted" }, `(${e.actor || "system"})`)
+      ));
+    }
+  }
+
+  async function openDrawer(jobId) {
+    if (state.drawerController) state.drawerController.abort();
+    state.drawerController = new AbortController();
+    $("drawerTitle").textContent = jobId;
+    $("drawerBody").replaceChildren(el("div", { class: "muted" }, "Loading details & audit timeline..."));
+    $("detailDrawer").classList.add("open");
+    try {
+      const [jobRes, evRes] = await Promise.all([
+        api(`/jobs/${encodeURIComponent(jobId)}`, { signal: state.drawerController.signal }),
+        api(`/events?job_id=${encodeURIComponent(jobId)}&limit=50`, { signal: state.drawerController.signal })
+      ]);
+      const j = jobRes.data;
+      const evs = evRes.data.events || [];
+      const body = $("drawerBody");
+      body.replaceChildren(
+        el("div", { class: "row", style: "margin-bottom:8px" },
+          el("span", { class: `pill ${j.status}` }, String(j.status)),
+          el("span", { class: "muted" }, `stage=${j.stage} ? backend=${j.running_backend || j.target_backend}`)
+        ),
+        el("div", { class: "muted", style: "font-size:.82rem;margin-bottom:8px" },
+          `steps=${j.current_step ?? 0}/${j.max_steps ?? "-"} ? retries=${j.retry_count ?? 0} ? preempts=${j.preempt_count ?? 0}`
+        ),
+        j.last_error ? el("pre", { style: "border-color:var(--err);color:var(--err)" }, String(j.last_error)) : null,
+        el("h2", { style: "margin-top:12px" }, "Config JSON"),
+        el("pre", null, String(j.config_json || "{}")),
+        el("h2", { style: "margin-top:12px" }, `Audit Timeline (${evs.length})`)
+      );
+      if (!evs.length) body.appendChild(el("div", { class: "muted" }, "No events recorded for this job."));
+      for (const e of evs) {
+        body.appendChild(el("div", { class: "event-item" },
+          el("strong", null, String(e.event_type)),
+          " ",
+          el("span", { class: "muted" }, `by ${e.actor || "system"}`),
+          e.details_json && e.details_json !== "{}" ? el("pre", null, String(e.details_json)) : null
+        ));
+      }
+    } catch (err) {
+      if (err.name === "AbortError") return;
+      $("drawerBody").replaceChildren(el("div", { style: "color:var(--err)" }, String(err.message)));
+    }
+  }
+
+  async function refresh() {
+    if (state.inFlight) { if (state.controller) state.controller.abort(); }
+    state.controller = new AbortController();
+    state.inFlight = true;
+    const { u, t } = creds();
+    if (!u) { state.inFlight = false; return; }
+    try {
+      const t0 = performance.now();
+      const hz = await api(t ? "/healthz?deep=1" : "/healthz", { signal: state.controller.signal });
+      const ms = Math.round(performance.now() - t0);
+      const ok = Boolean(hz.data.ok);
+      $("healthDot").className = "dot " + (ok ? "ok" : "err");
+      const d1Txt = hz.data.d1_ok ? ` ? D1 ${hz.data.d1_latency_ms}ms` : "";
+      $("healthText").textContent = `${ok ? "Healthy" : "Degraded"} ? ${ms}ms${d1Txt}`;
+
+      const [stRes, evRes] = await Promise.all([
+        api("/status", { signal: state.controller.signal, headers: state.statusEtag ? { "If-None-Match": state.statusEtag } : {} }),
+        api("/events?limit=25", { signal: state.controller.signal, headers: state.eventsEtag ? { "If-None-Match": state.eventsEtag } : {} })
+      ]);
+      if (!stRes.notModified && stRes.data) {
+        state.statusEtag = stRes.etag;
+        const merged = new Map();
+        for (const j of (stRes.data.recent_jobs || [])) merged.set(j.job_id, j);
+        for (const j of (stRes.data.runnable || [])) merged.set(j.job_id, Object.assign(merged.get(j.job_id) || {}, j));
+        state.jobs = Array.from(merged.values());
+        state.counts = stRes.data.counts || state.counts;
+        state.quotas = stRes.data.quotas || [];
+        renderKpis(); renderJobs(); renderQuotas();
+      }
+      if (!evRes.notModified && evRes.data) {
+        state.eventsEtag = evRes.etag;
+        state.events = evRes.data.events || [];
+        renderEvents();
+      }
+      $("syncText").textContent = "Synced " + new Date().toLocaleTimeString();
+      state.countdown = state.autoSec;
+    } catch (err) {
+      if (err.name === "AbortError") return;
+      $("healthDot").className = "dot err";
+      $("healthText").textContent = "Error";
+      toast(String(err.message), "err");
+    } finally {
+      state.inFlight = false;
+    }
+  }
+
+  async function executeCmd(action, jobId) {
+    try {
+      await api("/command", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action, job_id: jobId })
+      });
+      toast(`${action.toUpperCase()} sent for ${jobId}`, "ok");
+      state.statusEtag = null;
+      await refresh();
+    } catch (err) {
+      toast(String(err.message), "err");
+    }
+  }
+
+  function updateDryRun() {
+    const id = $("fJobId").value.trim();
+    const backend = $("fBackend").value;
+    const sec = Math.max(0, Number($("fEstSec").value || 0));
+    let jsonOk = true;
+    try { JSON.parse($("fConfig").value || "{}"); } catch { jsonOk = false; }
+    const idOk = SAFE_ID_RE.test(id);
+    const estUsd = ((RATES[backend] || 0) * sec).toFixed(3);
+    const valid = idOk && jsonOk && Boolean($("fProject").value.trim());
+    $("btnSubmitJob").disabled = !valid;
+    $("dryRunPreview").textContent = `Dry-run: ID ${idOk ? "OK" : "invalid"} ? JSON ${jsonOk ? "OK" : "invalid"} ? Est. cost $${estUsd}`;
+  }
+
+  // Event wiring
+  $("btnRefresh").addEventListener("click", refresh);
+  $("btnTheme").addEventListener("click", () => {
+    const next = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
+    document.documentElement.dataset.theme = next;
+    localStorage.setItem("aihub_theme", next);
+    $("btnTheme").textContent = next === "dark" ? "Light" : "Dark";
+  });
+  $("refreshSel").addEventListener("change", (e) => {
+    state.autoSec = Number(e.target.value);
+    localStorage.setItem("aihub_auto_sec", String(state.autoSec));
+    state.countdown = state.autoSec;
+  });
+  $("searchInput").addEventListener("input", (e) => { state.search = e.target.value; renderJobs(); });
+  $("backendFilter").addEventListener("change", (e) => { state.backendFilter = e.target.value; renderJobs(); });
+  $("btnCloseDrawer").addEventListener("click", () => $("detailDrawer").classList.remove("open"));
+  $("btnNewJob").addEventListener("click", () => { updateDryRun(); $("submitModal").showModal(); });
+  $("btnCloseModal").addEventListener("click", () => $("submitModal").close());
+  for (const id of ["fJobId", "fProject", "fBackend", "fEstSec", "fConfig"]) $(id).addEventListener("input", updateDryRun);
+
+  $("submitForm").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    try {
+      const payload = {
+        job_id: $("fJobId").value.trim(),
+        project: $("fProject").value.trim(),
+        stage: $("fStage").value,
+        target_backend: $("fBackend").value,
+        max_steps: Number($("fMaxSteps").value || 100),
+        config: JSON.parse($("fConfig").value || "{}")
+      };
+      await api("/jobs", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) });
+      $("submitModal").close();
+      toast(`Submitted ${payload.job_id}`, "ok");
+      state.statusEtag = null;
+      await refresh();
+    } catch (err) {
+      toast(String(err.message), "err");
+    }
+  });
+
+  $("jobsBody").addEventListener("click", (e) => {
+    const btn = e.target.closest("button[data-action]");
+    if (btn) {
+      e.stopPropagation();
+      const { action, jobId } = btn.dataset;
+      if (action === "cancel" || action === "retry") {
+        state.pendingConfirm = { action, jobId };
+        $("confirmTitle").textContent = `Confirm ${action.toUpperCase()}`;
+        $("confirmMsg").textContent = `Run "${action}" on job "${jobId}"?`;
+        $("confirmModal").showModal();
+      } else {
+        executeCmd(action, jobId);
+      }
+      return;
+    }
+    const tr = e.target.closest("tr[data-row-job-id]");
+    if (tr) openDrawer(tr.dataset.rowJobId);
+  });
+
+  $("btnConfirmCancel").addEventListener("click", () => { state.pendingConfirm = null; $("confirmModal").close(); });
+  $("btnConfirmOk").addEventListener("click", () => {
+    const p = state.pendingConfirm;
+    state.pendingConfirm = null;
+    $("confirmModal").close();
+    if (p) executeCmd(p.action, p.jobId);
+  });
+
+  window.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") { $("detailDrawer").classList.remove("open"); return; }
+    if (/^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName) || e.metaKey || e.ctrlKey) return;
+    if (e.key === "/") { e.preventDefault(); $("searchInput").focus(); }
+    else if (e.key === "r") { e.preventDefault(); refresh(); }
+    else if (e.key === "n") { e.preventDefault(); updateDryRun(); $("submitModal").showModal(); }
+  });
+
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden && state.autoSec > 0 && $("hubUrl").value.trim()) refresh();
+  });
+
+  setInterval(() => {
+    if (state.autoSec <= 0 || document.hidden || state.inFlight || !$("hubUrl").value.trim()) return;
+    state.countdown -= 1;
+    if (state.countdown <= 0) refresh();
+  }, 1000);
+
+  // Boot
+  initTheme();
+  renderKpis();
+  renderChips();
+  $("refreshSel").value = String(state.autoSec);
+  $("hubUrl").value = localStorage.getItem("aihub_url") || "";
+  $("adminToken").value = sessionStorage.getItem("aihub_token") || "";
+  if ($("hubUrl").value && $("adminToken").value) refresh();
+})();
+</script>
 </body>
 </html>

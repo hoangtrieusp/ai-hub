@@ -19,5 +19,9 @@ database_id = "b0d3dad1-79e7-48e4-9887-36507ac7b4b5"
 [placement]
 mode = "smart"
 
+# Optional on Workers Paid plan only (Free plan rejects [limits]):
+# [limits]
+# cpu_ms = 30000
+
 [observability]
 enabled = true

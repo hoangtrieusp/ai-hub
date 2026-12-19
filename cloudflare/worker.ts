@@ -8,10 +8,9 @@ export interface Env {
   HUB_ADMIN_TOKEN: string;
   HUB_WORKER_TOKEN: string;
   ALERT_WEBHOOK_URL?: string;
-  DISCORD_WEBHOOK_URL?: string;
-  TELEGRAM_BOT_TOKEN?: string;
-  TELEGRAM_CHAT_ID?: string;
   ALERT_WEBHOOK_SECRET?: string;
+  ALLOWED_ORIGINS?: string;
+  DASHBOARD_URL?: string;
 }
 
 const SAFE_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
@@ -169,6 +168,46 @@ function textResponse(body: string, contentType: string, status = 200): Response
       ...SECURITY_HEADERS,
     },
   });
+}
+
+function buildCorsHeaders(request: Request, env: Env): Record<string, string> {
+  const origin = request.headers.get("Origin");
+  if (!origin) return {};
+  const allowedRaw = (env.ALLOWED_ORIGINS || "").trim();
+  let allowOrigin = "";
+  if (!allowedRaw || allowedRaw === "*") {
+    allowOrigin = origin === "null" ? "*" : origin;
+  } else {
+    const allowed = new Set(allowedRaw.split(",").map((s) => s.trim()).filter(Boolean));
+    if (allowed.has(origin) || allowed.has("*")) {
+      allowOrigin = origin;
+    }
+  }
+  if (!allowOrigin) return {};
+  return {
+    "Access-Control-Allow-Origin": allowOrigin,
+    "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+    "Access-Control-Allow-Headers": "Authorization, Content-Type, If-None-Match, X-D1-Bookmark",
+    "Access-Control-Expose-Headers": "ETag, X-D1-Bookmark",
+    "Access-Control-Max-Age": "600",
+    Vary: "Origin",
+  };
+}
+
+function withCors(resp: Response, request: Request, env: Env): Response {
+  const cors = buildCorsHeaders(request, env);
+  if (Object.keys(cors).length === 0) return resp;
+  const headers = new Headers(resp.headers);
+  for (const [k, v] of Object.entries(cors)) headers.set(k, v);
+  return new Response(resp.body, { status: resp.status, statusText: resp.statusText, headers });
+}
+
+async function computeWeakEtag(payload: string): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(payload));
+  const hex = Array.from(new Uint8Array(digest).slice(0, 12))
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+  return `W/"${hex}"`;
 }
 
 async function constantTimeEqual(a: string, b: string | undefined): Promise<boolean> {
@@ -380,29 +419,35 @@ async function recordJobEvent(
   }
 }
 
-async function sendChatWebhookAlert(env: Env, title: string, data: Record<string, unknown>): Promise<void> {
-  const summary = `[ai-hub] ${title}: ${JSON.stringify(data).slice(0, 1200)}`;
-  if (env.DISCORD_WEBHOOK_URL && env.DISCORD_WEBHOOK_URL.startsWith("https://")) {
-    try {
-      await fetch(env.DISCORD_WEBHOOK_URL, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ content: summary.slice(0, 1900) }),
-      });
-    } catch (err) {
-      console.warn("Discord webhook alert failed:", err);
+const ALERT_COOLDOWN_SEC = 900; // 15 minutes dedup window to prevent Gmail inbox storms
+
+async function shouldSendAlertWithCooldown(db: D1Database, alertKey: string): Promise<{ send: boolean; suppressed: number }> {
+  try {
+    const now = Math.floor(Date.now() / 1000);
+    const existing = await db
+      .prepare(`SELECT last_sent_at, suppressed_count FROM alert_dedup WHERE alert_key = ?`)
+      .bind(alertKey)
+      .first<{ last_sent_at: number; suppressed_count: number }>();
+    if (existing && now - Number(existing.last_sent_at) < ALERT_COOLDOWN_SEC) {
+      await db
+        .prepare(`UPDATE alert_dedup SET suppressed_count = suppressed_count + 1 WHERE alert_key = ?`)
+        .bind(alertKey)
+        .run();
+      return { send: false, suppressed: Number(existing.suppressed_count) + 1 };
     }
-  }
-  if (env.TELEGRAM_BOT_TOKEN && env.TELEGRAM_CHAT_ID) {
-    try {
-      await fetch(`https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/sendMessage`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ chat_id: env.TELEGRAM_CHAT_ID, text: summary.slice(0, 3800) }),
-      });
-    } catch (err) {
-      console.warn("Telegram webhook alert failed:", err);
-    }
+    const prevSuppressed = existing ? Number(existing.suppressed_count || 0) : 0;
+    await db
+      .prepare(
+        `INSERT INTO alert_dedup (alert_key, last_sent_at, suppressed_count)
+         VALUES (?, ?, 0)
+         ON CONFLICT(alert_key) DO UPDATE SET last_sent_at = excluded.last_sent_at, suppressed_count = 0`
+      )
+      .bind(alertKey, now)
+      .run();
+    return { send: true, suppressed: prevSuppressed };
+  } catch {
+    // Graceful fallback if alert_dedup migration has not been applied yet
+    return { send: true, suppressed: 0 };
   }
 }
 
@@ -411,7 +456,6 @@ async function sendGeminiAlert(
   eventTitle: string,
   details: Record<string, unknown>
 ): Promise<void> {
-  await sendChatWebhookAlert(env, eventTitle, details);
   if (!env.ALERT_WEBHOOK_URL || !env.ALERT_WEBHOOK_SECRET) {
     console.warn("sendGeminiAlert skipped: ALERT_WEBHOOK_URL or ALERT_WEBHOOK_SECRET missing");
     return;
@@ -420,13 +464,37 @@ async function sendGeminiAlert(
     console.error("sendGeminiAlert rejected: ALERT_WEBHOOK_URL must use https://");
     return;
   }
-  const safeDetails: Record<string, unknown> = {};
+  const cleanTitle = sanitizeUntrusted(eventTitle, 80);
+  const jobIdRaw = typeof details.job_id === "string" ? details.job_id.trim() : "";
+  const dedupKey = `${cleanTitle}:${jobIdRaw}`.slice(0, 128);
+  const dedup = await shouldSendAlertWithCooldown(env.DB, dedupKey);
+  if (!dedup.send) {
+    return;
+  }
+
+  const upper = cleanTitle.toUpperCase();
+  const severity = /FATAL|FAIL|ERROR|ZOMBIE|OOM/.test(upper)
+    ? "FATAL"
+    : /WARN|PREEMPT|QUOTA|RETRY/.test(upper)
+      ? "WARN"
+      : "OK";
+  const safeDetails: Record<string, unknown> = {
+    severity,
+    ...(dedup.suppressed > 0 ? { previously_suppressed: dedup.suppressed } : {}),
+  };
   for (const [k, v] of Object.entries(details)) {
     safeDetails[k] = typeof v === "string" ? sanitizeUntrusted(v, 300) : v;
   }
+  if (jobIdRaw && isSafeId(jobIdRaw)) {
+    safeDetails.retry_cmd = `aihub retry ${jobIdRaw}`;
+    safeDetails.watch_cmd = `aihub watch ${jobIdRaw}`;
+    if (env.DASHBOARD_URL && env.DASHBOARD_URL.startsWith("https://")) {
+      safeDetails.dashboard_url = `${env.DASHBOARD_URL.replace(/\/+$/, "")}#job=${encodeURIComponent(jobIdRaw)}`;
+    }
+  }
   const payload = JSON.stringify({
     secret: env.ALERT_WEBHOOK_SECRET,
-    subject: `[AI-HUB] ${sanitizeUntrusted(eventTitle, 80)}`,
+    subject: `[ai-hub] [${severity}] ${cleanTitle}`,
     timestamp: new Date().toISOString(),
     data: safeDetails,
   });
@@ -617,11 +685,15 @@ function csvCell(val: unknown): string {
 
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+    if (request.method === "OPTIONS") {
+      return new Response(null, { status: 204, headers: { ...SECURITY_HEADERS, ...buildCorsHeaders(request, env) } });
+    }
     try {
-      return await this.handleFetch(request, env, ctx);
+      const resp = await this.handleFetch(request, env, ctx);
+      return withCors(resp, request, env);
     } catch (err) {
       console.error("Unhandled worker error:", err instanceof Error ? err.name : "unknown");
-      return json({ error: "Internal server error" }, 500);
+      return withCors(json({ error: "Internal server error" }, 500), request, env);
     }
   },
 
@@ -630,7 +702,20 @@ export default {
     const path = url.pathname;
 
     if (request.method === "GET" && path === "/healthz") {
-      return json({ ok: true, status: "healthy" }, 200);
+      const deep = url.searchParams.get("deep") === "1" || url.searchParams.get("deep") === "true";
+      if (!deep) {
+        return json({ ok: true, status: "healthy" }, 200);
+      }
+      if (!(await checkAuth(request, env, true))) {
+        return json({ error: "Unauthorized" }, 401);
+      }
+      const t0 = Date.now();
+      try {
+        await env.DB.prepare("SELECT 1 AS ok").first();
+        return json({ ok: true, status: "healthy", d1_ok: true, d1_latency_ms: Date.now() - t0 }, 200);
+      } catch {
+        return json({ ok: false, status: "degraded", d1_ok: false, d1_latency_ms: Date.now() - t0 }, 503);
+      }
     }
 
     const isWorkerRoute = request.method === "POST" && WORKER_POST_PATHS.has(path);
@@ -1821,9 +1906,33 @@ export default {
         if (upd.meta.changes === 0) {
           return json({ error: "Cannot retry running or completed job" }, 409);
         }
+        ctx.waitUntil(recordJobEvent(env.DB, jobId, "job_retried", "admin", { target_backend: effectiveBackend }));
+        return json({ ok: true, job_id: jobId, status: "queued" });
+      }
+      if (action === "resume") {
+        const upd = await env.DB.prepare(
+          `UPDATE jobs SET status = 'queued', updated_at = unixepoch() WHERE job_id = ? AND status = 'paused'`
+        )
+          .bind(jobId)
+          .run();
+        if (upd.meta.changes === 0) {
+          return json({ error: "Job is not paused" }, 409);
+        }
+        ctx.waitUntil(recordJobEvent(env.DB, jobId, "job_resumed", "admin", {}));
         return json({ ok: true, job_id: jobId, status: "queued" });
       }
       return json({ error: "Unknown command action" }, 400);
+    }
+
+    if (request.method === "GET" && path === "/jobs/active-ids") {
+      const rows = await env.DB.prepare(
+        `SELECT job_id FROM jobs
+         WHERE status IN ('queued', 'preempted', 'running', 'paused')
+         ORDER BY updated_at DESC LIMIT 1001`
+      ).all<{ job_id: string }>();
+      const allIds = (rows.results ?? []).map((r) => r.job_id);
+      const truncated = allIds.length > 1000;
+      return json({ ok: true, active_job_ids: allIds.slice(0, 1000), truncated }, 200);
     }
 
     if (request.method === "GET" && path.startsWith("/jobs/")) {
@@ -2053,10 +2162,12 @@ export default {
         .prepare(`UPDATE backend_quotas SET ${updates.join(", ")} WHERE backend = ?`)
         .bind(...binds)
         .run();
-      await recordJobEvent(env.DB, `quota:${backend}`, "quota_updated", "admin", {
-        updates: updates.length,
-        reset_usage: Boolean(body.reset_usage),
-      });
+      ctx.waitUntil(
+        recordJobEvent(env.DB, `quota:${backend}`, "quota_updated", "admin", {
+          updates: updates.length,
+          reset_usage: Boolean(body.reset_usage),
+        })
+      );
       return json({ ok: true, backend, changes: res.meta?.changes ?? 0 }, 200);
     }
 
@@ -2064,96 +2175,168 @@ export default {
       const jobId = (url.searchParams.get("job_id") || "").trim();
       const rawLimit = Number(url.searchParams.get("limit") || "50");
       const limit = Number.isFinite(rawLimit) ? Math.min(100, Math.max(1, Math.trunc(rawLimit))) : 50;
-      const rows = jobId
-        ? await env.DB
-            .prepare(
-              `SELECT event_id, job_id, event_type, actor, details_json, created_at
-               FROM job_events WHERE job_id = ?
-               ORDER BY created_at DESC, event_id DESC LIMIT ?`
-            )
-            .bind(jobId, limit)
-            .all()
-        : await env.DB
-            .prepare(
-              `SELECT event_id, job_id, event_type, actor, details_json, created_at
-               FROM job_events
-               ORDER BY created_at DESC, event_id DESC LIMIT ?`
-            )
-            .bind(limit)
-            .all();
-      return json({ ok: true, events: rows.results ?? [] }, 200);
+      const cursor = (url.searchParams.get("cursor") || "").trim();
+      let cursorTs: number | null = null;
+      let cursorId: number | null = null;
+      if (cursor && cursor.includes("|")) {
+        const [tsStr, idStr] = cursor.split("|", 2);
+        const tsNum = Number(tsStr);
+        const idNum = Number(idStr);
+        if (Number.isInteger(tsNum) && Number.isInteger(idNum)) {
+          cursorTs = tsNum;
+          cursorId = idNum;
+        }
+      }
+
+      let stmt: D1PreparedStatement;
+      if (jobId && cursorTs !== null && cursorId !== null) {
+        stmt = env.DB
+          .prepare(
+            `SELECT event_id, job_id, event_type, actor, details_json, created_at
+             FROM job_events
+             WHERE job_id = ? AND (created_at < ? OR (created_at = ? AND event_id < ?))
+             ORDER BY created_at DESC, event_id DESC LIMIT ?`
+          )
+          .bind(jobId, cursorTs, cursorTs, cursorId, limit + 1);
+      } else if (jobId) {
+        stmt = env.DB
+          .prepare(
+            `SELECT event_id, job_id, event_type, actor, details_json, created_at
+             FROM job_events WHERE job_id = ?
+             ORDER BY created_at DESC, event_id DESC LIMIT ?`
+          )
+          .bind(jobId, limit + 1);
+      } else if (cursorTs !== null && cursorId !== null) {
+        stmt = env.DB
+          .prepare(
+            `SELECT event_id, job_id, event_type, actor, details_json, created_at
+             FROM job_events
+             WHERE (created_at < ? OR (created_at = ? AND event_id < ?))
+             ORDER BY created_at DESC, event_id DESC LIMIT ?`
+          )
+          .bind(cursorTs, cursorTs, cursorId, limit + 1);
+      } else {
+        stmt = env.DB
+          .prepare(
+            `SELECT event_id, job_id, event_type, actor, details_json, created_at
+             FROM job_events
+             ORDER BY created_at DESC, event_id DESC LIMIT ?`
+          )
+          .bind(limit + 1);
+      }
+      const rows = await stmt.all<{ event_id: number; created_at: number }>();
+      const allEvents = rows.results ?? [];
+      const hasMore = allEvents.length > limit;
+      const events = hasMore ? allEvents.slice(0, limit) : allEvents;
+      const last = events[events.length - 1];
+      const nextCursor = hasMore && last ? `${last.created_at}|${last.event_id}` : null;
+      const payload = JSON.stringify({ ok: true, events, next_cursor: nextCursor });
+      const etag = await computeWeakEtag(payload);
+      if (request.headers.get("If-None-Match") === etag) {
+        return new Response(null, { status: 304, headers: { ...SECURITY_HEADERS, ETag: etag, "Cache-Control": "private, max-age=5" } });
+      }
+      return new Response(payload, {
+        status: 200,
+        headers: { "Content-Type": "application/json; charset=utf-8", ...SECURITY_HEADERS, ETag: etag, "Cache-Control": "private, max-age=5" },
+      });
     }
 
     if (request.method === "GET" && path === "/status") {
-      await refreshExpiredQuotas(env.DB);
-      const [runnable, runnableCount, recent, blocked, quotas, lessons] = await Promise.all([
-        env.DB.prepare(
-          `SELECT j.job_id, j.parent_job_id, j.study_id, j.project, j.stage, j.status, j.priority,
-                  j.target_backend, j.fallback_backend, j.running_backend, j.current_step, j.max_steps,
-                  j.best_val_loss, j.eval_score, p.eval_score AS parent_eval_score,
-                  CASE WHEN json_valid(j.config_json) THEN json_object(
-                    'engine', COALESCE(NULLIF(j.engine, ''), CASE WHEN json_valid(j.config_json) THEN json_extract(j.config_json, '$.engine') END, 'qlora'),
-                    'model_id', json_extract(j.config_json, '$.model_id'),
-                    'input_jsonl', json_extract(j.config_json, '$.input_jsonl'),
-                    'dataset_path', json_extract(j.config_json, '$.dataset_path'),
-                    'min_eval_score', json_extract(j.config_json, '$.min_eval_score')
-                  ) ELSE '{}' END AS config_json,
-                  j.retry_count, j.preempt_count, j.last_heartbeat_at
-           FROM jobs j
-           LEFT JOIN jobs p ON j.parent_job_id = p.job_id
-           WHERE j.status IN ('queued', 'preempted', 'running')
-             AND (j.parent_job_id IS NULL OR p.status = 'completed')
-             AND NOT EXISTS (
-               SELECT 1 FROM job_dependencies d
-               JOIN jobs dp ON d.parent_job_id = dp.job_id
-               WHERE d.job_id = j.job_id AND dp.status != 'completed'
-             )
-           ORDER BY j.priority DESC, j.created_at ASC
-           LIMIT 100`
-        ).all(),
-        env.DB.prepare(
-          `SELECT COUNT(*) AS total
-           FROM jobs j
-           LEFT JOIN jobs p ON j.parent_job_id = p.job_id
-           WHERE j.status IN ('queued', 'preempted', 'running')
-             AND (j.parent_job_id IS NULL OR p.status = 'completed')
-             AND NOT EXISTS (
-               SELECT 1 FROM job_dependencies d
-               JOIN jobs dp ON d.parent_job_id = dp.job_id
-               WHERE d.job_id = j.job_id AND dp.status != 'completed'
-             )`
-        ).first<{ total: number }>(),
-        env.DB.prepare(
-          `SELECT job_id, study_id, project, stage, status, target_backend, fallback_backend,
-                  current_step, max_steps, best_val_loss, eval_score,
-                  CASE WHEN json_valid(config_json) THEN json_object(
-                    'engine', COALESCE(NULLIF(engine, ''), CASE WHEN json_valid(config_json) THEN json_extract(config_json, '$.engine') END, 'qlora'),
-                    'model_id', json_extract(config_json, '$.model_id')
-                  ) ELSE '{}' END AS config_json,
-                  updated_at
-           FROM jobs ORDER BY updated_at DESC LIMIT 20`
-        ).all(),
-        env.DB.prepare(
-          `SELECT j.job_id, j.parent_job_id, j.status
-           FROM jobs j
-           WHERE j.status IN ('queued', 'preempted', 'paused')
-             AND (
-               EXISTS (SELECT 1 FROM jobs p WHERE p.job_id = j.parent_job_id AND p.status IN ('failed', 'cancelled', 'pruned'))
-               OR EXISTS (SELECT 1 FROM job_dependencies d JOIN jobs dp ON d.parent_job_id = dp.job_id WHERE d.job_id = j.job_id AND dp.status IN ('failed', 'cancelled', 'pruned'))
-             )
-           LIMIT 50`
-        ).all(),
-        env.DB.prepare(`SELECT * FROM backend_quotas`).all(),
-        env.DB.prepare(`SELECT * FROM ace_memory ORDER BY created_at DESC LIMIT 10`).all(),
-      ]);
-      const truncated = Number(runnableCount?.total ?? 0) > 100;
-      return json({
-        runnable: runnable.results,
+      // Batch all 7 read-only queries into a single D1 batch() round-trip (no write on GET /status)
+      const [runnableRes, runnableCountRes, recentRes, blockedRes, quotasRes, lessonsRes, statusCountsRes] =
+        await env.DB.batch([
+          env.DB.prepare(
+            `SELECT j.job_id, j.parent_job_id, j.study_id, j.project, j.stage, j.status, j.priority,
+                    j.target_backend, j.fallback_backend, j.running_backend, j.current_step, j.max_steps,
+                    j.best_val_loss, j.eval_score, p.eval_score AS parent_eval_score,
+                    CASE WHEN json_valid(j.config_json) THEN json_object(
+                      'engine', COALESCE(NULLIF(j.engine, ''), CASE WHEN json_valid(j.config_json) THEN json_extract(j.config_json, '$.engine') END, 'qlora'),
+                      'model_id', json_extract(j.config_json, '$.model_id'),
+                      'input_jsonl', json_extract(j.config_json, '$.input_jsonl'),
+                      'dataset_path', json_extract(j.config_json, '$.dataset_path'),
+                      'min_eval_score', json_extract(j.config_json, '$.min_eval_score')
+                    ) ELSE '{}' END AS config_json,
+                    j.retry_count, j.preempt_count, j.last_heartbeat_at
+             FROM jobs j
+             LEFT JOIN jobs p ON j.parent_job_id = p.job_id
+             WHERE j.status IN ('queued', 'preempted', 'running')
+               AND (j.parent_job_id IS NULL OR p.status = 'completed')
+               AND NOT EXISTS (
+                 SELECT 1 FROM job_dependencies d
+                 JOIN jobs dp ON d.parent_job_id = dp.job_id
+                 WHERE d.job_id = j.job_id AND dp.status != 'completed'
+               )
+             ORDER BY j.priority DESC, j.created_at ASC
+             LIMIT 100`
+          ),
+          env.DB.prepare(
+            `SELECT COUNT(*) AS total
+             FROM jobs j
+             LEFT JOIN jobs p ON j.parent_job_id = p.job_id
+             WHERE j.status IN ('queued', 'preempted', 'running')
+               AND (j.parent_job_id IS NULL OR p.status = 'completed')
+               AND NOT EXISTS (
+                 SELECT 1 FROM job_dependencies d
+                 JOIN jobs dp ON d.parent_job_id = dp.job_id
+                 WHERE d.job_id = j.job_id AND dp.status != 'completed'
+               )`
+          ),
+          env.DB.prepare(
+            `SELECT job_id, study_id, project, stage, status, target_backend, fallback_backend,
+                    running_backend, current_step, max_steps, best_val_loss, eval_score,
+                    retry_count, preempt_count, created_at,
+                    CASE WHEN json_valid(config_json) THEN json_object(
+                      'engine', COALESCE(NULLIF(engine, ''), CASE WHEN json_valid(config_json) THEN json_extract(config_json, '$.engine') END, 'qlora'),
+                      'model_id', json_extract(config_json, '$.model_id')
+                    ) ELSE '{}' END AS config_json,
+                    updated_at
+             FROM jobs ORDER BY updated_at DESC LIMIT 50`
+          ),
+          env.DB.prepare(
+            `SELECT j.job_id, j.parent_job_id, j.status
+             FROM jobs j
+             WHERE j.status IN ('queued', 'preempted', 'paused')
+               AND (
+                 EXISTS (SELECT 1 FROM jobs p WHERE p.job_id = j.parent_job_id AND p.status IN ('failed', 'cancelled', 'pruned'))
+                 OR EXISTS (SELECT 1 FROM job_dependencies d JOIN jobs dp ON d.parent_job_id = dp.job_id WHERE d.job_id = j.job_id AND dp.status IN ('failed', 'cancelled', 'pruned'))
+               )
+             LIMIT 50`
+          ),
+          env.DB.prepare(`SELECT * FROM backend_quotas`),
+          env.DB.prepare(`SELECT * FROM ace_memory ORDER BY created_at DESC LIMIT 10`),
+          env.DB.prepare(`SELECT status, COUNT(*) AS cnt FROM jobs GROUP BY status`),
+        ]);
+      const countRow = (runnableCountRes.results?.[0] as { total?: number } | undefined);
+      const truncated = Number(countRow?.total ?? 0) > 100;
+      const counts: Record<string, number> = {
+        queued: 0,
+        running: 0,
+        completed: 0,
+        failed: 0,
+        paused: 0,
+        cancelled: 0,
+        preempted: 0,
+        pruned: 0,
+      };
+      for (const row of (statusCountsRes.results ?? []) as Array<{ status?: string; cnt?: number }>) {
+        if (row.status) counts[row.status] = Number(row.cnt ?? 0);
+      }
+      const payload = JSON.stringify({
+        runnable: runnableRes.results,
         truncated,
-        recent_jobs: recent.results,
-        blocked_jobs: blocked.results,
-        quotas: quotas.results,
-        ace_memory: lessons.results,
+        counts,
+        recent_jobs: recentRes.results,
+        blocked_jobs: blockedRes.results,
+        quotas: quotasRes.results,
+        ace_memory: lessonsRes.results,
+      });
+      const etag = await computeWeakEtag(payload);
+      if (request.headers.get("If-None-Match") === etag) {
+        return new Response(null, { status: 304, headers: { ...SECURITY_HEADERS, ETag: etag, "Cache-Control": "private, max-age=3" } });
+      }
+      return new Response(payload, {
+        status: 200,
+        headers: { "Content-Type": "application/json; charset=utf-8", ...SECURITY_HEADERS, ETag: etag, "Cache-Control": "private, max-age=3" },
       });
     }
 
@@ -2308,6 +2491,20 @@ export default {
       }
     } catch (err) {
       logErr("scheduled stuck R2 GC sweep failed:", err);
+    }
+
+    try {
+      await env.DB.batch([
+        env.DB.prepare(
+          `DELETE FROM job_events WHERE event_id IN (
+             SELECT event_id FROM job_events WHERE created_at < unixepoch() - 2592000
+             ORDER BY created_at ASC LIMIT 1000
+           )`
+        ),
+        env.DB.prepare(`DELETE FROM alert_dedup WHERE last_sent_at < unixepoch() - 604800`),
+      ]);
+    } catch (err) {
+      logErr("scheduled job_events/alert_dedup TTL prune skipped:", err);
     }
 
     const fatalZombies = zombieResults.filter((z) => z.status === "failed");

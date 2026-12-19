@@ -171,3 +171,12 @@ CREATE TABLE IF NOT EXISTS job_events (
 
 CREATE INDEX IF NOT EXISTS idx_job_events_job_time ON job_events(job_id, created_at DESC, event_id DESC);
 CREATE INDEX IF NOT EXISTS idx_job_events_recent ON job_events(created_at DESC, event_id DESC);
+
+CREATE TABLE IF NOT EXISTS alert_dedup (
+    alert_key        TEXT PRIMARY KEY,
+    last_sent_at     INTEGER NOT NULL,
+    suppressed_count INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE INDEX IF NOT EXISTS idx_alert_dedup_last_sent
+    ON alert_dedup(last_sent_at);

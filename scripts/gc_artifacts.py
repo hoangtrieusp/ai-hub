@@ -4,6 +4,8 @@
 
 Defaults to --dry-run (safe read-only inspection). Pass --apply to delete
 orphaned files in a single atomic commit via Hugging Face Hub `create_commit`.
+Uses GET /jobs/active-ids (with /status fallback) so active jobs outside the
+top-20 recent window are never misclassified as orphans.
 """
 
 from __future__ import annotations
@@ -25,14 +27,14 @@ def find_orphaned_paths(
     active_job_ids: set[str],
     cleanup_job_ids: set[str] | None = None,
 ) -> list[str]:
-    """Identify HF repo files under managed prefixes belonging to unknown or dead jobs."""
+    """Identify HF repo files under managed prefixes belonging to dead/cleanup jobs."""
     orphans: list[str] = []
     for path in sorted(repo_files):
         norm = path.lstrip("/")
         if not norm.startswith(_MANAGED_PREFIXES):
             continue
         parts = norm.split("/")
-        if len(parts) < 3:
+        if len(parts) < 3 or any(seg in ("", ".", "..") for seg in parts):
             continue
         job_id = parts[1]
         if job_id in active_job_ids:
@@ -40,6 +42,26 @@ def find_orphaned_paths(
         if cleanup_job_ids is None or job_id in cleanup_job_ids:
             orphans.append(norm)
     return orphans
+
+
+def fetch_active_job_ids(hub_url: str, admin_token: str) -> tuple[set[str], bool]:
+    """Fetch complete active job ID set from /jobs/active-ids, falling back to /status."""
+    try:
+        res: dict[str, Any] = hub_request(hub_url, "/jobs/active-ids", token=admin_token)
+        if isinstance(res.get("active_job_ids"), list):
+            return {str(jid) for jid in res["active_job_ids"] if jid}, bool(res.get("truncated", False))
+    except Exception:
+        pass
+
+    status_data: dict[str, Any] = hub_request(hub_url, "/status", token=admin_token)
+    active_ids: set[str] = set()
+    for key in ("runnable", "recent_jobs", "blocked_jobs", "blocked"):
+        for job in status_data.get(key) or []:
+            jid = str(job.get("job_id") or "")
+            st = str(job.get("status") or "")
+            if jid and st not in _TERMINAL_CLEANUP_STATUSES:
+                active_ids.add(jid)
+    return active_ids, bool(status_data.get("truncated", False))
 
 
 def delete_hf_paths_batch(repo_id: str, paths: list[str], token: str, repo_type: str = "model") -> int:
@@ -84,14 +106,13 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     try:
-        status_data: dict[str, Any] = hub_request(args.hub_url, "/status", token=args.admin_token)
-        active_ids: set[str] = set()
-        for key in ("runnable", "recent_jobs", "blocked"):
-            for job in status_data.get(key) or []:
-                jid = str(job.get("job_id") or "")
-                st = str(job.get("status") or "")
-                if jid and st not in _TERMINAL_CLEANUP_STATUSES:
-                    active_ids.add(jid)
+        active_ids, truncated = fetch_active_job_ids(args.hub_url, args.admin_token)
+        if truncated and args.apply:
+            print(
+                "[gc] ERROR: Active job list was truncated (>1000 active jobs); refusing --apply for safety.",
+                file=sys.stderr,
+            )
+            return 1
 
         from huggingface_hub import HfApi
 
@@ -107,6 +128,7 @@ def main(argv: list[str] | None = None) -> int:
                     "dry_run": not args.apply,
                     "repo_id": args.hf_repo,
                     "active_jobs_protected": len(active_ids),
+                    "active_list_truncated": truncated,
                     "orphaned_count": len(orphans),
                     "deleted_count": deleted,
                     "sample_orphans": orphans[:20],
