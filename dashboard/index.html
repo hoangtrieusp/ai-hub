@@ -1,0 +1,105 @@
+<!-- SPDX-FileCopyrightText: 2026 Hoàng Triều <https://github.com/hoangtrieusp> -->
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>ai-hub Control Plane Dashboard</title>
+  <style>
+    :root { --bg:#0f172a; --card:#1e293b; --muted:#94a3b8; --text:#f8fafc; --acc:#38bdf8; }
+    * { box-sizing:border-box; }
+    body { margin:0; font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif; background:var(--bg); color:var(--text); padding:20px; }
+    h1,h2 { margin:0 0 12px; font-weight:600; }
+    .bar { display:flex; flex-wrap:wrap; gap:8px; margin-bottom:16px; align-items:center; }
+    input,button { padding:8px 12px; border-radius:8px; border:1px solid #334155; background:#0b1220; color:var(--text); }
+    button { background:#0284c7; border-color:#0284c7; cursor:pointer; font-weight:600; }
+    button.danger { background:#b91c1c; border-color:#b91c1c; padding:4px 8px; font-size:12px; }
+    button.sec { background:#334155; border-color:#475569; padding:4px 8px; font-size:12px; }
+    .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(320px,1fr)); gap:16px; }
+    .card { background:var(--card); border-radius:12px; padding:16px; border:1px solid #334155; }
+    table { width:100%; border-collapse:collapse; font-size:13px; }
+    th,td { text-align:left; padding:8px 6px; border-bottom:1px solid #334155; }
+    .pill { display:inline-block; padding:2px 8px; border-radius:999px; font-size:11px; font-weight:600; }
+    .running,.completed { background:#14532d; color:#86efac; }
+    .queued,.preempted { background:#78350f; color:#fde68a; }
+    .failed,.cancelled { background:#7f1d1d; color:#fca5a5; }
+    .quota-bar { height:8px; background:#0f172a; border-radius:4px; overflow:hidden; margin-top:4px; }
+    .quota-fill { height:100%; background:var(--acc); }
+    .muted { color:var(--muted); font-size:12px; }
+  </style>
+</head>
+<body>
+  <h1>ai-hub Live Monitor</h1>
+  <div class="bar">
+    <input id="hubUrl" size="44" placeholder="https://ai-hub-control-plane....workers.dev" />
+    <input id="adminToken" type="password" size="28" placeholder="AI_HUB_ADMIN_TOKEN (session only)" />
+    <button onclick="saveAndRefresh()">Connect &amp; Refresh</button>
+    <span id="healthBadge" class="muted">Not connected</span>
+  </div>
+  <div class="grid">
+    <div class="card"><h2>Backend Quotas</h2><div id="quotasBox" class="muted">No data</div></div>
+    <div class="card"><h2>Audit Events (Latest)</h2><div id="eventsBox" class="muted">No data</div></div>
+  </div>
+  <div class="card" style="margin-top:16px;">
+    <h2>Jobs</h2>
+    <table>
+      <thead><tr><th>Job ID</th><th>Status</th><th>Engine</th><th>Backend</th><th>Step</th><th>Actions</th></tr></thead>
+      <tbody id="jobsBody"><tr><td colspan="6" class="muted">Connect to load jobs</td></tr></tbody>
+    </table>
+  </div>
+  <script>
+    const hubInput = document.getElementById("hubUrl");
+    const tokInput = document.getElementById("adminToken");
+    hubInput.value = sessionStorage.getItem("aihub_url") || "";
+    tokInput.value = sessionStorage.getItem("aihub_token") || "";
+    const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[c]));
+    async function api(path, opts = {}) {
+      const base = hubInput.value.trim().replace(/\/+$/, "");
+      const tok = tokInput.value.trim();
+      const headers = Object.assign({ "Accept": "application/json" }, opts.headers || {});
+      if (tok) headers["Authorization"] = "Bearer " + tok;
+      const res = await fetch(base + path, Object.assign({}, opts, { headers }));
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || ("HTTP " + res.status));
+      return data;
+    }
+    async function sendCmd(action, jobId) {
+      try {
+        await api("/command", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action, job_id: jobId }) });
+        await refresh();
+      } catch (e) { alert("Command failed: " + e.message); }
+    }
+    async function refresh() {
+      const badge = document.getElementById("healthBadge");
+      try {
+        const h = await api("/healthz");
+        badge.textContent = h.ok ? "Healthy" : "Degraded";
+        const st = await api("/status");
+        const jobs = st.recent_jobs || st.runnable || [];
+        document.getElementById("jobsBody").innerHTML = jobs.length
+          ? jobs.map(j => `<tr><td><code>${esc(j.job_id)}</code></td><td><span class="pill ${esc(j.status)}">${esc(j.status)}</span></td><td>${esc(j.engine || "qlora")}</td><td>${esc(j.target_backend)}</td><td>${esc(j.current_step ?? 0)} / ${esc(j.max_steps ?? 0)}</td><td><button class="sec" onclick="sendCmd('retry','${esc(j.job_id)}')">Retry</button> <button class="danger" onclick="sendCmd('cancel','${esc(j.job_id)}')">Cancel</button></td></tr>`).join("")
+          : '<tr><td colspan="6" class="muted">No jobs</td></tr>';
+        const quotas = st.quotas || [];
+        document.getElementById("quotasBox").innerHTML = quotas.map(q => {
+          const lim = Number(q.monthly_limit_cents || 0), used = Number(q.used_cents || 0);
+          const pct = lim > 0 ? Math.min(100, Math.round((used / lim) * 100)) : 0;
+          return `<div style="margin-bottom:10px;"><div><strong>${esc(q.backend)}</strong> <span class="muted">used_sec=${esc(q.used_sec)} | cents=${used}/${lim}</span></div><div class="quota-bar"><div class="quota-fill" style="width:${pct}%"></div></div></div>`;
+        }).join("") || '<span class="muted">No quota rows</span>';
+        try {
+          const ev = await api("/events?limit=15");
+          const rows = ev.events || [];
+          document.getElementById("eventsBox").innerHTML = rows.length
+            ? rows.map(r => `<div class="muted"><code>${esc(r.job_id)}</code> — <strong>${esc(r.event_type)}</strong> (${esc(r.actor)})</div>`).join("")
+            : '<span class="muted">No events yet</span>';
+        } catch (_) {}
+      } catch (e) { badge.textContent = "Error: " + e.message; }
+    }
+    function saveAndRefresh() {
+      sessionStorage.setItem("aihub_url", hubInput.value.trim());
+      sessionStorage.setItem("aihub_token", tokInput.value.trim());
+      refresh();
+    }
+  </script>
+</body>
+</html>

@@ -158,3 +158,16 @@ CREATE INDEX IF NOT EXISTS idx_jobs_study_status_updated ON jobs(study_id, statu
 CREATE INDEX IF NOT EXISTS idx_ckpt_job_type_step ON checkpoints(job_id, ckpt_type, step DESC, created_at DESC, ckpt_id DESC);
 CREATE INDEX IF NOT EXISTS idx_ace_family_backend_score ON ace_memory(model_family, backend, helpful_score DESC);
 CREATE INDEX IF NOT EXISTS idx_backend_quotas_pool ON backend_quotas(budget_pool, backend);
+
+-- Immutable audit log for job lifecycle & admin actions
+CREATE TABLE IF NOT EXISTS job_events (
+  event_id INTEGER PRIMARY KEY AUTOINCREMENT,
+  job_id TEXT NOT NULL,
+  event_type TEXT NOT NULL,
+  actor TEXT NOT NULL DEFAULT 'system',
+  details_json TEXT NOT NULL DEFAULT '{}',
+  created_at INTEGER NOT NULL DEFAULT (unixepoch())
+);
+
+CREATE INDEX IF NOT EXISTS idx_job_events_job_time ON job_events(job_id, created_at DESC, event_id DESC);
+CREATE INDEX IF NOT EXISTS idx_job_events_recent ON job_events(created_at DESC, event_id DESC);

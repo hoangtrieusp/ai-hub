@@ -31,6 +31,11 @@ jobs:
         run: |
           set -euo pipefail
           git ls-files -z '*.py' | xargs -0 -r python -m py_compile
+      - name: Lint & security check (ruff)
+        run: |
+          set -euo pipefail
+          pip install --quiet "ruff==0.9.10"
+          ruff check --select E9,S102,S301,S307,S506,S602 .
       - name: Verify license & SPDX headers
         run: |
           set -euo pipefail

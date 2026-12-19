@@ -8,7 +8,7 @@ version = "0.7.0"
 description = "Unified multi-backend AI training orchestration hub"
 readme = "README.md"
 license = { text = "Apache-2.0" }
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 dependencies = [
     "python-dotenv>=1.0",
     "requests>=2.31",
@@ -19,21 +19,21 @@ dependencies = [
 llm = [
     "torch>=2.3",
     "transformers>=4.45",
-    "peft>=0.13",
+    "peft>=0.22.0",
     "datasets>=2.20",
     "accelerate>=0.34",
     "safetensors>=0.4",
     "huggingface-hub>=0.25",
 ]
 llm-trl = [
-    "trl>=0.11",
+    "trl>=1.20.0",
     "transformers>=4.45",
-    "peft>=0.13",
+    "peft>=0.22.0",
     "datasets>=2.20",
     "accelerate>=0.34",
 ]
 rl = [
-    "trl>=0.15",
+    "trl>=1.20.0",
     "gymnasium>=0.29",
     "stable-baselines3>=2.3",
 ]
@@ -45,7 +45,7 @@ embed = [
 compress = [
     "torch>=2.3",
     "transformers>=4.45",
-    "peft>=0.13",
+    "peft>=0.22.0",
 ]
 quant = [
     "torch>=2.3",
@@ -65,7 +65,7 @@ vision = [
 vlm = [
     "torch>=2.3",
     "transformers>=4.49",
-    "peft>=0.13",
+    "peft>=0.22.0",
     "Pillow>=13.0.0",
     "accelerate>=0.34",
 ]
@@ -73,15 +73,15 @@ audio = [
     "torch>=2.3",
     "torchaudio>=2.3",
     "transformers>=4.45",
-    "peft>=0.13",
+    "peft>=0.22.0",
     "librosa>=0.10",
     "soundfile>=0.12",
 ]
 diffusion = [
     "torch>=2.3",
-    "diffusers>=0.30",
+    "diffusers>=0.42.1",
     "transformers>=4.45",
-    "peft>=0.13",
+    "peft>=0.22.0",
     "accelerate>=0.34",
     "Pillow>=13.0.0",
 ]
@@ -108,3 +108,6 @@ graph = [
 dev = [
     "pytest>=8.0",
 ]
+
+[project.scripts]
+aihub = "cli:main"

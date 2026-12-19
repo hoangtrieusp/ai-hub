@@ -1,0 +1,30 @@
+# SPDX-FileCopyrightText: 2026 Hoàng Triều <https://github.com/hoangtrieusp>
+# SPDX-License-Identifier: Apache-2.0
+services:
+  aihub-cli:
+    build: .
+    env_file:
+      - .env
+    read_only: true
+    tmpfs:
+      - /tmp:size=256m
+    security_opt:
+      - no-new-privileges:true
+    cpus: "2.0"
+    mem_limit: 2g
+
+  aihub-serve:
+    build: .
+    entrypoint: ["python", "engines/serve.py"]
+    command: ["--host", "0.0.0.0", "--port", "8088"]
+    ports:
+      - "127.0.0.1:8088:8088"
+    env_file:
+      - .env
+    read_only: true
+    tmpfs:
+      - /tmp:size=256m
+    security_opt:
+      - no-new-privileges:true
+    cpus: "2.0"
+    mem_limit: 2g

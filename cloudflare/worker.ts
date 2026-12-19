@@ -8,6 +8,9 @@ export interface Env {
   HUB_ADMIN_TOKEN: string;
   HUB_WORKER_TOKEN: string;
   ALERT_WEBHOOK_URL?: string;
+  DISCORD_WEBHOOK_URL?: string;
+  TELEGRAM_BOT_TOKEN?: string;
+  TELEGRAM_CHAT_ID?: string;
   ALERT_WEBHOOK_SECRET?: string;
 }
 
@@ -356,11 +359,59 @@ async function readBoundedText(resp: Response, maxBytes = MAX_ALERT_BODY_BYTES):
   return new TextDecoder().decode(merged);
 }
 
+
+async function recordJobEvent(
+  db: D1Database,
+  jobId: string,
+  eventType: string,
+  actor: string,
+  details: Record<string, unknown> = {},
+): Promise<void> {
+  try {
+    await db
+      .prepare(
+        `INSERT INTO job_events (job_id, event_type, actor, details_json)
+         VALUES (?, ?, ?, ?)`
+      )
+      .bind(jobId, eventType, actor, JSON.stringify(details).slice(0, 2000))
+      .run();
+  } catch (err) {
+    console.warn("recordJobEvent skipped:", err);
+  }
+}
+
+async function sendChatWebhookAlert(env: Env, title: string, data: Record<string, unknown>): Promise<void> {
+  const summary = `[ai-hub] ${title}: ${JSON.stringify(data).slice(0, 1200)}`;
+  if (env.DISCORD_WEBHOOK_URL && env.DISCORD_WEBHOOK_URL.startsWith("https://")) {
+    try {
+      await fetch(env.DISCORD_WEBHOOK_URL, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ content: summary.slice(0, 1900) }),
+      });
+    } catch (err) {
+      console.warn("Discord webhook alert failed:", err);
+    }
+  }
+  if (env.TELEGRAM_BOT_TOKEN && env.TELEGRAM_CHAT_ID) {
+    try {
+      await fetch(`https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/sendMessage`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ chat_id: env.TELEGRAM_CHAT_ID, text: summary.slice(0, 3800) }),
+      });
+    } catch (err) {
+      console.warn("Telegram webhook alert failed:", err);
+    }
+  }
+}
+
 async function sendGeminiAlert(
   env: Env,
   eventTitle: string,
   details: Record<string, unknown>
 ): Promise<void> {
+  await sendChatWebhookAlert(env, eventTitle, details);
   if (!env.ALERT_WEBHOOK_URL || !env.ALERT_WEBHOOK_SECRET) {
     console.warn("sendGeminiAlert skipped: ALERT_WEBHOOK_URL or ALERT_WEBHOOK_SECRET missing");
     return;
@@ -1969,6 +2020,68 @@ export default {
       }
 
       return json({ count: rows.length, truncated, rows });
+    }
+
+    if (request.method === "POST" && path === "/admin/quotas") {
+      const parsed = await readJsonObject(request);
+      if (!parsed.ok) return parsed.response;
+      const body = parsed.data;
+      const backend = typeof body.backend === "string" ? body.backend.trim() : "";
+      if (!backend || !VALID_BACKENDS.has(backend)) {
+        return json({ error: "Invalid or unsupported backend" }, 400);
+      }
+      const updates: string[] = [];
+      const binds: unknown[] = [];
+      for (const col of ["monthly_limit_cents", "weekly_limit_sec", "monthly_limit_sec"] as const) {
+        if (body[col] !== undefined) {
+          const val = Number(body[col]);
+          if (!Number.isInteger(val) || val < 0 || val > 100_000_000) {
+            return json({ error: `Invalid ${col}` }, 400);
+          }
+          updates.push(`${col} = ?`);
+          binds.push(val);
+        }
+      }
+      if (body.reset_usage === true) {
+        updates.push("used_cents = 0", "used_sec = 0");
+      }
+      if (updates.length === 0) {
+        return json({ error: "No quota fields provided to update" }, 400);
+      }
+      binds.push(backend);
+      const res = await env.DB
+        .prepare(`UPDATE backend_quotas SET ${updates.join(", ")} WHERE backend = ?`)
+        .bind(...binds)
+        .run();
+      await recordJobEvent(env.DB, `quota:${backend}`, "quota_updated", "admin", {
+        updates: updates.length,
+        reset_usage: Boolean(body.reset_usage),
+      });
+      return json({ ok: true, backend, changes: res.meta?.changes ?? 0 }, 200);
+    }
+
+    if (request.method === "GET" && path === "/events") {
+      const jobId = (url.searchParams.get("job_id") || "").trim();
+      const rawLimit = Number(url.searchParams.get("limit") || "50");
+      const limit = Number.isFinite(rawLimit) ? Math.min(100, Math.max(1, Math.trunc(rawLimit))) : 50;
+      const rows = jobId
+        ? await env.DB
+            .prepare(
+              `SELECT event_id, job_id, event_type, actor, details_json, created_at
+               FROM job_events WHERE job_id = ?
+               ORDER BY created_at DESC, event_id DESC LIMIT ?`
+            )
+            .bind(jobId, limit)
+            .all()
+        : await env.DB
+            .prepare(
+              `SELECT event_id, job_id, event_type, actor, details_json, created_at
+               FROM job_events
+               ORDER BY created_at DESC, event_id DESC LIMIT ?`
+            )
+            .bind(limit)
+            .all();
+      return json({ ok: true, events: rows.results ?? [] }, 200);
     }
 
     if (request.method === "GET" && path === "/status") {
